@@ -67,16 +67,17 @@ static inline void *get_rva( HMODULE module, DWORD va )
 static HANDLE create_target_process(const char *arg)
 {
     char **argv;
-    char cmdline[MAX_PATH];
-    PROCESS_INFORMATION pi;
+    char cmdline[2 * MAX_PATH];
+    PROCESS_INFORMATION pi = {0};
     BOOL ret;
-    STARTUPINFOA si = { 0 };
-    si.cb = sizeof(si);
+    STARTUPINFOA si = {0};
 
+    si.cb = sizeof(si);
     winetest_get_mainargs(&argv);
-    sprintf(cmdline, "%s %s %s", argv[0], argv[1], arg);
+    snprintf(cmdline, sizeof(cmdline), "\"%s\" %s %s", argv[0], argv[1], arg);
     ret = CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
-    ok(ret, "error: %lu\n", GetLastError());
+    ok(ret, "CreateProcessA(%s) failed, error %lu\n", cmdline, GetLastError());
+    if (!ret) return NULL;
     ret = CloseHandle(pi.hThread);
     ok(ret, "error %lu\n", GetLastError());
     return pi.hProcess;
@@ -1564,6 +1565,13 @@ static void test_NtMapViewOfSection(void)
 
     process = create_target_process("sleep");
     ok(process != NULL, "Can't start process\n");
+    if (!process)
+    {
+        CloseHandle(mapping);
+        CloseHandle(file);
+        DeleteFileA(testfile);
+        return;
+    }
 
     ptr = NULL;
     size = 0;
@@ -1945,6 +1953,13 @@ static void test_NtMapViewOfSectionEx(void)
 
     process = create_target_process("sleep");
     ok(process != NULL, "Can't start process\n");
+    if (!process)
+    {
+        CloseHandle(mapping);
+        CloseHandle(file);
+        DeleteFileA(testfile);
+        return;
+    }
 
     offset.QuadPart = 0;
     size = 0x1000;
