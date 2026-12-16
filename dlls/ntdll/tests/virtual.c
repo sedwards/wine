@@ -3373,6 +3373,10 @@ static void test_query_image_information(void)
     NTSTATUS status;
     HANDLE mapping, file;
     void *ptr;
+#if defined(__riscv) && __riscv_xlen == 64
+    void *guard_view = NULL;
+    SIZE_T guard_size = 0;
+#endif
 
     /* virtual allocation */
 
@@ -3454,6 +3458,24 @@ static void test_query_image_information(void)
         goto pagefile_mapping;
     }
 
+#if defined(__riscv) && __riscv_xlen == 64
+    /* The loaded ELF module need not occupy the placeholder's preferred
+     * PE address. Keep one independent image view mapped so the relocation
+     * assertions below still exercise an occupied image address. */
+    offset.QuadPart = 0;
+    status = NtMapViewOfSection( mapping, NtCurrentProcess(), &guard_view, 0, 0,
+                                 &offset, &guard_size, 1, 0, PAGE_READONLY );
+    ok( NT_SUCCESS(status), "Guard image mapping returned %08lx\n", status );
+    if (!NT_SUCCESS(status) || guard_view == GetModuleHandleA("kernel32.dll"))
+    {
+        if (NT_SUCCESS(status)) ok( 0, "Guard mapping aliases loaded kernel32\n" );
+        guard_view = NULL;
+        NtClose( mapping );
+        CloseHandle( file );
+        goto pagefile_mapping;
+    }
+#endif
+
     ptr = NULL;
     size = 0;
     offset.QuadPart = 0;
@@ -3466,7 +3488,13 @@ static void test_query_image_information(void)
         goto pagefile_mapping;
     }
 #if defined(__riscv) && __riscv_xlen == 64
-    ok( ptr != GetModuleHandleA( "kernel32.dll" ), "Explicit mapping aliases loaded kernel32\n" );
+    ok( ptr != GetModuleHandleA("kernel32.dll") && ptr != guard_view,
+        "Explicit mapping aliases another image view %p\n", ptr );
+    if (ptr == GetModuleHandleA("kernel32.dll") || ptr == guard_view)
+    {
+        CloseHandle( file );
+        goto pagefile_mapping;
+    }
 #endif
 
     memset( &info, 0xcc, sizeof(info) );
@@ -3510,7 +3538,13 @@ static void test_query_image_information(void)
         goto pagefile_mapping;
     }
 #if defined(__riscv) && __riscv_xlen == 64
-    ok( ptr != GetModuleHandleA( "kernel32.dll" ), "Explicit mapping aliases loaded kernel32\n" );
+    ok( ptr != GetModuleHandleA("kernel32.dll") && ptr != guard_view,
+        "Explicit mapping aliases another image view %p\n", ptr );
+    if (ptr == GetModuleHandleA("kernel32.dll") || ptr == guard_view)
+    {
+        CloseHandle( file );
+        goto pagefile_mapping;
+    }
 #endif
 
     nt = RtlImageNtHeader( ptr );
@@ -3555,7 +3589,13 @@ static void test_query_image_information(void)
         goto pagefile_mapping;
     }
 #if defined(__riscv) && __riscv_xlen == 64
-    ok( ptr != GetModuleHandleA( "kernel32.dll" ), "Explicit mapping aliases loaded kernel32\n" );
+    ok( ptr != GetModuleHandleA("kernel32.dll") && ptr != guard_view,
+        "Explicit mapping aliases another image view %p\n", ptr );
+    if (ptr == GetModuleHandleA("kernel32.dll") || ptr == guard_view)
+    {
+        CloseHandle( file );
+        goto pagefile_mapping;
+    }
 #endif
 
     nt = RtlImageNtHeader( ptr );
@@ -3607,6 +3647,9 @@ static void test_query_image_information(void)
     NtUnmapViewOfSection( NtCurrentProcess(), ptr );
 
 pagefile_mapping:
+#if defined(__riscv) && __riscv_xlen == 64
+    if (guard_view) NtUnmapViewOfSection( NtCurrentProcess(), guard_view );
+#endif
     /* pagefile mapping */
 
     mapping = CreateFileMappingA( INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x10000, NULL );
