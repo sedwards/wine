@@ -205,29 +205,33 @@ __ASM_GLOBAL_FUNC( call_stubless_func,
 #elif defined(__riscv) && __riscv_xlen == 64
 __ASM_GLOBAL_FUNC( call_stubless_func,
                    "addi sp, sp, -144\n\t"
-                   "sd ra, 128(sp)\n\t"
-                   "fsd fa0, 0(sp)\n\t"
-                   "fsd fa1, 8(sp)\n\t"
-                   "fsd fa2, 16(sp)\n\t"
-                   "fsd fa3, 24(sp)\n\t"
-                   "fsd fa4, 32(sp)\n\t"
-                   "fsd fa5, 40(sp)\n\t"
-                   "fsd fa6, 48(sp)\n\t"
-                   "fsd fa7, 56(sp)\n\t"
-                   "sd a0, 64(sp)\n\t"
-                   "sd a1, 72(sp)\n\t"
-                   "sd a2, 80(sp)\n\t"
-                   "sd a3, 88(sp)\n\t"
-                   "sd a4, 96(sp)\n\t"
-                   "sd a5, 104(sp)\n\t"
-                   "sd a6, 112(sp)\n\t"
-                   "sd a7, 120(sp)\n\t"
+                   __ASM_CFI(".cfi_adjust_cfa_offset 144\n\t")
+                   "sd ra, 0(sp)\n\t"
+                   __ASM_CFI(".cfi_offset 1, -144\n\t")
+                   "fsd fa0, 16(sp)\n\t"
+                   "fsd fa1, 24(sp)\n\t"
+                   "fsd fa2, 32(sp)\n\t"
+                   "fsd fa3, 40(sp)\n\t"
+                   "fsd fa4, 48(sp)\n\t"
+                   "fsd fa5, 56(sp)\n\t"
+                   "fsd fa6, 64(sp)\n\t"
+                   "fsd fa7, 72(sp)\n\t"
+                   "sd a0, 80(sp)\n\t"
+                   "sd a1, 88(sp)\n\t"
+                   "sd a2, 96(sp)\n\t"
+                   "sd a3, 104(sp)\n\t"
+                   "sd a4, 112(sp)\n\t"
+                   "sd a5, 120(sp)\n\t"
+                   "sd a6, 128(sp)\n\t"
+                   "sd a7, 136(sp)\n\t"
                    "mv a0, t0\n\t"
-                   "addi a1, sp, 64\n\t"
-                   "mv a2, sp\n\t"
+                   "addi a1, sp, 80\n\t"
+                   "addi a2, sp, 16\n\t"
                    "call ndr_stubless_client_call\n\t"
-                   "ld ra, 128(sp)\n\t"
+                   "ld ra, 0(sp)\n\t"
                    "addi sp, sp, 144\n\t"
+                   __ASM_CFI(".cfi_adjust_cfa_offset -144\n\t")
+                   __ASM_CFI(".cfi_restore 1\n\t")
                    "ret" )
 
 #define T(num) \
@@ -327,8 +331,8 @@ __ASM_GLOBAL_FUNC( stubless_thunks, ALL_THUNK_ENTRIES )
 #define T(num) \
     ".globl NdrProxyForwardingFunction" #num "\n\t" \
     "NdrProxyForwardingFunction" #num ":\n\t" \
-    "ld t0, 32(a0)\n\t" \
-    "ld t1, 0(t0)\n\t" \
+    "ld a0, 32(a0)\n\t" \
+    "ld t1, 0(a0)\n\t" \
     "li t2, " #num "\n\t" \
     "slli t2, t2, 3\n\t" \
     "add t1, t1, t2\n\t" \
