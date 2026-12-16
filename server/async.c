@@ -174,6 +174,12 @@ static void async_satisfied( struct object *obj, struct wait_queue_entry *entry 
         async->direct_result = 0;
     }
 
+#if defined(__riscv) && __riscv_xlen == 64
+    if (debug_level)
+        fprintf( stderr, "RV64-ASYNC wait=%x initial=%08x iosb=%08x blocking=%d result=%08x\n",
+                 async->wait_handle, async->initial_status, async->iosb->status, async->blocking,
+                 async->initial_status == STATUS_PENDING && async->blocking ? async->iosb->status : async->initial_status );
+#endif
     if (async->initial_status == STATUS_PENDING && async->blocking)
         set_wait_status( entry, async->iosb->status );
     else
