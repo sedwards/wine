@@ -1443,6 +1443,7 @@ static void heap_set_debug_flags( HANDLE handle )
     if (WARN_ON(heap)) global_flags |= FLG_HEAP_VALIDATE_PARAMETERS;
 
     heap = unsafe_heap_from_handle( handle, 0, &dummy );
+    if (!heap) return;  /* the invalid handle has already been reported */
     flags = heap_flags_from_global_flag( global_flags );
     force_flags = (heap->flags | flags) & ~(HEAP_SHARED|HEAP_DISABLE_COALESCE_ON_FREE);
 
