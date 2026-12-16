@@ -1107,7 +1107,7 @@ static int check_library_arch( int fd )
  *           open_builtin_so_file
  */
 static NTSTATUS open_builtin_so_file( char *name, OBJECT_ATTRIBUTES *attr, void **module,
-                                      SECTION_IMAGE_INFORMATION *image_info, USHORT search_machine,
+                                      SIZE_T *size, SECTION_IMAGE_INFORMATION *image_info, USHORT search_machine,
                                       USHORT load_machine, BOOL prefer_native )
 {
     NTSTATUS status = STATUS_DLL_NOT_FOUND;
@@ -1139,7 +1139,11 @@ static NTSTATUS open_builtin_so_file( char *name, OBJECT_ATTRIBUTES *attr, void 
 
         status = dlopen_dll( name, attr->ObjectName, module, &info, prefer_native );
         TRACE( "DEBUG SO dlopen_dll status: %#x\n", status );
-        if (!status) virtual_fill_image_information( &info, image_info );
+        if (!status)
+        {
+            *size = info.map_size;
+            virtual_fill_image_information( &info, image_info );
+        }
         else if (status != STATUS_IMAGE_ALREADY_LOADED)
         {
             ERR( "failed to load .so lib %s\n", debugstr_a(name) );
@@ -1187,7 +1191,7 @@ extern NTSTATUS unwind_builtin_dll( void *args );
 #else /* SO_DLLS_SUPPORTED */
 
 static NTSTATUS open_builtin_so_file( char *name, OBJECT_ATTRIBUTES *attr, void **module,
-                                      SECTION_IMAGE_INFORMATION *image_info, USHORT search_machine,
+                                      SIZE_T *size, SECTION_IMAGE_INFORMATION *image_info, USHORT search_machine,
                                       USHORT load_machine, BOOL prefer_native )
 {
     return STATUS_DLL_NOT_FOUND;
@@ -1401,7 +1405,7 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
         ptr = prepend_build_dir_path( file + pos, ".dll", "", "/dlls", build_dir );
         if (status != STATUS_DLL_NOT_FOUND) goto done;
         TRACE( "DEBUG Unix candidate: %s\n", ptr );
-        status = open_builtin_so_file( ptr, &attr, module, image_info,
+        status = open_builtin_so_file( ptr, &attr, module, size_ptr, image_info,
                                        search_machine, load_machine, prefer_native );
         if (status != STATUS_DLL_NOT_FOUND) goto done;
 
@@ -1414,7 +1418,7 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
         ptr = prepend_build_dir_path( file + pos, ".exe", "", "/programs", build_dir );
         TRACE( "DEBUG PROGRAM Unix candidate: %s\n", ptr );
         if (status != STATUS_DLL_NOT_FOUND) goto done;
-        status = open_builtin_so_file( ptr, &attr, module, image_info,
+        status = open_builtin_so_file( ptr, &attr, module, size_ptr, image_info,
                                        search_machine, load_machine, prefer_native );
         TRACE( "DEBUG PROGRAM Unix status: %#x\n", status );
         if (status != STATUS_DLL_NOT_FOUND) goto done;
@@ -1432,7 +1436,7 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
         ptr = prepend( ptr, so_dir, strlen(so_dir) );
         ptr = prepend( ptr, dll_paths[i], strlen(dll_paths[i]) );
         if (status != STATUS_DLL_NOT_FOUND) goto done;
-        status = open_builtin_so_file( ptr, &attr, module, image_info,
+        status = open_builtin_so_file( ptr, &attr, module, size_ptr, image_info,
                                        search_machine, load_machine, prefer_native );
         if (status != STATUS_DLL_NOT_FOUND) goto done;
         ptr = prepend( file + pos, dll_paths[i], strlen(dll_paths[i]) );
@@ -1444,7 +1448,7 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
             continue;
         }
         if (status != STATUS_DLL_NOT_FOUND) goto done;
-        status = open_builtin_so_file( ptr, &attr, module, image_info,
+        status = open_builtin_so_file( ptr, &attr, module, size_ptr, image_info,
                                        search_machine, load_machine, prefer_native );
         if (status == STATUS_NOT_SUPPORTED) found_image = TRUE;
         else if (status != STATUS_DLL_NOT_FOUND) goto done;
