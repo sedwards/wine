@@ -2817,6 +2817,24 @@ static void test_syscall_abi(void)
         pNtQueryDefaultLocale( i, &lcid );
         ok( lcid == expect, "%lx: got %04lx / %04lx\n", i, lcid, expect );
     }
+#if defined(__riscv) && __riscv_xlen == 64
+    /* Exercise the setter using the same deliberately wide argument
+     * convention as the query test. Restore both values afterwards. */
+    {
+        NTSTATUS (WINAPI *set_locale)( ULONG user, LCID lcid );
+        LCID saved_system = system_lcid, saved_user = user_lcid;
+        NTSTATUS ret;
+
+        set_locale = (void *)GetProcAddress( GetModuleHandleA("ntdll.dll"), "NtSetDefaultLocale" );
+        ret = set_locale( 0x100, saved_system );
+        ok( !ret, "Wide locale setter returned %lx\n", ret );
+        pNtQueryDefaultLocale( 1, &lcid );
+        ok( lcid == saved_user, "Wide locale setter changed user locale to %04lx, expected %04lx\n",
+            lcid, saved_user );
+        NtSetDefaultLocale( FALSE, saved_system );
+        NtSetDefaultLocale( TRUE, saved_user );
+    }
+#endif
     if (prev_user_lcid) NtSetDefaultLocale( TRUE, prev_user_lcid );
 }
 
@@ -3429,7 +3447,12 @@ static void test_query_image_information(void)
     file = CreateFileA( "c:\\windows\\system32\\kernel32.dll", GENERIC_READ, FILE_SHARE_READ, NULL,
                         OPEN_EXISTING, 0, 0 );
     mapping = CreateFileMappingA( file, NULL, SEC_IMAGE | PAGE_READONLY, 0, 0, NULL );
-    ok( mapping != 0, "CreateFileMapping failed\n" );
+    ok( mapping != 0, "CreateFileMapping failed, error %lu\n", GetLastError() );
+    if (!mapping)
+    {
+        CloseHandle( file );
+        goto pagefile_mapping;
+    }
 
     ptr = NULL;
     size = 0;
@@ -3437,6 +3460,14 @@ static void test_query_image_information(void)
     status = NtMapViewOfSection( mapping, NtCurrentProcess(), &ptr, 0, 0, &offset, &size, 1, 0, PAGE_READONLY );
     ok( status == STATUS_IMAGE_NOT_AT_BASE, "Unexpected status %08lx\n", status );
     NtClose( mapping );
+    if (!NT_SUCCESS(status))
+    {
+        CloseHandle( file );
+        goto pagefile_mapping;
+    }
+#if defined(__riscv) && __riscv_xlen == 64
+    ok( ptr != GetModuleHandleA( "kernel32.dll" ), "Explicit mapping aliases loaded kernel32\n" );
+#endif
 
     memset( &info, 0xcc, sizeof(info) );
     status = NtQueryVirtualMemory( NtCurrentProcess(), (char *)ptr + 0x1234, MemoryImageInformation,
@@ -3458,7 +3489,12 @@ static void test_query_image_information(void)
     file = CreateFileA( "c:\\windows\\system32\\kernel32.dll", GENERIC_READ, FILE_SHARE_READ, NULL,
                         OPEN_EXISTING, 0, 0 );
     mapping = CreateFileMappingA( file, NULL, SEC_IMAGE | PAGE_READONLY, 0, 0x4000, NULL );
-    ok( mapping != 0, "CreateFileMapping failed\n" );
+    ok( mapping != 0, "CreateFileMapping failed, error %lu\n", GetLastError() );
+    if (!mapping)
+    {
+        CloseHandle( file );
+        goto pagefile_mapping;
+    }
 
     ptr = NULL;
     size = 0;
@@ -3468,6 +3504,14 @@ static void test_query_image_information(void)
     todo_wine
     ok( size == 0x4000, "wrong size %Ix\n", size );
     NtClose( mapping );
+    if (!NT_SUCCESS(status))
+    {
+        CloseHandle( file );
+        goto pagefile_mapping;
+    }
+#if defined(__riscv) && __riscv_xlen == 64
+    ok( ptr != GetModuleHandleA( "kernel32.dll" ), "Explicit mapping aliases loaded kernel32\n" );
+#endif
 
     nt = RtlImageNtHeader( ptr );
     memset( &info, 0xcc, sizeof(info) );
@@ -3490,7 +3534,12 @@ static void test_query_image_information(void)
     file = CreateFileA( "c:\\windows\\system32\\kernel32.dll", GENERIC_READ, FILE_SHARE_READ, NULL,
                         OPEN_EXISTING, 0, 0 );
     mapping = CreateFileMappingA( file, NULL, SEC_IMAGE | PAGE_READONLY, 0, 0, NULL );
-    ok( mapping != 0, "CreateFileMapping failed\n" );
+    ok( mapping != 0, "CreateFileMapping failed, error %lu\n", GetLastError() );
+    if (!mapping)
+    {
+        CloseHandle( file );
+        goto pagefile_mapping;
+    }
 
     ptr = NULL;
     size = 0x5000;
@@ -3500,6 +3549,14 @@ static void test_query_image_information(void)
     todo_wine
     ok( size == 0x5000, "wrong size %Ix\n", size );
     NtClose( mapping );
+    if (!NT_SUCCESS(status))
+    {
+        CloseHandle( file );
+        goto pagefile_mapping;
+    }
+#if defined(__riscv) && __riscv_xlen == 64
+    ok( ptr != GetModuleHandleA( "kernel32.dll" ), "Explicit mapping aliases loaded kernel32\n" );
+#endif
 
     nt = RtlImageNtHeader( ptr );
     memset( &info, 0xcc, sizeof(info) );
