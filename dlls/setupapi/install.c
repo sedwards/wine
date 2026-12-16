@@ -640,6 +640,7 @@ static BOOL do_register_dll( struct register_dll_info *info, const WCHAR *path,
 
         TRACE( "calling %s in %s\n", entry_point, debugstr_w(path) );
         res = func();
+        TRACE( "registration %s in %s returned %#lx\n", entry_point, debugstr_w(path), res );
 
         if (FAILED(res))
         {
@@ -675,6 +676,8 @@ static BOOL do_register_dll( struct register_dll_info *info, const WCHAR *path,
     }
 
 done:
+    TRACE( "registration finished %s failure=%lu error=%#lx\n",
+           debugstr_w(path), (unsigned long)status.FailureCode, (unsigned long)status.Win32Error );
     if (module)
     {
         if (info->modules_count >= info->modules_size)
