@@ -3650,7 +3650,9 @@ static void test_query_image_information(void)
     offset.QuadPart = 0;
     status = NtMapViewOfSection( mapping, NtCurrentProcess(), &ptr, 0, 0, &offset, &size, 1, 0, PAGE_READONLY );
     ok( status == STATUS_IMAGE_NOT_AT_BASE, "Unexpected status %08lx\n", status );
+#if !defined(__riscv) || __riscv_xlen != 64
     todo_wine
+#endif
     ok( size == 0x5000, "wrong size %Ix\n", size );
     NtClose( mapping );
     if (!NT_SUCCESS(status))
