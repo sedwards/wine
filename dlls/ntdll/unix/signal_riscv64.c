@@ -362,7 +362,7 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context_ptr, unsigned int flags,
     stack = (void *)((sp - sizeof(*stack)) & ~(ULONG_PTR)15);
     if (context_ptr)
     {
-        stack->context = *context_ptr;
+        memmove( &stack->context, context_ptr, sizeof(stack->context) );
         ret = NtSetContextThread( GetCurrentThread(), &stack->context );
     }
     else
@@ -1079,6 +1079,18 @@ static void riscv64_sigreturn_handler( int sig, siginfo_t *info, void *opaque )
                 write( 2, buf, p - buf );
             }
         }
+    }
+    else
+    {
+        /* A control-only continuation still replaces the normal assembly
+         * epilogue. The C continuation helpers may have live callee-saved
+         * floating-point registers at the signal delivery point. Restore
+         * the original saved LP64D nonvolatiles and FCSR rather than the
+         * helper's register image. */
+        uc->uc_mcontext.__fpregs.__d.__f[8] = frame->f[8];
+        uc->uc_mcontext.__fpregs.__d.__f[9] = frame->f[9];
+        for (i = 18; i <= 27; ++i) uc->uc_mcontext.__fpregs.__d.__f[i] = frame->f[i];
+        uc->uc_mcontext.__fpregs.__d.__fcsr = frame->fcsr;
     }
 #endif
 }
