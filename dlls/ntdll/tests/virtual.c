@@ -105,6 +105,76 @@ static void test_native_self_launch(void)
 }
 #endif
 
+#if defined(__riscv) && __riscv_xlen == 64
+/* Keep the original early-start mapping tests and add a child that has
+ * explicitly completed loader initialization before receiving APCs. */
+static void test_rv64_ready_mapping(void)
+{
+    char ready_name[80], stop_name[80], arg[192];
+    HANDLE ready, stop, process = NULL, mapping = NULL, waits[2];
+    void *remote = NULL, *local = NULL;
+    SIZE_T size = 0, read = 0;
+    DWORD wait, code = 0;
+    NTSTATUS status;
+    char value = 0;
+
+    snprintf(ready_name, sizeof(ready_name), "wine-rv64-ready-%lu", GetCurrentProcessId());
+    snprintf(stop_name, sizeof(stop_name), "wine-rv64-stop-%lu", GetCurrentProcessId());
+    ready = CreateEventA(NULL, TRUE, FALSE, ready_name);
+    stop = CreateEventA(NULL, TRUE, FALSE, stop_name);
+    ok(ready && stop, "Failed to create mapping events %lu\n", GetLastError());
+    if (!ready || !stop) goto done;
+    snprintf(arg, sizeof(arg), "ready_mapping %s %s", ready_name, stop_name);
+    process = create_target_process(arg);
+    if (!process) goto done;
+    waits[0] = ready;
+    waits[1] = process;
+    wait = WaitForMultipleObjects(2, waits, FALSE, 15000);
+    if (wait == WAIT_OBJECT_0 + 1) GetExitCodeProcess(process, &code);
+    ok(wait == WAIT_OBJECT_0, "RV64 child ready wait %lu exit %#lx\n", wait, code);
+    if (wait != WAIT_OBJECT_0) goto done;
+
+    mapping = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x1000, NULL);
+    ok(!!mapping, "Failed to create mapping %lu\n", GetLastError());
+    if (!mapping) goto done;
+    local = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, 0);
+    ok(!!local, "Failed to map local view %lu\n", GetLastError());
+    if (!local) goto done;
+    *(char *)local = 'R';
+
+    status = NtMapViewOfSection(mapping, process, &remote, 0, 0, NULL, &size, ViewUnmap, 0, PAGE_READWRITE);
+    ok(!status, "RV64 ready child map status %08lx\n", status);
+    if (status) goto done;
+    ok(ReadProcessMemory(process, remote, &value, 1, &read) && read == 1 && value == 'R',
+       "RV64 ready child read bytes %Iu value %02x error %lu\n", read, value, GetLastError());
+    status = NtUnmapViewOfSection(process, remote);
+    ok(!status, "RV64 ready child unmap status %08lx\n", status);
+
+done:
+    if (local) UnmapViewOfFile(local);
+    if (mapping) CloseHandle(mapping);
+    if (stop) SetEvent(stop);
+    if (process)
+    {
+        wait = WaitForSingleObject(process, 5000);
+        if (wait == WAIT_OBJECT_0)
+        {
+            GetExitCodeProcess(process, &code);
+            ok(!code, "RV64 ready child exit %#lx\n", code);
+        }
+        else
+        {
+            ok(0, "RV64 ready child exit wait %lu\n", wait);
+            TerminateProcess(process, 1);
+            WaitForSingleObject(process, 5000);
+        }
+        CloseHandle(process);
+    }
+    if (stop) CloseHandle(stop);
+    if (ready) CloseHandle(ready);
+}
+#endif
+
 static UINT_PTR get_zero_bits(UINT_PTR p)
 {
     UINT_PTR z = 0;
@@ -3958,6 +4028,18 @@ START_TEST(virtual)
 
     if (argc >= 3)
     {
+#if defined(__riscv) && __riscv_xlen == 64
+        if (argc >= 5 && !strcmp(argv[2], "ready_mapping"))
+        {
+            HANDLE ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, argv[3]);
+            HANDLE stop = OpenEventA(SYNCHRONIZE, FALSE, argv[4]);
+            if (!ready || !stop || !SetEvent(ready)) ExitProcess(1);
+            if (WaitForSingleObject(stop, 60000) != WAIT_OBJECT_0) ExitProcess(2);
+            CloseHandle(stop);
+            CloseHandle(ready);
+            return;
+        }
+#endif
         if (!strcmp(argv[2], "sleep"))
         {
 #if defined(__riscv) && __riscv_xlen == 64
@@ -4012,6 +4094,7 @@ START_TEST(virtual)
     test_RtlCreateUserStack();
 #if defined(__riscv) && __riscv_xlen == 64
     test_native_self_launch();
+    test_rv64_ready_mapping();
 #endif
     test_NtMapViewOfSection();
     test_NtMapViewOfSectionEx();
