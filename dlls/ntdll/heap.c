@@ -2051,8 +2051,10 @@ void *WINAPI DECLSPEC_HOTPATCH RtlAllocateHeap( HANDLE handle, ULONG flags, SIZE
      * dereference heap->bins after a failed handle lookup. */
     if (!heap)
     {
+        TEB *teb = NtCurrentTeb();
+
         ERR( "RV64 invalid allocation heap %p process_heap=%p peb_heap=%p caller=%p size=%#Ix\n",
-             handle, process_heap, NtCurrentTeb()->Peb->ProcessHeap,
+             handle, process_heap, teb && teb->Peb ? teb->Peb->ProcessHeap : NULL,
              __builtin_return_address(0), size );
         status = STATUS_INVALID_HANDLE;
     }
