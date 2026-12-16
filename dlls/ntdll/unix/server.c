@@ -401,8 +401,14 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
 
 #if defined(__riscv) && __riscv_xlen == 64
     if (call->type == APC_MAP_VIEW || call->type == APC_MAP_VIEW_EX || call->type == APC_UNMAP_VIEW)
-        TRACE( "RV64 remote mapping APC enter type=%u self=%d teb=%p\n",
-               call->type, self, get_thread_data() ? get_thread_data()->teb : NULL );
+    {
+        struct thread_data *data = get_thread_data();
+        TEB *teb = data ? data->teb : NULL;
+        TRACE( "RV64 remote mapping APC enter type=%u self=%d teb=%p peb=%p heap=%p tp=%p frame=%p\n",
+               call->type, self, teb, teb ? teb->Peb : NULL,
+               teb && teb->Peb ? teb->Peb->ProcessHeap : NULL,
+               __builtin_thread_pointer(), data ? get_syscall_frame(data) : NULL );
+    }
 #endif
 
     switch (call->type)
@@ -446,7 +452,7 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
     case APC_VIRTUAL_ALLOC_EX:
     {
         MEM_ADDRESS_REQUIREMENTS r;
-        MEM_EXTENDED_PARAMETER ext[2];
+        MEM_EXTENDED_PARAMETER ext[2] = {{0}};
         ULONG count = 0;
 
         result->type = call->type;
@@ -604,7 +610,7 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
     case APC_MAP_VIEW_EX:
     {
         MEM_ADDRESS_REQUIREMENTS addr_req;
-        MEM_EXTENDED_PARAMETER ext[2];
+        MEM_EXTENDED_PARAMETER ext[2] = {{0}};
         ULONG count = 0;
         LARGE_INTEGER offset;
         ULONG_PTR limit_low, limit_high;
@@ -618,6 +624,7 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
             limit_low != call->map_view_ex.limit_low)
         {
             result->map_view_ex.status = STATUS_WORKING_SET_LIMIT_RANGE;
+            if (!self) NtClose( wine_server_ptr_handle(call->map_view_ex.handle) );
             break;
         }
         if (call->map_view_ex.limit_low || call->map_view_ex.limit_high)
