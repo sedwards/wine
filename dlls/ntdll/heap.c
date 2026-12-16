@@ -984,17 +984,32 @@ static void *allocate_region( struct heap *heap, ULONG flags, SIZE_T *region_siz
     *commit_size = ROUND_SIZE( *commit_size, align - 1 );
 
     /* allocate the memory block */
-    if ((status = NtAllocateVirtualMemory( NtCurrentProcess(), &addr, 0, region_size, MEM_RESERVE,
-                                           get_protection_type( flags ) )))
+    status = NtAllocateVirtualMemory( NtCurrentProcess(), &addr, 0, region_size, MEM_RESERVE,
+                                      get_protection_type( flags ) );
+#if defined(__riscv) && __riscv_xlen == 64
+    if (!heap) TRACE( "RV64-HEAP initial reserve status=%08lx addr=%p size=%#Ix\n", status, addr, *region_size );
+#endif
+    if (status)
     {
         WARN( "Could not allocate %#Ix bytes, status %#lx\n", *region_size, status );
         return NULL;
     }
-    if ((status = NtAllocateVirtualMemory( NtCurrentProcess(), &addr, 0, commit_size, MEM_COMMIT,
-                                           get_protection_type( flags ) )))
     {
-        WARN( "Could not commit %#Ix bytes, status %#lx\n", *commit_size, status );
-        return NULL;
+        void *reserved = addr;
+        status = NtAllocateVirtualMemory( NtCurrentProcess(), &addr, 0, commit_size, MEM_COMMIT,
+                                          get_protection_type( flags ) );
+#if defined(__riscv) && __riscv_xlen == 64
+        if (!heap) TRACE( "RV64-HEAP initial commit status=%08lx addr=%p size=%#Ix\n", status, addr, *commit_size );
+#endif
+        if (status)
+        {
+            SIZE_T release_size = 0;
+            NTSTATUS release_status;
+            WARN( "Could not commit %#Ix bytes, status %#lx\n", *commit_size, status );
+            release_status = NtFreeVirtualMemory( NtCurrentProcess(), &reserved, &release_size, MEM_RELEASE );
+            if (release_status) WARN( "Could not release failed reservation, status %#lx\n", release_status );
+            return NULL;
+        }
     }
 
     return addr;
@@ -1597,6 +1612,9 @@ HANDLE WINAPI RtlCreateHeap( ULONG flags, void *addr, SIZE_T total_size, SIZE_T 
         list_init( &process_heap->entry );
     }
 
+#if defined(__riscv) && __riscv_xlen == 64
+    TRACE( "RV64-HEAP create complete heap=%p process_heap=%p\n", heap, process_heap );
+#endif
     return heap;
 }
 
