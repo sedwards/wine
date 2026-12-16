@@ -3400,6 +3400,16 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
             prev = teb64->Tib.ArbitraryUserPointer;
             teb64->Tib.ArbitraryUserPointer = PtrToUlong(data->teb->Tib.ArbitraryUserPointer);
         }
+#if defined(__riscv) && __riscv_xlen == 64
+        /* Reject a requested unsupported machine before builtin lookup
+         * turns the architecture mismatch into DLL_NOT_FOUND. */
+        if (machine && machine != pe_mapping->image.machine)
+        {
+            free_pe_mapping_info( pe_mapping );
+            if (teb64) teb64->Tib.ArbitraryUserPointer = prev;
+            return STATUS_NOT_SUPPORTED;
+        }
+#endif
         /* check if we can replace that mapping with the builtin */
         res = load_builtin( pe_mapping, machine, &info, addr_ptr, size_ptr,
                             limit_low, limit_high, offset.QuadPart );
