@@ -1813,50 +1813,63 @@ static void test_NtMapViewOfSection(void)
 
     GetSystemInfo(&si);
 
+    mapping = NULL;
     file = CreateFileA("c:\\windows\\system32\\ntdll.dll", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, 0);
     ok(file != INVALID_HANDLE_VALUE, "Failed to open ntdll.dll\n");
+    if (file == INVALID_HANDLE_VALUE) goto image_offset_done;
 
     mapping = CreateFileMappingA(file, NULL, PAGE_READONLY|SEC_IMAGE, 0, 0, NULL);
     ok(mapping != 0, "CreateFileMapping failed\n");
+    if (!mapping) goto image_offset_done;
 
     ptr = NULL;
     size = 0;
     offset.QuadPart = 0;
     status = NtMapViewOfSection(mapping, process, &ptr, 0, 0, &offset, &size, 1, 0, PAGE_READONLY);
     ok(status == STATUS_IMAGE_NOT_AT_BASE, "NtMapViewOfSection returned %08lx\n", status);
+    if (!NT_SUCCESS(status)) goto image_offset_done;
 
     ptr2 = NULL;
     size2 = 0;
     offset.QuadPart = si.dwAllocationGranularity;
     status = NtMapViewOfSection(mapping, process, &ptr2, 0, 0, &offset, &size2, 1, 0, PAGE_READONLY);
     ok(status == STATUS_IMAGE_NOT_AT_BASE, "NtMapViewOfSection returned %08lx\n", status);
+    if (!NT_SUCCESS(status)) goto image_offset_unmap_first;
 
     ok(size2 == size - si.dwAllocationGranularity, "got unexpected sizes %Ix, %Ix\n", size, size2);
+    if (size <= si.dwAllocationGranularity || size2 != size - si.dwAllocationGranularity)
+        goto image_offset_unmap_both;
     size2 = size - si.dwAllocationGranularity;
 
     mem = malloc(size2);
+    mem2 = malloc(size2);
+    ok(!!mem && !!mem2, "Failed to allocate image comparison buffers\n");
+    if (!mem || !mem2) goto image_offset_free;
     ret = ReadProcessMemory(process, (char*)ptr + si.dwAllocationGranularity, mem, size2, &result);
     ok(ret, "ReadProcessMemory failed\n");
     ok(size2 == result, "ReadProcessMemory didn't read all data (%Ix)\n", result);
 
-    mem2 = malloc(size2);
+    if (!ret || result != size2) goto image_offset_free;
     ret = ReadProcessMemory(process, ptr2, mem2, size2, &result);
     ok(ret, "ReadProcessMemory failed\n");
     ok(size2 == result, "ReadProcessMemory didn't read all data (%Ix)\n", result);
 
-    ok(memcmp(mem, mem2, size2) == 0, "memory does not match\n");
+    if (ret && result == size2) ok(memcmp(mem, mem2, size2) == 0, "memory does not match\n");
+
+image_offset_free:
 
     free(mem);
     free(mem2);
 
-    status = NtUnmapViewOfSection(process, ptr);
-    ok(status == STATUS_SUCCESS, "NtUnmapViewOfSection returned %08lx\n", status);
-
+image_offset_unmap_both:
     status = NtUnmapViewOfSection(process, ptr2);
     ok(status == STATUS_SUCCESS, "NtUnmapViewOfSection returned %08lx\n", status);
-
-    NtClose(mapping);
-    CloseHandle(file);
+image_offset_unmap_first:
+    status = NtUnmapViewOfSection(process, ptr);
+    ok(status == STATUS_SUCCESS, "NtUnmapViewOfSection returned %08lx\n", status);
+image_offset_done:
+    if (mapping) NtClose(mapping);
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
 
     GetSystemInfo(&si);
     max_address = (ULONG_PTR)si.lpMaximumApplicationAddress;
