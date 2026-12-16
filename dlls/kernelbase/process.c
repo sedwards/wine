@@ -59,6 +59,27 @@ static BOOL find_exe_file( const WCHAR *name, WCHAR *buffer, DWORD buflen )
            /* not found, try without extension in case it is a Unix app */
            SearchPathW( load_path, name, NULL, buflen, buffer, NULL ));
 
+#if defined(__riscv) && __riscv_xlen == 64
+    /* Native Winelib images are exposed to Windows without their .so
+     * suffix.  Search for the actual ELF file when the PE name is absent,
+     * including test executables outside system32.  The Unix loader still
+     * validates the image; do not bypass normal search for existing PEs. */
+    if (!ret)
+    {
+        size_t len = wcslen( name );
+        WCHAR *candidate;
+
+        if (len >= 4 && !wcsicmp( name + len - 4, L".exe" ) &&
+            (candidate = HeapAlloc( GetProcessHeap(), 0, (len + 4) * sizeof(WCHAR) )))
+        {
+            memcpy( candidate, name, len * sizeof(WCHAR) );
+            memcpy( candidate + len, L".so", sizeof(L".so") );
+            ret = SearchPathW( load_path, candidate, NULL, buflen, buffer, NULL );
+            HeapFree( GetProcessHeap(), 0, candidate );
+        }
+    }
+#endif
+
     if (ret)  /* make sure it can be opened, SearchPathW also returns directories */
     {
         HANDLE handle = CreateFileW( buffer, GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_DELETE,
