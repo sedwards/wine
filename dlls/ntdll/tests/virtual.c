@@ -83,6 +83,28 @@ static HANDLE create_target_process(const char *arg)
     return pi.hProcess;
 }
 
+#if defined(__riscv) && __riscv_xlen == 64
+/* Exercise the same Windows-visible executable name used by the remote
+ * memory tests before starting the larger mapping sequences. */
+static void test_native_self_launch(void)
+{
+    HANDLE process = create_target_process("self_launch");
+    DWORD status, code = ~0u;
+    BOOL ret;
+
+    if (!process) return;
+    status = WaitForSingleObject(process, 10000);
+    ok(status == WAIT_OBJECT_0, "Self-launch wait returned %lu\n", status);
+    if (status == WAIT_OBJECT_0)
+    {
+        ret = GetExitCodeProcess(process, &code);
+        ok(ret && !code, "Self-launch exit status %lu, ret %d\n", code, ret);
+    }
+    else TerminateProcess(process, 1);
+    CloseHandle(process);
+}
+#endif
+
 static UINT_PTR get_zero_bits(UINT_PTR p)
 {
     UINT_PTR z = 0;
@@ -3826,6 +3848,9 @@ START_TEST(virtual)
     test_NtFreeVirtualMemory();
     test_NtProtectVirtualMemory();
     test_RtlCreateUserStack();
+#if defined(__riscv) && __riscv_xlen == 64
+    test_native_self_launch();
+#endif
     test_NtMapViewOfSection();
     test_NtMapViewOfSectionEx();
     test_prefetch();
