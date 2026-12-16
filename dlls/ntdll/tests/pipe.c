@@ -3141,6 +3141,77 @@ static void test_async_cancel_on_handle_close(void)
     CloseHandle(process_handle);
 }
 
+#if defined(__riscv) && __riscv_xlen == 64
+/* Separate native service results from their Win32 error translation. */
+static void test_rv64_pipe_status(void)
+{
+    HANDLE server = NULL, client = NULL, event;
+    IO_STATUS_BLOCK listen_io, open_io, read_io, write_io, cancel_io;
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING name;
+    NTSTATUS status;
+    char sent = 'x', received = 0;
+
+    event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ok(!!event, "CreateEvent failed %lu\n", GetLastError());
+    if (!event) return;
+
+    status = create_pipe(&server, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+    ok(!status, "RV64 pipe create status %08lx\n", status);
+    if (status) goto done;
+    memset(&listen_io, 0xcc, sizeof(listen_io));
+    status = listen_pipe(server, event, &listen_io, FALSE);
+    ok(status == STATUS_PENDING, "RV64 pipe listen status %08lx\n", status);
+    if (status != STATUS_PENDING) goto done;
+
+    pRtlInitUnicodeString(&name, testpipe_nt);
+    InitializeObjectAttributes(&attr, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    memset(&open_io, 0xcc, sizeof(open_io));
+    status = NtCreateFile(&client, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &attr,
+                          &open_io, NULL, 0, 0, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    ok(!status, "RV64 native pipe open status %08lx iosb %08lx handle %p\n", status, open_io.Status, client);
+    ok(status == open_io.Status, "RV64 pipe open status mismatch %08lx/%08lx\n", status, open_io.Status);
+    ok(WaitForSingleObject(event, 1000) == WAIT_OBJECT_0, "RV64 pipe listen not completed\n");
+    if (status || !client) goto done;
+    ResetEvent(event);
+
+    memset(&read_io, 0xcc, sizeof(read_io));
+    status = NtReadFile(server, event, NULL, NULL, &read_io, &received, 1, NULL, NULL);
+    ok(status == STATUS_PENDING, "RV64 pipe read status %08lx\n", status);
+    if (status != STATUS_PENDING) goto done;
+    memset(&write_io, 0xcc, sizeof(write_io));
+    status = NtWriteFile(client, NULL, NULL, NULL, &write_io, &sent, 1, NULL, NULL);
+    ok(!status && !write_io.Status && write_io.Information == 1,
+       "RV64 pipe write status %08lx iosb %08lx bytes %Iu\n", status, write_io.Status, write_io.Information);
+    if (WaitForSingleObject(event, 1000) == WAIT_OBJECT_0)
+        ok(!read_io.Status && read_io.Information == 1 && received == sent,
+           "RV64 pipe read iosb %08lx bytes %Iu data %02x\n", read_io.Status, read_io.Information, received);
+    else
+    {
+        ok(0, "RV64 pipe read did not complete\n");
+        goto done;
+    }
+
+    ResetEvent(event);
+    status = NtReadFile(server, event, NULL, NULL, &read_io, &received, 1, NULL, NULL);
+    ok(status == STATUS_PENDING, "RV64 second pipe read status %08lx\n", status);
+    if (status == STATUS_PENDING)
+    {
+        memset(&cancel_io, 0xcc, sizeof(cancel_io));
+        status = pNtCancelIoFile(server, &cancel_io);
+        ok(!status && !cancel_io.Status && !cancel_io.Information,
+           "RV64 cancel status %08lx iosb %08lx bytes %Iu\n", status, cancel_io.Status, cancel_io.Information);
+        ok(WaitForSingleObject(event, 1000) == WAIT_OBJECT_0, "RV64 cancelled read not completed\n");
+        ok(read_io.Status == STATUS_CANCELLED, "RV64 cancelled read status %08lx\n", read_io.Status);
+    }
+
+done:
+    if (client) NtClose(client);
+    if (server) NtClose(server);
+    CloseHandle(event);
+}
+#endif
+
 START_TEST(pipe)
 {
     char **argv;
@@ -3161,6 +3232,11 @@ START_TEST(pipe)
         }
         return;
     }
+
+#if defined(__riscv) && __riscv_xlen == 64
+    trace("starting RV64 native status consistency tests\n");
+    test_rv64_pipe_status();
+#endif
 
     trace("starting invalid create tests\n");
     test_create_invalid();
