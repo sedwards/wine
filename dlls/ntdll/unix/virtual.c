@@ -3513,6 +3513,14 @@ void virtual_init(void)
 #endif
     host_addr_space_limit = get_host_addr_space_limit();
     TRACE( "host addr space limit: %p\n", host_addr_space_limit );
+#if defined(__riscv) && __riscv_xlen == 64
+    /* Sv39/Sv48 hosts can expose less address space than the generic
+     * Windows 64-bit limit. Keep reported and actual allocation bounds
+     * consistent, using the existing host address-space probe. */
+    address_space_limit = min( address_space_limit, host_addr_space_limit );
+    user_space_limit = min( user_space_limit, address_space_limit );
+    working_set_limit = min( working_set_limit, address_space_limit );
+#endif
 
     mem_areas = anon_mmap_alloc( mem_areas_size * sizeof(*mem_areas), PROT_READ | PROT_WRITE );
     memcpy( mem_areas, initial_mem_areas, mem_areas_count * sizeof(*mem_areas) );
