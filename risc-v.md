@@ -1,6 +1,6 @@
 # Wine on Linux RISC-V64: getting started and development guide
 
-> **Experimental port — work in progress.** This guide describes the `risc-v` development branch of this fork, not an upstream-supported Wine configuration. Code merged into the branch is not necessarily verified on RISC-V hardware.
+> **Experimental port — work in progress.** This guide describes the `riscv64` development branch of this fork, not an upstream-supported Wine configuration. Code merged into the branch is not necessarily verified on RISC-V hardware.
 
 ## Source repository and WineHQ wiki checkpoint
 
@@ -8,16 +8,16 @@ This is an independent experimental development fork of Wine, not an
 official upstream Wine release or an upstream-supported architecture.
 
 - **GitHub fork:** [sedwards/wine](https://github.com/sedwards/wine)
-- **Active development branch:** [risc-v](https://github.com/sedwards/wine/tree/risc-v)
-- **Living development guide:** [risc-v.md](https://github.com/sedwards/wine/blob/risc-v/risc-v.md)
-- **NTDLL stack layout:** [RISCV64-stack-layout.md](https://github.com/sedwards/wine/blob/risc-v/dlls/ntdll/RISCV64-stack-layout.md)
+- **Active development branch:** [riscv64](https://github.com/sedwards/wine/tree/riscv64)
+- **Living development guide:** [risc-v.md](https://github.com/sedwards/wine/blob/riscv64/risc-v.md)
+- **NTDLL stack layout:** [RISCV64-stack-layout.md](https://github.com/sedwards/wine/blob/riscv64/dlls/ntdll/RISCV64-stack-layout.md)
 - **Upstream project:** [WineHQ](https://www.winehq.org/)
 - **Source checkpoint (November 27, 2026):** [0db331e6fc58](https://github.com/sedwards/wine/tree/0db331e6fc589c32eb0f8da68752fcea47eff43a), including the latest experimental SEH code and stack layout notes.
 
 To reproduce the checkpoint rather than follow the moving branch:
 
 ```sh
-git clone --branch risc-v https://github.com/sedwards/wine.git wine-riscv64
+git clone --branch riscv64 https://github.com/sedwards/wine.git wine-riscv64
 cd wine-riscv64
 git switch --detach 0db331e6fc589c32eb0f8da68752fcea47eff43a
 ```
@@ -33,7 +33,7 @@ when reproducing the checkpoint.
 
 The immediate goal is to build and run Wine's **native Linux RISC-V64 / Winelib (ELF)** path, then make thread startup, syscall dispatch, exception handling, context restoration, and unwinding reliable. This is distinct from running existing x86/x86-64 Windows binaries.
 
-- **Current development branch:** `risc-v`. The historical `riscv64-context-experimental` branch was incorporated into it.
+- **Current development branch:** `riscv64`. The historical `riscv64-context-experimental` branch was incorporated into it.
 - **Primary target:** a Linux RISC-V64 machine, such as the Orange Pi RV, with a native GCC toolchain.
 - **Near-term objective:** stabilize native Winelib process creation, NTDLL regression tests, exception continuation, callbacks and GUI startup on hardware.
 - **Future possibilities:** native RISC-V64 Windows PE/COFF binaries, RISC-V vector support, and x86/x86-64 translation. None is a prerequisite for the ELF bring-up.
@@ -73,15 +73,15 @@ A native 64-bit RISC-V compiler should report `__riscv_xlen 64`.
 ```sh
 git clone https://github.com/sedwards/wine.git
 cd wine
-git switch risc-v
+git switch riscv64
 ```
 
 For an existing checkout:
 
 ```sh
 git fetch origin
-git switch risc-v
-git pull --ff-only origin risc-v
+git switch riscv64
+git pull --ff-only origin riscv64
 ```
 
 Use a **separate build directory** when practical, so generated files and configuration changes are isolated:
@@ -644,3 +644,45 @@ and prefix installation. Inspect failures with +seh,+riscv64 and targeted
 WINE_RISCV_DIAG=1 tracing. A completed test summary, not merely an exit
 status, is required to claim the new tests passed. The changes in this
 section are source-reviewed but not yet compiled or hardware-validated.
+
+## Wine 12.0 release-candidate integration: virtual regression checkpoint
+
+The active branch has been renamed to [riscv64](https://github.com/sedwards/wine/tree/riscv64).
+The earlier pinned checkpoints remain historical references. The developer
+reports synchronization with the Wine 12.0 release-candidate source and
+is working through the NTDLL regression suites individually.
+
+The virtual test on the Orange Pi RV reported a 4096-byte page size,
+expected/tolerated allocation-limit failures, stack commitment TODOs,
+and a child CreateProcessA failure (error 2). Subsequent remote mappings
+failed with STATUS_INVALID_HANDLE (0xc0000008). The test ultimately raised
+an unhandled access violation after failed image mappings and a potential
+unsigned size underflow. There was no completed test summary.
+
+| Commit | Change |
+| --- | --- |
+| 30789c8a0ec0 | Search for an existing native .exe.so image when the Windows-visible .exe name cannot be found. |
+| 13aa1166483b | Quote the child command line, report its executable name, initialize process information and stop dependent remote mapping tests if child creation fails. |
+| 3c0c2548b4e7 | Guard image-offset mapping, allocation and buffer comparison against invalid results and size underflow. |
+| 6d4e655291d1 | Handle UNKNOWN processor architecture in native RV64 GetSystemInfo without assigning an unofficial Windows ABI value. |
+| 4fefbfe6698c6 | Consolidate 64-bit protection-table initialization, retaining the RV64 mmap-backed table. |
+| a22c3cbdeea0 | Clamp native RV64 allocation/reporting limits to the detected host address space. |
+| 30ee2f88a167 | Add a bounded native test executable self-launch check. |
+
+The existing Unix ELF process-image path remains responsible for image
+loading. The new fallback is limited to missing .exe names and does not
+override an existing PE file. Child creation failures remain visible as
+failed assertions, not todos. Remote mapping correctness requires a
+successful child launch and a fresh completed test run.
+
+The stack allocation function and host address-space probe were compared
+with master and found identical. Stack commitment TODOs are left intact;
+they are not evidence of an RV64-specific regression. The CPU machine
+identifier remains IMAGE_FILE_MACHINE_RISCV64, while SYSTEM_INFO retains
+PROCESSOR_ARCHITECTURE_UNKNOWN because no Windows RV64 architecture
+constant is defined. No speculative public ABI value has been introduced.
+
+Rebuild and run the virtual suite, recording its exit status, complete
+summary and first failure. Test child launch in thread, sync, pipe and
+process next. The changes above are source-reviewed, not yet compiled
+or hardware-validated.
