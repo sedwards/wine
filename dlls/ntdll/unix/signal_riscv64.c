@@ -197,7 +197,10 @@ NTSTATUS signal_set_full_context( CONTEXT *context )
          (unsigned long long)context->Gpr.X[1], context->ContextFlags);
     status = NtSetContextThread( GetCurrentThread(), context );
 
-    if (!status && frame && (context->ContextFlags & (CONTEXT_INTEGER & ~CONTEXT_RISCV64)))
+    /* NtContinue/NtContinueEx deliberately resume the supplied a0 rather
+     * than returning their own status. Unlike NtSetContextThread, this
+     * is a full execution-context transition. */
+    if (!status && frame && (context->ContextFlags & CONTEXT_INTEGER) == CONTEXT_INTEGER)
         frame->restore_flags |= CONTEXT_INTEGER & ~CONTEXT_RISCV64;
 
     return status;
@@ -313,7 +316,15 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
         frame->fcsr = context->Fcsr;
     }
 
-    frame->restore_flags |= flags & (CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT);
+    /* Match the native ARM64 and x86-64 ports: updating the saved
+     * integer context does not authorize replacing the service result.
+     * In particular, usr1_handler() can update this frame while an I/O
+     * or memory syscall is still running. The dispatcher must return
+     * that service's a0, not the argument saved on entry.
+     * Only an explicit continuation (signal_set_full_context) requests
+     * restoration of the complete integer register image. Do not clear
+     * an already pending explicit restoration request here. */
+    frame->restore_flags |= flags & ((CONTEXT_CONTROL | CONTEXT_FLOATING_POINT) & ~CONTEXT_RISCV64);
     WARN("RISCV64 saved frame pc=%016llx sp=%016llx ra=%016llx flags=%08x\n",
          (unsigned long long)frame->pc, (unsigned long long)frame->sp,
          (unsigned long long)frame->ra, frame->restore_flags);
