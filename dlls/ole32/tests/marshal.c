@@ -31,6 +31,7 @@
 #include "olectl.h"
 #include "shlguid.h"
 #include "shobjidl.h"
+#include "servprov.h"
 
 #include "wine/test.h"
 
@@ -4881,6 +4882,97 @@ static void test_mta_creation_thread_change_apartment(void)
     CoUninitialize();
 }
 
+#if defined(__riscv) && __riscv_xlen == 64
+struct rv64_service_provider
+{
+    IServiceProvider IServiceProvider_iface;
+    LONG refs;
+};
+
+static HRESULT WINAPI rv64_provider_QueryInterface(IServiceProvider *iface, REFIID iid, void **out)
+{
+    *out = NULL;
+    if (!IsEqualIID(iid, &IID_IUnknown) && !IsEqualIID(iid, &IID_IServiceProvider))
+        return E_NOINTERFACE;
+    *out = iface;
+    IServiceProvider_AddRef(iface);
+    return S_OK;
+}
+
+static ULONG WINAPI rv64_provider_AddRef(IServiceProvider *iface)
+{
+    struct rv64_service_provider *provider = CONTAINING_RECORD(iface, struct rv64_service_provider, IServiceProvider_iface);
+    return InterlockedIncrement(&provider->refs);
+}
+
+static ULONG WINAPI rv64_provider_Release(IServiceProvider *iface)
+{
+    struct rv64_service_provider *provider = CONTAINING_RECORD(iface, struct rv64_service_provider, IServiceProvider_iface);
+    return InterlockedDecrement(&provider->refs);
+}
+
+static HRESULT WINAPI rv64_provider_QueryService(IServiceProvider *iface, REFGUID service, REFIID iid, void **out)
+{
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static const IServiceProviderVtbl rv64_provider_vtbl =
+{
+    rv64_provider_QueryInterface,
+    rv64_provider_AddRef,
+    rv64_provider_Release,
+    rv64_provider_QueryService
+};
+
+/* Exercise the same interface and marshal flags as combase's local-server
+ * stream. Do not register an override: a clean prefix must provide it. */
+static void test_rv64_service_provider(void)
+{
+    static struct rv64_service_provider provider = { { &rv64_provider_vtbl }, 1 };
+    IUnknown *unk = (IUnknown *)&provider.IServiceProvider_iface;
+    IPSFactoryBuffer *factory = NULL;
+    IRpcStubBuffer *stub = NULL;
+    IStream *stream = NULL;
+    CLSID clsid;
+    LARGE_INTEGER zero = {{0}};
+    HRESULT hr;
+
+    trace("RV64 IServiceProvider registration and marshal test\n");
+    hr = CoGetPSClsid(&IID_IServiceProvider, &clsid);
+    ok(hr == S_OK, "IServiceProvider proxy CLSID lookup failed %#lx\n", hr);
+    if (FAILED(hr)) return;
+    trace("IServiceProvider proxy CLSID %s\n", wine_dbgstr_guid(&clsid));
+
+    hr = CoGetClassObject(&clsid, CLSCTX_INPROC_SERVER, NULL, &IID_IPSFactoryBuffer, (void **)&factory);
+    ok(hr == S_OK, "IServiceProvider proxy factory activation failed %#lx\n", hr);
+    if (FAILED(hr)) return;
+
+    hr = IPSFactoryBuffer_CreateStub(factory, &IID_IServiceProvider, unk, &stub);
+    ok(hr == S_OK, "IServiceProvider CreateStub failed %#lx\n", hr);
+    if (stub) IRpcStubBuffer_Release(stub);
+    IPSFactoryBuffer_Release(factory);
+
+    hr = CreateStreamOnHGlobal(NULL, TRUE, &stream);
+    ok(hr == S_OK, "CreateStreamOnHGlobal failed %#lx\n", hr);
+    if (FAILED(hr)) return;
+
+    hr = CoMarshalInterface(stream, &IID_IServiceProvider, unk, MSHCTX_LOCAL, NULL, MSHLFLAGS_TABLESTRONG);
+    ok(hr == S_OK, "IServiceProvider local marshal failed %#lx\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        hr = IStream_Seek(stream, zero, STREAM_SEEK_SET, NULL);
+        ok(hr == S_OK, "IStream_Seek failed %#lx\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            hr = CoReleaseMarshalData(stream);
+            ok(hr == S_OK, "CoReleaseMarshalData failed %#lx\n", hr);
+        }
+    }
+    IStream_Release(stream);
+}
+#endif
+
 START_TEST(marshal)
 {
     HMODULE hOle32 = GetModuleHandleA("ole32");
@@ -4909,6 +5001,10 @@ START_TEST(marshal)
     test_mta_creation_thread_change_apartment();
 
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+
+#if defined(__riscv) && __riscv_xlen == 64
+    test_rv64_service_provider();
+#endif
 
     /* FIXME: test CoCreateInstanceEx */
 
