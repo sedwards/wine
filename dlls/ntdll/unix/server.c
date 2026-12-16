@@ -399,6 +399,12 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
 
     memset( result, 0, sizeof(*result) );
 
+#if defined(__riscv) && __riscv_xlen == 64
+    if (call->type == APC_MAP_VIEW || call->type == APC_MAP_VIEW_EX || call->type == APC_UNMAP_VIEW)
+        TRACE( "RV64 remote mapping APC enter type=%u self=%d teb=%p\n",
+               call->type, self, get_thread_data() ? get_thread_data()->teb : NULL );
+#endif
+
     switch (call->type)
     {
     case APC_NONE:
@@ -709,6 +715,19 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
         server_protocol_error( "get_apc_request: bad type %d\n", call->type );
         break;
     }
+
+#if defined(__riscv) && __riscv_xlen == 64
+    if (call->type == APC_MAP_VIEW)
+        TRACE( "RV64 remote mapping APC leave status=%08x addr=%p size=%lx\n",
+               result->map_view.status, wine_server_get_ptr(result->map_view.addr),
+               (unsigned long)result->map_view.size );
+    else if (call->type == APC_MAP_VIEW_EX)
+        TRACE( "RV64 remote mapping APC EX leave status=%08x addr=%p size=%lx\n",
+               result->map_view_ex.status, wine_server_get_ptr(result->map_view_ex.addr),
+               (unsigned long)result->map_view_ex.size );
+    else if (call->type == APC_UNMAP_VIEW)
+        TRACE( "RV64 remote unmap APC leave status=%08x\n", result->unmap_view.status );
+#endif
 }
 
 
