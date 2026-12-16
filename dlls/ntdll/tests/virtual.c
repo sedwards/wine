@@ -3451,6 +3451,8 @@ static void test_query_image_information(void)
 
     NtUnmapViewOfSection( NtCurrentProcess(), ptr );
 
+    CloseHandle( file );
+
     /* partial image mapping */
 
     file = CreateFileA( "c:\\windows\\system32\\kernel32.dll", GENERIC_READ, FILE_SHARE_READ, NULL,
@@ -3482,6 +3484,8 @@ static void test_query_image_information(void)
         "wrong signing level %u\n", info.ImageSigningLevel );
 
     NtUnmapViewOfSection( NtCurrentProcess(), ptr );
+
+    CloseHandle( file );
 
     file = CreateFileA( "c:\\windows\\system32\\kernel32.dll", GENERIC_READ, FILE_SHARE_READ, NULL,
                         OPEN_EXISTING, 0, 0 );
@@ -3515,8 +3519,17 @@ static void test_query_image_information(void)
 
     /* non-image mapping */
 
+#if defined(__riscv) && __riscv_xlen == 64
+    /* A native Winelib placeholder may be smaller than 64 KiB on disk.
+     * Map the whole actual file; the image-information assertions below
+     * are about a data view, not its minimum size. */
+    mapping = CreateFileMappingA( file, NULL, PAGE_READONLY, 0, 0, NULL );
+#else
     mapping = CreateFileMappingA( file, NULL, PAGE_READONLY, 0, 0x10000, NULL );
-    ok( mapping != 0, "CreateFileMapping failed\n" );
+#endif
+    ok( mapping != 0, "CreateFileMapping failed, error %lu\n", GetLastError() );
+    CloseHandle( file );
+    if (!mapping) goto pagefile_mapping;
 
     ptr = NULL;
     size = 0;
@@ -3524,9 +3537,10 @@ static void test_query_image_information(void)
     status = NtMapViewOfSection( mapping, NtCurrentProcess(), &ptr, 0, 0, &offset, &size, 1, 0, PAGE_READONLY );
     ok( status == STATUS_SUCCESS, "Unexpected status %08lx\n", status );
     NtClose( mapping );
+    if (!NT_SUCCESS(status)) goto pagefile_mapping;
 
     memset( &info, 0xcc, sizeof(info) );
-    status = NtQueryVirtualMemory( NtCurrentProcess(), (char *)ptr + 0x1234, MemoryImageInformation,
+    status = NtQueryVirtualMemory( NtCurrentProcess(), (char *)ptr + min( size - 1, 0x1234 ), MemoryImageInformation,
                                    &info, sizeof(info), &len );
     ok( status == STATUS_SUCCESS, "Unexpected status %08lx\n", status );
     ok( !info.ImageBase, "wrong image base %p/%p\n", info.ImageBase, ptr );
@@ -3535,6 +3549,7 @@ static void test_query_image_information(void)
 
     NtUnmapViewOfSection( NtCurrentProcess(), ptr );
 
+pagefile_mapping:
     /* pagefile mapping */
 
     mapping = CreateFileMappingA( INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x10000, NULL );
