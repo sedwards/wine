@@ -1584,14 +1584,15 @@ static ULONG_PTR __attribute__((used)) riscv64_dispatch_syscall( ULONG id, const
     /* LP64D uses eight argument registers followed by consecutive stack
      * slots. Preserve the full pointer-sized result for every service. */
     entry_frame = get_syscall_frame( data );
-    TRACE( "RV64-SVC enter id=%04x argc=%u frame=%p a0=%#Ix a1=%#Ix\n", id, argc, entry_frame, argv[0], argv[1] );
+    TRACE( "RV64-SVC enter id=%04x argc=%u frame=%p a0=%#lx a1=%#lx\n", id, argc, entry_frame,
+           (unsigned long)argv[0], (unsigned long)argv[1] );
     if (table_id || !riscv64_call_typed_service( (ULONG_PTR)service, argc, argv, &result ))
         result = service( argv[0], argv[1], argv[2], argv[3],
                           argv[4], argv[5], argv[6], argv[7],
                           argv[8], argv[9], argv[10], argv[11],
                           argv[12], argv[13], argv[14], argv[15],
                           argv[16], argv[17], argv[18], argv[19] );
-    TRACE( "RV64-SVC leave id=%04x result=%#Ix frame=%p active=%p\n", id, result,
+    TRACE( "RV64-SVC leave id=%04x result=%#lx frame=%p active=%p\n", id, (unsigned long)result,
            entry_frame, get_syscall_frame( data ) );
     return result;
 }
@@ -1727,6 +1728,7 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "mv t0, sp\n\t"
                    "addi sp, sp, -16\n\t"
                    "sd t0, 0(sp)\n\t"
+                   "mv a1, a0\n\t" /* raw service result, before context restoration */
                    "mv a0, t0\n\t"
                    "call " __ASM_NAME("riscv64_finish_syscall") "\n\t"
                    "ld a0, 0(sp)\n\t"
@@ -1735,6 +1737,7 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "1:\t mv t0, sp\n\t"
                    "addi sp, sp, -16\n\t"
                    "sd a0, 0(sp)\n\t"
+                   "mv a1, a0\n\t" /* raw service result, before context restoration */
                    "mv a0, t0\n\t"
                    "call " __ASM_NAME("riscv64_finish_syscall") "\n\t"
                    "ld a0, 0(sp)\n\t"
@@ -2045,11 +2048,14 @@ static struct syscall_frame *__attribute__((used)) riscv64_prepare_syscall( void
 
 /* Called while sp still points to the completed frame.  The caller must
  * preserve the service return value across this C call. */
-static void __attribute__((used)) riscv64_finish_syscall( struct syscall_frame *frame )
+static void __attribute__((used)) riscv64_finish_syscall( struct syscall_frame *frame, ULONG_PTR result )
 {
     struct thread_data *data = get_thread_data();
 
     if (!data || !data->teb || !frame) return;
+    TRACE( "RV64-SVC finish frame=%p active=%p result=%#lx flags=%#x saved_a0=%#lx\n",
+           frame, get_syscall_frame( data ), (unsigned long)result, frame->restore_flags,
+           (unsigned long)frame->x[10] );
     if (get_syscall_frame( data ) != frame)
     {
         ERR( "RV64-FRAME finish ownership mismatch completed=%p active=%p\n",
@@ -2197,6 +2203,7 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "mv t0, sp\n\t"
                    "addi sp, sp, -16\n\t"
                    "sd t0, 0(sp)\n\t"
+                   "mv a1, a0\n\t" /* raw service result, before context restoration */
                    "mv a0, t0\n\t"
                    "call " __ASM_NAME("riscv64_finish_syscall") "\n\t"
                    "ld a0, 0(sp)\n\t"
@@ -2206,6 +2213,7 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "mv t0, sp\n\t"
                    "addi sp, sp, -16\n\t"
                    "sd a0, 0(sp)\n\t"
+                   "mv a1, a0\n\t" /* raw service result, before context restoration */
                    "mv a0, t0\n\t"
                    "call " __ASM_NAME("riscv64_finish_syscall") "\n\t"
                    "ld a0, 0(sp)\n\t"
