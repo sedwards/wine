@@ -4823,6 +4823,15 @@ void loader_init( CONTEXT *context, void **entry )
         peb->TlsExpansionBitmap = &tls_expansion_bitmap;
         peb->LoaderLock         = &loader_section;
         peb->ProcessHeap        = RtlCreateHeap( HEAP_GROWABLE, NULL, 0, 0, NULL, NULL );
+#if defined(__riscv) && __riscv_xlen == 64
+        TRACE( "RV64-HEAP loader teb=%p peb=%p heap=%p tls_count=%u\n", NtCurrentTeb(), peb,
+               peb->ProcessHeap, (unsigned int)tls_module_count );
+#endif
+        if (!peb->ProcessHeap)
+        {
+            ERR( "Failed to initialize process heap\n" );
+            NtTerminateProcess( GetCurrentProcess(), STATUS_NO_MEMORY );
+        }
 
         RtlInitializeBitMap( &tls_bitmap, peb->TlsBitmapBits, sizeof(peb->TlsBitmapBits) * 8 );
         RtlInitializeBitMap( &tls_expansion_bitmap, peb->TlsExpansionBitmapBits,
