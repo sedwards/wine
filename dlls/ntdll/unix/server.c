@@ -799,6 +799,10 @@ unsigned int server_select( const union select_op *select_op, data_size_t size, 
             }
             SERVER_END_REQ;
 
+#if defined(__riscv) && __riscv_xlen == 64
+            TRACE( "RV64-WAIT reply cookie=%p status=%08x signaled=%d apc=%x\n",
+                   &cookie, ret, signaled, apc_handle );
+#endif
             if (ret != STATUS_KERNEL_APC) break;
             invoke_system_apc( &reply_data.call, &result, FALSE );
 
@@ -810,6 +814,9 @@ unsigned int server_select( const union select_op *select_op, data_size_t size, 
         if (signaled) break;
 
         ret = wait_select_reply( data->wait_fd, &cookie );
+#if defined(__riscv) && __riscv_xlen == 64
+        TRACE( "RV64-WAIT wake cookie=%p status=%08x\n", &cookie, ret );
+#endif
     }
     while (ret == STATUS_USER_APC || ret == STATUS_KERNEL_APC);
 
