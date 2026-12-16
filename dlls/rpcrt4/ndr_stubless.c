@@ -1090,14 +1090,24 @@ static void **args_regs_to_stack( void **regs, void **fpu_regs, const NDR_PROC_P
     if (ext->Size < sizeof(*ext) + 3) return NULL;
     data = (unsigned char *)(ext + 1);
     params = data[0] + (data[1] << 8);
-    if (!(stack = malloc( params * sizeof(*stack) ))) return NULL;
+    if (!(stack = calloc( params, sizeof(*stack) ))) return NULL;
     size = min( ext->Size - sizeof(*ext) - 3, data[2] );
     data += 3;
     for (i = pos = 0; i < size; i++, pos++)
     {
         if (data[i] < 0x80) continue;
         else if (data[i] < 0x80 + nb_gpregs) stack[pos] = regs[data[i] - 0x80];
-        else if (data[i] < 0x94) stack[pos] = fpu_regs[data[i] - 0x80 - nb_gpregs];
+        else if (data[i] < 0x94)
+        {
+#if defined(__riscv) && __riscv_xlen == 64
+            if (data[i] >= 0x90)
+            {
+                free( stack );
+                RpcRaiseException( RPC_X_BAD_STUB_DATA );
+            }
+#endif
+            stack[pos] = fpu_regs[data[i] - 0x80 - nb_gpregs];
+        }
         else if (data[i] == 0x9d) /* repeat */
         {
             if (i + 3 >= size) break;
@@ -1142,6 +1152,9 @@ LONG_PTR WINAPI ndr_stubless_client_call( unsigned int index, void **args, void 
                 for (int i = 0; i < 4; i++, fpu_mask >>= 2) if (fpu_mask & 3) args[i] = fpu_regs[i];
 #else
                 stack_top = args_regs_to_stack( args, fpu_regs, hdr );
+#if defined(__riscv) && __riscv_xlen == 64
+                if (!stack_top) RpcRaiseException( RPC_X_BAD_STUB_DATA );
+#endif
 #endif
             }
         }
