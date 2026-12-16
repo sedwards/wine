@@ -729,3 +729,57 @@ the parent normally terminates the child after the mapping tests.
 
 Stack TODOs remain unchanged. All changes above are source-reviewed,
 not compiled or hardware-validated.
+
+## Virtual regression completion and remaining RV64 ABI fixes (December 15, 2026)
+
+The reported hardware run following the relocatable syscall series
+completed **2462 tests (112 todo, 0 flaky, 17 failures), 1 skipped**.
+This is the first completed virtual-suite baseline reported in this
+development sequence. Eight ordinary failures concern the low-byte
+semantics of NtQueryDefaultLocale; seven concern image/data mappings;
+two report the remote mapping child dying (status 0xffffffff).
+The child logged an invalid null heap and a fault at address 0x8a0.
+The cause of the null heap is not yet confirmed.
+
+| Commit | Change |
+| --- | --- |
+| 30c60247c255 | Normalize the locale syscall BOOLEAN and LANGID arguments before the generic LP64D service call. |
+| 8042352da8fb | Return the actual native Winelib image size from ELF builtin lookup. |
+| ff8e3ce9a07d | Map explicit PAGE_READONLY fake PE image sections independently of the executable ELF builtin. |
+| 6d98bfbaa1d1 | Exercise a regular data mapping over the actual placeholder file size, with handle cleanup. |
+| 2698feae4761 | Initialize remote APC extended parameters, close rejected mapping handles, and trace TEB/PEB/heap/native TP/syscall-frame state. |
+| a317bce7a388 | Test a wide argument to the locale setter and guard independent image mapping assertions. |
+| bf304c83c1c6 | Update the native NTDLL startup lookup to supply the new image-size output. |
+| 84be6da2401b | Stop RV64 RtlAllocateHeap from dereferencing a null heap after lookup fails; report the caller and heap state. |
+| 12b48791623f | Avoid dereferencing an absent PEB in the invalid-heap diagnostic. |
+| bd35fdddda47 | Keep an independent image view mapped so relocation assertions do not depend on an ELF module occupying its placeholder PE address. |
+
+The existing syscall argument table specifies slot counts, not scalar
+widths. The locale correction is deliberately targeted; full typed
+syscall normalization (including other narrow arguments and LP64D
+32-bit extension rules) remains a separate task. No blanket masking of
+64-bit values is used.
+
+Explicit read-only placeholder image mapping is experimental. It uses
+the existing PE mapper and its real status and size, not a synthesized
+relocation status. Executable module loading continues to use the native
+ELF fallback. The independent view may expose limitations of small
+placeholder images, including tests requiring a sufficiently large
+image for nonzero offsets. The existing upstream partial-image and stack
+commitment TODOs are retained; complete partial-image semantics have not
+been implemented by this series.
+
+RtlAllocateHeap previously continued after unsafe_heap_from_handle
+returned NULL, using an uninitialized flags output and potentially
+accessing heap->bins. This is a plausible explanation for the observed
+fault, not proof of the caller or of the reason a null heap was passed.
+The RV64 guard returns an invalid-handle failure and records the caller.
+Remote APC traces should distinguish a lost PEB heap from an invalid
+argument or corrupted execution context. The root cause still requires
+hardware tracing and symbolization.
+
+All changes in this section are source-only and have not been compiled
+or validated on the board. Rebuild, rerun the complete virtual suite,
+then compare against the 2462-test baseline. Because regression coverage
+has been added, compare failure locations as well as totals. Do not
+report zero failures until a new test summary confirms it.
