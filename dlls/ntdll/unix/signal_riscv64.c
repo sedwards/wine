@@ -20,6 +20,7 @@
 # include <sys/uio.h>
 #endif
 #include <unistd.h>
+#include <fcntl.h>
 
 #ifdef HAVE_SYS_PARAM_H
 # include <sys/param.h>
@@ -651,6 +652,8 @@ struct riscv64_continuation_data
     ULONG_PTR last_fault_pc;
     ULONG_PTR last_fault_sp;
     unsigned int repeated_faults;
+    unsigned int descending_faults;
+    ULONG_PTR first_fault_sp;
     ULONG_PTR last_continue_pc;
     ULONG_PTR last_continue_sp;
     unsigned int repeated_continuations;
@@ -895,38 +898,6 @@ static void riscv64_fault_handler( int sig, siginfo_t *info, void *opaque )
         riscv64_report_missing_thread_data( sig, info, uc );
         _exit( 128 + sig );
     }
-    /* Repeated faults at one instruction with a descending stack indicate
-     * recursive exception dispatch.  Stop before exhausting the stack and
-     * destroying the original evidence.  State is per Wine thread, not TLS. */
-    if (data->teb)
-    {
-        struct riscv64_continuation_data *state = riscv64_continuation_data( data );
-        ULONG_PTR pc = PC_sig( uc );
-        if (pc == state->last_fault_pc && sp < state->last_fault_sp &&
-            state->last_fault_sp - sp <= 0x10000)
-            ++state->repeated_faults;
-        else
-            state->repeated_faults = 0;
-        state->last_fault_pc = pc;
-        state->last_fault_sp = sp;
-        if (state->repeated_faults >= 3)
-        {
-            RV64_CHECKPOINT( "recursive fault at identical PC; terminating before stack exhaustion" );
-            if (riscv64_transition_diag_enabled())
-            {
-                char buf[256], *p = buf;
-                p = riscv64_diag_text( p, "RV64-DIAG recursive exception pc=" );
-                p = riscv64_diag_hex( p, pc );
-                p = riscv64_diag_text( p, " sp=" );
-                p = riscv64_diag_hex( p, sp );
-                p = riscv64_diag_text( p, " teb=" );
-                p = riscv64_diag_hex( p, (ULONG_PTR)data->teb );
-                *p++ = '\n';
-                write( 2, buf, p - buf );
-            }
-            _exit( 128 + sig );
-        }
-    }
     rec.ExceptionAddress = (void *)(ULONG_PTR)PC_sig( uc );
     switch (sig)
     {
@@ -964,6 +935,96 @@ static void riscv64_fault_handler( int sig, siginfo_t *info, void *opaque )
         !virtual_handle_fault( data, &rec, (void *)sp )) return;
 
     if (handle_syscall_fault( data, uc, &rec, sig )) return;
+
+    /* Count only faults that need Windows exception dispatch. A handled
+     * guard-page fault is normal stack growth, not recursive SEH. */
+    if (data->teb)
+    {
+        struct riscv64_continuation_data *state = riscv64_continuation_data( data );
+        ULONG_PTR pc = PC_sig( uc );
+        ULONG_PTR bottom = (ULONG_PTR)data->teb->DeallocationStack;
+        ULONG_PTR limit = (ULONG_PTR)data->teb->Tib.StackLimit;
+        ULONG_PTR top = (ULONG_PTR)data->teb->Tib.StackBase;
+        BOOL descending = sp < state->last_fault_sp &&
+                          state->last_fault_sp - sp <= 0x10000 &&
+                          sp >= bottom && sp < top;
+
+        if (descending)
+        {
+            ++state->descending_faults;
+            if (pc == state->last_fault_pc) ++state->repeated_faults;
+            else state->repeated_faults = 0;
+        }
+        else
+        {
+            state->descending_faults = state->repeated_faults = 0;
+            state->first_fault_sp = sp;
+        }
+        state->last_fault_pc = pc;
+        state->last_fault_sp = sp;
+
+        if (riscv64_transition_diag_enabled())
+        {
+            static unsigned int maps_dumped;
+            char buf[512], *p = buf;
+
+            p = riscv64_diag_text( p, "RV64-SEH dispatch pid=" );
+            p = riscv64_diag_dec( p, getpid() );
+            p = riscv64_diag_text( p, " tid=" );
+            p = riscv64_diag_dec( p, syscall( 178 ) );
+            p = riscv64_diag_text( p, " pc=" );
+            p = riscv64_diag_hex( p, pc );
+            p = riscv64_diag_text( p, " ra=" );
+            p = riscv64_diag_hex( p, RA_sig( uc ) );
+            p = riscv64_diag_text( p, " sp=" );
+            p = riscv64_diag_hex( p, sp );
+            p = riscv64_diag_text( p, " stack_start=" );
+            p = riscv64_diag_hex( p, bottom );
+            p = riscv64_diag_text( p, " stack_limit=" );
+            p = riscv64_diag_hex( p, limit );
+            p = riscv64_diag_text( p, " stack_base=" );
+            p = riscv64_diag_hex( p, top );
+            p = riscv64_diag_text( p, " descent=" );
+            p = riscv64_diag_hex( p, state->first_fault_sp >= sp ? state->first_fault_sp - sp : 0 );
+            p = riscv64_diag_text( p, " count=" );
+            p = riscv64_diag_dec( p, state->descending_faults );
+            p = riscv64_diag_text( p, " status=" );
+            p = riscv64_diag_hex( p, (unsigned int)rec.ExceptionCode );
+            *p++ = '\n';
+            write( 2, buf, p - buf );
+#ifdef __linux__
+            /* dladdr and loader locks are unsafe here. Capture the actual
+             * host mappings once per process for offline symbolization. */
+            if (!__atomic_exchange_n( &maps_dumped, 1, __ATOMIC_RELAXED ))
+            {
+                int fd = open( "/proc/self/maps", O_RDONLY | O_CLOEXEC );
+                if (fd >= 0)
+                {
+                    static const char begin[] = "RV64-MAPS begin (pid in preceding RV64-SEH record)\n";
+                    static const char end[] = "RV64-MAPS end\n";
+                    char maps[2048];
+                    ssize_t len;
+                    write( 2, begin, sizeof(begin) - 1 );
+                    while ((len = read( fd, maps, sizeof(maps) )) > 0)
+                        if (write( 2, maps, len ) != len) break;
+                    close( fd );
+                    write( 2, end, sizeof(end) - 1 );
+                }
+            }
+#endif
+        }
+        /* Preserve ordinary STATUS_STACK_OVERFLOW delivery. The broader
+         * multi-PC heuristic is opt-in because legitimate nested SEH
+         * can also consume stack. */
+        if (rec.ExceptionCode != STATUS_STACK_OVERFLOW &&
+            (state->repeated_faults >= 3 ||
+             (riscv64_transition_diag_enabled() && state->descending_faults >= 12)))
+        {
+            static const char msg[] = "RV64-SEH recursive descending faults; stopping diagnostic path\n";
+            write( 2, msg, sizeof(msg) - 1 );
+            _exit( 128 + sig );
+        }
+    }
 
     save_context( &context, uc );
     setup_raise_exception( data, uc, &rec, &context );
