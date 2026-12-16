@@ -1293,7 +1293,8 @@ static ULONG_PTR __attribute__((used)) riscv64_dispatch_syscall( ULONG id, const
     ULONG index = id & 0xfff;
     ULONG table_id = (id >> 12) & 3;
     ULONG arg_size;
-    ULONG_PTR argv[20] = {0};
+    ULONG_PTR argv[20] = {0}, result;
+    struct syscall_frame *entry_frame;
     unsigned int argc, i;
     /* RV64 uses a0-a7 followed by eight-byte stack slots.  Some
      * win32u services have 17 arguments; allow up to 20 in total. */
@@ -1354,11 +1355,16 @@ static ULONG_PTR __attribute__((used)) riscv64_dispatch_syscall( ULONG id, const
 
     /* LP64D uses eight argument registers followed by consecutive stack
      * slots. Preserve the full pointer-sized result for every service. */
-    return service( argv[0], argv[1], argv[2], argv[3],
-                    argv[4], argv[5], argv[6], argv[7],
-                    argv[8], argv[9], argv[10], argv[11],
-                    argv[12], argv[13], argv[14], argv[15],
-                    argv[16], argv[17], argv[18], argv[19] );
+    entry_frame = get_syscall_frame( data );
+    TRACE( "RV64-SVC enter id=%04x argc=%u frame=%p a0=%#Ix a1=%#Ix\n", id, argc, entry_frame, argv[0], argv[1] );
+    result = service( argv[0], argv[1], argv[2], argv[3],
+                      argv[4], argv[5], argv[6], argv[7],
+                      argv[8], argv[9], argv[10], argv[11],
+                      argv[12], argv[13], argv[14], argv[15],
+                      argv[16], argv[17], argv[18], argv[19] );
+    TRACE( "RV64-SVC leave id=%04x result=%#Ix frame=%p active=%p\n", id, result,
+           entry_frame, get_syscall_frame( data ) );
+    return result;
 }
 
 /* a0 points to 32 double registers followed by the floating-point CSR. */
