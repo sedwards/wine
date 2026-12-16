@@ -836,15 +836,15 @@ ownership and APC result handling should be driven by traces.
 git pull --ff-only origin riscv64
 make -j2
 
-WINEDEBUG=-all,+timestamp,+pid,+tid,trace+heap,trace+virtual,trace+server,trace+seh \\
+WINEDEBUG=-all,+timestamp,+pid,+tid,trace+heap,trace+virtual,trace+server,trace+seh \
     ./wine dlls/ntdll/tests/ntdll_test.exe.so virtual > /tmp/rv64-virtual-apc.log 2>&1
 printf 'virtual exit: %s\n' "$?"
 
-WINEDEBUG=-all,+timestamp,+pid,+tid,trace+file,trace+server,trace+seh \\
+WINEDEBUG=-all,+timestamp,+pid,+tid,trace+file,trace+server,trace+seh \
     ./wine dlls/ntdll/tests/ntdll_test.exe.so pipe > /tmp/rv64-pipe-status.log 2>&1
 printf 'pipe exit: %s\n' "$?"
 
-WINEDEBUG=-all,err+heap,warn+heap \\
+WINEDEBUG=-all,err+heap,warn+heap \
     ./wine dlls/ntdll/tests/ntdll_test.exe.so heap > /tmp/rv64-heap.log 2>&1
 printf 'heap exit: %s\n' "$?"
 ```
