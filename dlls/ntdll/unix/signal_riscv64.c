@@ -1058,6 +1058,20 @@ static void riscv64_sigreturn_handler( int sig, siginfo_t *info, void *opaque )
         if (i != 3 && i != 4) REGn_sig( i, uc ) = frame->x[i];
     REGn_sig( 1, uc ) = frame->ra;
     REGn_sig( 2, uc ) = frame->sp;
+    if (riscv64_transition_diag_enabled())
+    {
+        char buf[256], *p = buf;
+        p = riscv64_diag_text( p, "RV64-RETURN sigreturn frame=" );
+        p = riscv64_diag_hex( p, (ULONG_PTR)frame );
+        p = riscv64_diag_text( p, " flags=" );
+        p = riscv64_diag_hex( p, frame->restore_flags );
+        p = riscv64_diag_text( p, " restored_a0=" );
+        p = riscv64_diag_hex( p, REGn_sig( REG_A0, uc ) );
+        p = riscv64_diag_text( p, " target_pc=" );
+        p = riscv64_diag_hex( p, PC_sig( uc ) );
+        *p++ = '\n';
+        write( 2, buf, p - buf );
+    }
     /* gp and tp belong to the host ELF runtime; retain the signal-time values.
      * Check the entire integer image while the kernel's real signal context
      * is still available, rather than sampling C compiler-owned registers. */
@@ -1615,6 +1629,16 @@ static ULONG_PTR __attribute__((used)) riscv64_dispatch_syscall( ULONG id, const
                           argv[16], argv[17], argv[18], argv[19] );
     TRACE( "RV64-SVC leave id=%04x result=%#lx frame=%p active=%p\n", id, (unsigned long)result,
            entry_frame, get_syscall_frame( data ) );
+    if (entry_frame && entry_frame == get_syscall_frame( data ))
+    {
+        BOOL restore_integer = !!(entry_frame->restore_flags & (CONTEXT_INTEGER & ~CONTEXT_RISCV64));
+
+        TRACE( "RV64-RETURN id=%04x frame=%p original_a0=%#lx service_result=%#lx saved_a0=%#lx flags=%#x mode=%s selected_a0=%#lx\n",
+               id, entry_frame, (unsigned long)argv[0], (unsigned long)result,
+               (unsigned long)entry_frame->x[10], entry_frame->restore_flags,
+               restore_integer ? "integer-context" : "service-result",
+               (unsigned long)(restore_integer ? entry_frame->x[10] : result) );
+    }
     return result;
 }
 
@@ -2077,6 +2101,10 @@ static void __attribute__((used)) riscv64_finish_syscall( struct syscall_frame *
     TRACE( "RV64-SVC finish frame=%p active=%p result=%#lx flags=%#x saved_a0=%#lx\n",
            frame, get_syscall_frame( data ), (unsigned long)result, frame->restore_flags,
            (unsigned long)frame->x[10] );
+    TRACE( "RV64-RETURN finish frame=%p path=%s selected_a0=%#lx\n", frame,
+           frame->restore_flags & (CONTEXT_INTEGER & ~CONTEXT_RISCV64) ? "integer-context" :
+           frame->restore_flags & (CONTEXT_FULL & ~CONTEXT_RISCV64) ? "control-continuation" : "normal-return",
+           (unsigned long)(frame->restore_flags & (CONTEXT_INTEGER & ~CONTEXT_RISCV64) ? frame->x[10] : result) );
     if (get_syscall_frame( data ) != frame)
     {
         ERR( "RV64-FRAME finish ownership mismatch completed=%p active=%p\n",
