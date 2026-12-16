@@ -724,6 +724,15 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
     }
 
 #if defined(__riscv) && __riscv_xlen == 64
+    if (call->type == APC_MAP_VIEW || call->type == APC_MAP_VIEW_EX || call->type == APC_UNMAP_VIEW)
+    {
+        struct thread_data *data = get_thread_data();
+        TEB *teb = data ? data->teb : NULL;
+        TRACE( "RV64 remote APC exit type=%u teb=%p peb=%p heap=%p tp=%p frame=%p\n",
+               call->type, teb, teb ? teb->Peb : NULL,
+               teb && teb->Peb ? teb->Peb->ProcessHeap : NULL, __builtin_thread_pointer(),
+               data ? get_syscall_frame(data) : NULL );
+    }
     if (call->type == APC_MAP_VIEW)
         TRACE( "RV64 remote mapping APC leave status=%08x addr=%p size=%lx\n",
                result->map_view.status, wine_server_get_ptr(result->map_view.addr),
@@ -834,6 +843,9 @@ unsigned int server_wait( const union select_op *select_op, data_size_t size, UI
     }
 
     ret = server_select( select_op, size, flags, abs_timeout, NULL, &apc );
+#if defined(__riscv) && __riscv_xlen == 64
+    TRACE( "RV64-WAIT select flags=%x status=%08x\n", flags, ret );
+#endif
     if (ret == STATUS_USER_APC) return invoke_user_apc( NULL, &apc, ret );
 
     /* A test on Windows 2000 shows that Windows always yields during
@@ -855,7 +867,13 @@ unsigned int server_wait_for_object( HANDLE handle, BOOL alertable, const LARGE_
 
     select_op.wait.op = SELECT_WAIT;
     select_op.wait.handles[0] = wine_server_obj_handle( handle );
-    return server_wait( &select_op, offsetof( union select_op, wait.handles[1] ), flags, timeout );
+    {
+        unsigned int status = server_wait( &select_op, offsetof( union select_op, wait.handles[1] ), flags, timeout );
+#if defined(__riscv) && __riscv_xlen == 64
+        TRACE( "RV64-WAIT handle=%p alertable=%d status=%08x\n", handle, alertable, status );
+#endif
+        return status;
+    }
 }
 
 
