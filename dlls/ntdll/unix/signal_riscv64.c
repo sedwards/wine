@@ -1278,6 +1278,231 @@ void __attribute__((naked)) __wine_syscall_dispatcher_return( void )
     __asm__ volatile ( "tail " __ASM_NAME("riscv64_sigreturn_continue") "\n" );
 }
 
+/* Typed adapters for the NT services used by process initialization,
+ * virtual memory, named pipes and asynchronous I/O. The spec's argument
+ * slot counts cannot distinguish pointers, narrow scalars and enums.
+ * Use the actual Unix prototypes, including the LP64D NTSTATUS return
+ * convention. Unconverted services retain the existing generic bridge. */
+static BOOL riscv64_call_typed_service( ULONG_PTR service, unsigned int argc,
+                                        const ULONG_PTR *args, ULONG_PTR *result )
+{
+    if (service == (ULONG_PTR)NtAllocateVirtualMemory)
+    {
+        if (argc != 6) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtAllocateVirtualMemory( (HANDLE)args[0], (PVOID*)args[1],
+            (ULONG_PTR)args[2], (SIZE_T*)args[3], (ULONG)args[4], (ULONG)args[5] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtAllocateVirtualMemoryEx)
+    {
+        if (argc != 7) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtAllocateVirtualMemoryEx( (HANDLE)args[0], (PVOID*)args[1],
+            (SIZE_T*)args[2], (ULONG)args[3], (ULONG)args[4], (MEM_EXTENDED_PARAMETER*)args[5],
+            (ULONG)args[6] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtFreeVirtualMemory)
+    {
+        if (argc != 4) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtFreeVirtualMemory( (HANDLE)args[0], (PVOID*)args[1],
+            (SIZE_T*)args[2], (ULONG)args[3] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtQueryVirtualMemory)
+    {
+        if (argc != 6) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtQueryVirtualMemory( (HANDLE)args[0], (LPCVOID)args[1],
+            (MEMORY_INFORMATION_CLASS)args[2], (PVOID)args[3], (SIZE_T)args[4], (SIZE_T*)args[5] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtMapViewOfSection)
+    {
+        if (argc != 10) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtMapViewOfSection( (HANDLE)args[0], (HANDLE)args[1], (PVOID*)args[2],
+            (ULONG_PTR)args[3], (SIZE_T)args[4], (const LARGE_INTEGER*)args[5], (SIZE_T*)args[6],
+            (SECTION_INHERIT)args[7], (ULONG)args[8], (ULONG)args[9] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtMapViewOfSectionEx)
+    {
+        if (argc != 9) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtMapViewOfSectionEx( (HANDLE)args[0], (HANDLE)args[1],
+            (PVOID*)args[2], (const LARGE_INTEGER*)args[3], (SIZE_T*)args[4], (ULONG)args[5], (ULONG)args[6],
+            (MEM_EXTENDED_PARAMETER*)args[7], (ULONG)args[8] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtUnmapViewOfSection)
+    {
+        if (argc != 2) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtUnmapViewOfSection( (HANDLE)args[0], (PVOID)args[1] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtCreateFile)
+    {
+        if (argc != 11) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtCreateFile( (PHANDLE)args[0], (ACCESS_MASK)args[1],
+            (POBJECT_ATTRIBUTES)args[2], (PIO_STATUS_BLOCK)args[3], (PLARGE_INTEGER)args[4], (ULONG)args[5],
+            (ULONG)args[6], (ULONG)args[7], (ULONG)args[8], (PVOID)args[9], (ULONG)args[10] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtOpenFile)
+    {
+        if (argc != 6) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtOpenFile( (PHANDLE)args[0], (ACCESS_MASK)args[1],
+            (POBJECT_ATTRIBUTES)args[2], (PIO_STATUS_BLOCK)args[3], (ULONG)args[4], (ULONG)args[5] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtCreateNamedPipeFile)
+    {
+        if (argc != 14) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtCreateNamedPipeFile( (PHANDLE)args[0], (ULONG)args[1],
+            (POBJECT_ATTRIBUTES)args[2], (PIO_STATUS_BLOCK)args[3], (ULONG)args[4], (ULONG)args[5],
+            (ULONG)args[6], (ULONG)args[7], (ULONG)args[8], (ULONG)args[9], (ULONG)args[10], (ULONG)args[11],
+            (ULONG)args[12], (PLARGE_INTEGER)args[13] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtReadFile)
+    {
+        if (argc != 9) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtReadFile( (HANDLE)args[0], (HANDLE)args[1],
+            (PIO_APC_ROUTINE)args[2], (PVOID)args[3], (PIO_STATUS_BLOCK)args[4], (PVOID)args[5],
+            (ULONG)args[6], (PLARGE_INTEGER)args[7], (PULONG)args[8] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtWriteFile)
+    {
+        if (argc != 9) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtWriteFile( (HANDLE)args[0], (HANDLE)args[1],
+            (PIO_APC_ROUTINE)args[2], (PVOID)args[3], (PIO_STATUS_BLOCK)args[4], (const void*)args[5],
+            (ULONG)args[6], (PLARGE_INTEGER)args[7], (PULONG)args[8] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtFsControlFile)
+    {
+        if (argc != 10) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtFsControlFile( (HANDLE)args[0], (HANDLE)args[1],
+            (PIO_APC_ROUTINE)args[2], (PVOID)args[3], (PIO_STATUS_BLOCK)args[4], (ULONG)args[5],
+            (PVOID)args[6], (ULONG)args[7], (PVOID)args[8], (ULONG)args[9] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtDeviceIoControlFile)
+    {
+        if (argc != 10) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtDeviceIoControlFile( (HANDLE)args[0], (HANDLE)args[1],
+            (PIO_APC_ROUTINE)args[2], (PVOID)args[3], (PIO_STATUS_BLOCK)args[4], (ULONG)args[5],
+            (PVOID)args[6], (ULONG)args[7], (PVOID)args[8], (ULONG)args[9] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtQueryInformationFile)
+    {
+        if (argc != 5) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtQueryInformationFile( (HANDLE)args[0], (PIO_STATUS_BLOCK)args[1],
+            (PVOID)args[2], (ULONG)args[3], (FILE_INFORMATION_CLASS)args[4] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtSetInformationFile)
+    {
+        if (argc != 5) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtSetInformationFile( (HANDLE)args[0], (PIO_STATUS_BLOCK)args[1],
+            (PVOID)args[2], (ULONG)args[3], (FILE_INFORMATION_CLASS)args[4] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtCancelIoFile)
+    {
+        if (argc != 2) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtCancelIoFile( (HANDLE)args[0], (PIO_STATUS_BLOCK)args[1] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtCancelIoFileEx)
+    {
+        if (argc != 3) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtCancelIoFileEx( (HANDLE)args[0], (PIO_STATUS_BLOCK)args[1],
+            (PIO_STATUS_BLOCK)args[2] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtCancelSynchronousIoFile)
+    {
+        if (argc != 3) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtCancelSynchronousIoFile( (HANDLE)args[0], (PIO_STATUS_BLOCK)args[1],
+            (PIO_STATUS_BLOCK)args[2] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtClose)
+    {
+        if (argc != 1) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtClose( (HANDLE)args[0] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtWaitForSingleObject)
+    {
+        if (argc != 3) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtWaitForSingleObject( (HANDLE)args[0], (BOOLEAN)args[1],
+            (const LARGE_INTEGER*)args[2] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtWaitForMultipleObjects)
+    {
+        if (argc != 5) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtWaitForMultipleObjects( (ULONG)args[0], (const HANDLE*)args[1],
+            (WAIT_TYPE)args[2], (BOOLEAN)args[3], (const LARGE_INTEGER*)args[4] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtDelayExecution)
+    {
+        if (argc != 2) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtDelayExecution( (BOOLEAN)args[0], (const LARGE_INTEGER*)args[1] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtContinue)
+    {
+        if (argc != 2) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtContinue( (PCONTEXT)args[0], (BOOLEAN)args[1] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtContinueEx)
+    {
+        if (argc != 2) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtContinueEx( (CONTEXT*)args[0], (KCONTINUE_ARGUMENT*)args[1] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtGetContextThread)
+    {
+        if (argc != 2) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtGetContextThread( (HANDLE)args[0], (CONTEXT*)args[1] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtSetContextThread)
+    {
+        if (argc != 2) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtSetContextThread( (HANDLE)args[0], (const CONTEXT*)args[1] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtQueryDefaultLocale)
+    {
+        if (argc != 2) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtQueryDefaultLocale( (BOOLEAN)args[0], (LCID*)args[1] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtSetDefaultLocale)
+    {
+        if (argc != 2) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtSetDefaultLocale( (BOOLEAN)args[0], (LCID)args[1] );
+        return TRUE;
+    }
+    if (service == (ULONG_PTR)NtSetDefaultUILanguage)
+    {
+        if (argc != 1) goto invalid_count;
+        *result = (ULONG_PTR)(LONG_PTR)NtSetDefaultUILanguage( (LANGID)args[0] );
+        return TRUE;
+    }
+    return FALSE;
+
+invalid_count:
+    ERR( "RV64-SVC invalid typed argument count %u for service %p\n", argc, (void *)service );
+    *result = (ULONG_PTR)(LONG_PTR)STATUS_INVALID_SYSTEM_SERVICE;
+    return TRUE;
+}
+
 /* Preserve the full native integer return register (a0).  Most NTDLL
  * services return 32-bit NTSTATUS but Win32u also returns 64-bit handles,
  * pointers and LRESULT values.  Do not truncate the service's return to
@@ -1344,24 +1569,16 @@ static ULONG_PTR __attribute__((used)) riscv64_dispatch_syscall( ULONG id, const
     for (i = 0; i < argc && i < 8; ++i) argv[i] = args[i];
     for (; i < argc; ++i) argv[i] = stack_args[i - 8];
 
-    /* The spec argument table records slot counts, not C scalar widths.
-     * Normalize known narrow NT arguments before the generic LP64D call.
-     * Do not truncate pointer-sized arguments or apply a blanket mask. */
-    if (service == (service_t)NtQueryDefaultLocale ||
-        service == (service_t)NtSetDefaultLocale)
-        argv[0] = (BYTE)argv[0];
-    else if (service == (service_t)NtSetDefaultUILanguage)
-        argv[0] = (USHORT)argv[0];
-
     /* LP64D uses eight argument registers followed by consecutive stack
      * slots. Preserve the full pointer-sized result for every service. */
     entry_frame = get_syscall_frame( data );
     TRACE( "RV64-SVC enter id=%04x argc=%u frame=%p a0=%#Ix a1=%#Ix\n", id, argc, entry_frame, argv[0], argv[1] );
-    result = service( argv[0], argv[1], argv[2], argv[3],
-                      argv[4], argv[5], argv[6], argv[7],
-                      argv[8], argv[9], argv[10], argv[11],
-                      argv[12], argv[13], argv[14], argv[15],
-                      argv[16], argv[17], argv[18], argv[19] );
+    if (table_id || !riscv64_call_typed_service( (ULONG_PTR)service, argc, argv, &result ))
+        result = service( argv[0], argv[1], argv[2], argv[3],
+                          argv[4], argv[5], argv[6], argv[7],
+                          argv[8], argv[9], argv[10], argv[11],
+                          argv[12], argv[13], argv[14], argv[15],
+                          argv[16], argv[17], argv[18], argv[19] );
     TRACE( "RV64-SVC leave id=%04x result=%#Ix frame=%p active=%p\n", id, result,
            entry_frame, get_syscall_frame( data ) );
     return result;
