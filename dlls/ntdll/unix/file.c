@@ -5453,7 +5453,13 @@ static unsigned int server_open_file_object( HANDLE *ret_handle, ACCESS_MASK acc
     }
     SERVER_END_REQ;
 
+#if defined(__riscv) && __riscv_xlen == 64
+    TRACE( "RV64-IO open_file_object handle=%p wait=%p initial=%08x\n", handle, wait_handle, status );
+#endif
     if (wait_handle) status = wait_async( wait_handle, FALSE );
+#if defined(__riscv) && __riscv_xlen == 64
+    TRACE( "RV64-IO open_file_object handle=%p wait=%p completion=%08x\n", handle, wait_handle, status );
+#endif
     if (status) NtClose( handle );
     else *ret_handle = handle;
     return status;
@@ -5491,7 +5497,13 @@ static unsigned int server_read_file( HANDLE handle, HANDLE event, PIO_APC_ROUTI
 
     if (status != STATUS_PENDING) free( async );
 
+#if defined(__riscv) && __riscv_xlen == 64
+    TRACE( "RV64-IO read_file handle=%p wait=%p initial=%08x\n", handle, wait_handle, status );
+#endif
     if (wait_handle) status = wait_async( wait_handle, (options & FILE_SYNCHRONOUS_IO_ALERT) );
+#if defined(__riscv) && __riscv_xlen == 64
+    TRACE( "RV64-IO read_file handle=%p wait=%p completion=%08x\n", handle, wait_handle, status );
+#endif
     return status;
 }
 
@@ -5526,7 +5538,13 @@ static unsigned int server_write_file( HANDLE handle, HANDLE event, PIO_APC_ROUT
 
     if (status != STATUS_PENDING) free( async );
 
+#if defined(__riscv) && __riscv_xlen == 64
+    TRACE( "RV64-IO write_file handle=%p wait=%p initial=%08x\n", handle, wait_handle, status );
+#endif
     if (wait_handle) status = wait_async( wait_handle, (options & FILE_SYNCHRONOUS_IO_ALERT) );
+#if defined(__riscv) && __riscv_xlen == 64
+    TRACE( "RV64-IO write_file handle=%p wait=%p completion=%08x\n", handle, wait_handle, status );
+#endif
     return status;
 }
 
@@ -6756,7 +6774,11 @@ static NTSTATUS cancel_io( HANDLE handle, IO_STATUS_BLOCK *io, IO_STATUS_BLOCK *
     }
     SERVER_END_REQ;
 
-    if (!status && cancel_handle)
+#if defined(__riscv) && __riscv_xlen == 64
+    TRACE( "RV64-IO cancel handle=%p status=%08x\n", handle, status );
+    if (!status) TRACE( "RV64-IO cancel wait=%p\n", cancel_handle);
+#endif
+    if (!status && cancel_handle )
     {
         NtWaitForSingleObject( cancel_handle, TRUE, NULL );
         NtClose( cancel_handle );
@@ -6769,6 +6791,9 @@ static NTSTATUS cancel_io( HANDLE handle, IO_STATUS_BLOCK *io, IO_STATUS_BLOCK *
     io_status->Status = status;
     io_status->Information = 0;
 
+#if defined(__riscv) && __riscv_xlen == 64
+    TRACE( "RV64-IO cancel completion=%08x\n", status );
+#endif
     return status;
 }
 
