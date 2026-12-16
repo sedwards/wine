@@ -857,3 +857,56 @@ behavior. Test counts will increase because new assertions were added.
 Retest thread, sync, signal, exception, and the established GUI applications
 before declaring the ABI changes stable. Source changes have not yet been
 compiled or executed on the target board.
+
+### Follow-up: ordinary context updates must not replace syscall results
+
+The next native pipe run executed 2287 assertions with 170 failures, 32 TODOs
+and no skips. The earlier baseline was 2281 assertions with 168 failures.
+Both added failures came from the new native pipe consistency test, which
+reported NtCreateFile status 084efcb8, IOSB.Status 00000000, and handle 74.
+The successful IOSB and returned handle are strong evidence of a return
+value problem rather than an unsuccessful pipe connection.
+
+The RV64 NtSetContextThread implementation previously set the integer
+restore bit whenever the saved integer context was updated. Unlike the
+ARM64 and x86-64 implementations, this made the dispatcher resume the
+saved a0 instead of the actual service result. A SIGUSR1 system APC during
+a syscall can exercise this path through wait_suspend. In particular, an
+output-handle pointer or input handle saved in a0 could be mistaken for
+an NTSTATUS. The mechanism is a source-level defect consistent with the
+observations; the exact runtime origin of the reported status remains to
+be verified.
+
+* 2c8b6ec50fca: Exclude the integer restore bit from ordinary
+  NtSetContextThread updates; keep explicit full integer restoration in
+  signal_set_full_context, used by NtContinue and NtContinueEx.
+* 1111938a0f0d: Document the audited SIGUSR1, user APC and exception
+  dispatcher callers. The user APC/exception entry stubs obtain their
+  arguments from SP, and their saved execution context is resumed through
+  NtContinue rather than the initial dispatcher handoff.
+* b55c309e9837: Trace original a0, service result, saved a0, restore flags
+  and selected a0 at service completion and frame teardown. With
+  WINE_RISCV_DIAG=1 the signal handler also records the a0 placed into
+  the actual Linux ucontext using its existing signal-safe write helper.
+
+Rebuild and run the pipe and virtual suites without tracing first.
+The existing RV64 native pipe consistency test should now reach read,
+write and cancellation assertions if the open succeeds; its assertion
+count may therefore increase again. Run the signal, exception, thread
+and sync suites as well because explicit context continuation must
+remain functional.
+
+If failures remain, collect a trace:
+
+```sh
+WINE_RISCV_DIAG=1 WINEDEBUG=-all,+timestamp,+pid,+tid,trace+seh,trace+file,trace+server \
+    ./wine dlls/ntdll/tests/ntdll_test.exe.so pipe > /tmp/rv64-pipe-return.log 2>&1
+
+grep -nE 'RV64-RETURN|RV64-IO|RV64-WAIT|RV64-ASYNC|Test failed|tests executed' \
+    /tmp/rv64-pipe-return.log > /tmp/rv64-pipe-return-filtered.log
+```
+
+For ordinary successful NtCreateFile, the id 0055 service result and
+selected a0 should both be zero even when the original a0 is a pointer.
+Explicit NtContinue can legitimately select the saved integer-context a0.
+The changes have been source-reviewed but not built or run on the target.
