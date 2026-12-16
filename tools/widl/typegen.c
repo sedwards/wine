@@ -1424,7 +1424,28 @@ static unsigned int fill_params_array( const type_t *iface, const var_t *func,
         offset = ROUND_SIZE( offset, align );
         pos = offset / pointer_size;
 
-        if (target.cpu == CPU_ARM64)
+        if (target.cpu == CPU_RISCV)
+        {
+            /* LP64D has eight integer and eight floating-point argument
+             * registers. Unlike ARM32, float and double each occupy one
+             * FP register. Once the FP registers are exhausted, scalar
+             * FP arguments use the integer calling convention. */
+            if ((type == TYPE_BASIC_FLOAT || type == TYPE_BASIC_DOUBLE) && double_count < 8)
+            {
+                params[pos] = 0x88 + double_count++;
+                offset += size;
+                continue;
+            }
+            /* A two-word integer aggregate may straddle a7 and the stack. */
+            while (size && reg_count < 8)
+            {
+                params[pos++] = 0x80 + reg_count++;
+                offset += pointer_size;
+                size -= pointer_size;
+            }
+            if (!size) continue;
+        }
+        else if (target.cpu == CPU_ARM64)
         {
             switch (type)
             {
