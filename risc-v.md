@@ -783,3 +783,77 @@ or validated on the board. Rebuild, rerun the complete virtual suite,
 then compare against the 2462-test baseline. Because regression coverage
 has been added, compare failure locations as well as totals. Do not
 report zero failures until a new test summary confirms it.
+
+## RV64 heap initialization and named-pipe status investigation
+
+Baseline supplied by the native Orange Pi RV run:
+
+| Suite | Tests | TODO | Failures | Skipped |
+| --- | ---: | ---: | ---: | ---: |
+| virtual | 2468 | 111 | 3 | 2 |
+| pipe | 2281 | 32 | 168 | 0 |
+
+The virtual failures comprise remote child termination with STATUS_NO_MEMORY,
+subsequent unmapping with STATUS_PROCESS_IS_TERMINATING, and an unexpected
+success of the 0x5000 image-size TODO assertion. The previous child logged
+an invalid allocation with both the internal heap and PEB process heap null.
+This is consistent with initial heap creation failing, but does not prove why.
+The pipe log shows ERROR_MR_MID_NOT_FOUND (317), cancellation statuses 0x98,
+0xa4 and 0xac, and secondary invalid-handle/object-type failures. Several
+writes and connects appear to complete despite the reported return failure.
+The null and 0xdeadbeef faults in the synchronous cancellation test are
+intentional invalid-address probes, not new crashes.
+
+Changes applied as separate commits:
+
+| Commit | Change |
+| --- | --- |
+| 4262172133d4 | Trace heap reserve/commit and release a failed reservation. |
+| 3f234edab292 | Trace and check process heap initialization before loader allocation. |
+| 3bfe11b93582 | Trace remote APC exit heap/TLS state and wait results. |
+| cda134aae63a | Trace file-object open/read/write/cancel completion statuses. |
+| 6fcd695aac8e | Trace syscall service arguments, results and active frames. |
+| 30d18631745d | Add native pipe status/IOSB consistency coverage. |
+| 1410b564d705 | Add a synchronized child-ready mapping test; keep original early-start tests. |
+| a4578581dcfa | Require the successful 0x5000 image-size assertion on RV64; retain other TODOs. |
+| 7df654ec74e3 | Use exact typed adapters for 30 NT services, including memory, I/O, wait, context and locale calls. |
+| d9b509a8f940 | Use overlap-safe APC context copying and restore LP64D nonvolatile FPRs/FCSR on control-only continuation. |
+| 365fd40b2d16 | Trace immediate and deferred server select replies. |
+| e80686bfd2db | Trace async satisfaction status at wineserver without changing pipe semantics. |
+| 2d14d3478008 | Trace raw service result at the dispatcher frame teardown boundary. |
+
+The typed adapters use actual NT prototypes and preserve the sign-extended
+32-bit NTSTATUS return convention. Other services, including win32u,
+retain the existing full-width generic bridge. No blanket truncation or
+status remapping is introduced. The native server async and pipe state
+machine semantics remain unchanged. The cause of the unexpected nonzero
+statuses has not yet been demonstrated; further changes to nested frame
+ownership and APC result handling should be driven by traces.
+
+### Suggested validation
+
+```sh
+git pull --ff-only origin riscv64
+make -j2
+
+WINEDEBUG=-all,+timestamp,+pid,+tid,trace+heap,trace+virtual,trace+server,trace+seh \\
+    ./wine dlls/ntdll/tests/ntdll_test.exe.so virtual > /tmp/rv64-virtual-apc.log 2>&1
+printf 'virtual exit: %s\n' "$?"
+
+WINEDEBUG=-all,+timestamp,+pid,+tid,trace+file,trace+server,trace+seh \\
+    ./wine dlls/ntdll/tests/ntdll_test.exe.so pipe > /tmp/rv64-pipe-status.log 2>&1
+printf 'pipe exit: %s\n' "$?"
+
+WINEDEBUG=-all,err+heap,warn+heap \\
+    ./wine dlls/ntdll/tests/ntdll_test.exe.so heap > /tmp/rv64-heap.log 2>&1
+printf 'heap exit: %s\n' "$?"
+```
+
+Compare RV64-HEAP, RV64 remote APC, RV64-IO, RV64-WAIT, RV64-ASYNC and
+RV64-SVC records by process/thread and handle. The diagnostics are opt-in
+through Wine debug channels; they can substantially increase log volume.
+Run virtual and pipe once without traces as well to detect timing-sensitive
+behavior. Test counts will increase because new assertions were added.
+Retest thread, sync, signal, exception, and the established GUI applications
+before declaring the ABI changes stable. Source changes have not yet been
+compiled or executed on the target board.
