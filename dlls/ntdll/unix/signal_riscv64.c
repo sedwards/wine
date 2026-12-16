@@ -1343,6 +1343,15 @@ static ULONG_PTR __attribute__((used)) riscv64_dispatch_syscall( ULONG id, const
     for (i = 0; i < argc && i < 8; ++i) argv[i] = args[i];
     for (; i < argc; ++i) argv[i] = stack_args[i - 8];
 
+    /* The spec argument table records slot counts, not C scalar widths.
+     * Normalize known narrow NT arguments before the generic LP64D call.
+     * Do not truncate pointer-sized arguments or apply a blanket mask. */
+    if (service == (service_t)NtQueryDefaultLocale ||
+        service == (service_t)NtSetDefaultLocale)
+        argv[0] = (BYTE)argv[0];
+    else if (service == (service_t)NtSetDefaultUILanguage)
+        argv[0] = (USHORT)argv[0];
+
     /* LP64D uses eight argument registers followed by consecutive stack
      * slots. Preserve the full pointer-sized result for every service. */
     return service( argv[0], argv[1], argv[2], argv[3],
