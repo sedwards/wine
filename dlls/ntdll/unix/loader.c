@@ -1964,7 +1964,7 @@ static void load_ntdll(void)
     {
         free( name );
         asprintf( &name, "%s/ntdll.dll%c.so", ntdll_dir, 0 );
-        status = open_builtin_so_file( name, &attr, &module, &info, machine, 0, FALSE );
+        status = open_builtin_so_file( name, &attr, &module, &size, &info, machine, 0, FALSE );
     }
     if (status == STATUS_IMAGE_NOT_AT_BASE) status = virtual_relocate_module( module );
     if (status) fatal_error( "failed to load %s error %x\n", name, status );
