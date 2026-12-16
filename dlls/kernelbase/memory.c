@@ -192,6 +192,11 @@ static void fill_system_info( SYSTEM_INFO *si, const SYSTEM_BASIC_INFORMATION *b
         }
         break;
     case PROCESSOR_ARCHITECTURE_ARM64:
+#if defined(__riscv) && __riscv_xlen == 64
+    /* Windows has no assigned RV64 SYSTEM_INFO architecture value.
+     * Keep UNKNOWN rather than inventing a public ABI constant. */
+    case PROCESSOR_ARCHITECTURE_UNKNOWN:
+#endif
         si->dwProcessorType = 0;
         break;
     default:
