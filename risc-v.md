@@ -686,3 +686,46 @@ Rebuild and run the virtual suite, recording its exit status, complete
 summary and first failure. Test child launch in thread, sync, pipe and
 process next. The changes above are source-reviewed, not yet compiled
 or hardware-validated.
+
+### Virtual regression follow-up: relocatable syscalls and remote mappings
+
+The subsequent hardware run no longer reported CreateProcessA error 2,
+invalid-handle error 6, or the UNKNOWN processor architecture warning.
+The first remote mapping/read apparently succeeded, but a child reported
+a null heap handle and an access violation at address 0x8a0. Later remote
+mappings returned STATUS_PROCESS_IS_TERMINATING (0xc000010a). A separate
+explicit unsupported image-machine test returned STATUS_DLL_NOT_FOUND
+rather than STATUS_NOT_SUPPORTED. The parent reached test_syscalls after
+the XState skip, then faulted at an address inside a copied code page.
+The suite did not complete.
+
+| Commit | Change |
+| --- | --- |
+| 69471a5f334e | Reserve a process-private dispatcher slot at 0x7ffe1000, tracked by the virtual memory manager. |
+| ef8b1ac1af93 | Replace GOT-relative RV64 syscall thunks with fixed-width LUI/ADDI and fixed dispatcher slot loads. |
+| f98d93a26ec9 | Reject explicit mismatched image machines before native RV64 builtin resolution. |
+| c590388c7fbb | Decode and patch RV64 syscall IDs in regression tests; flush copied executable instructions. |
+| 8d4770124b65 | Extend the RV64 mapping child lifetime to 60 seconds and report unexpected termination. |
+| 6469a8a79ceac | Guard heap_set_debug_flags against a failed heap lookup. |
+| 6ffef9468b1d | Trace remote mapping system APC entry and completion (+server). |
+| 049a566ae8d5 | Guard syscall image comparison after failed file or image mapping. |
+
+The native syscall thunk ABI uses t2 for the service ID, t1 for the
+dispatcher pointer, and preserves ra and argument registers. The new
+20-byte sequence disables compressed instructions and relaxation and
+does not depend on its own address. The dispatcher slot follows the
+x86-64 convention but is mapped separately from KUSER_SHARED_DATA.
+Rebuild all consumers of include/wine/asm.h; old and new thunks should
+not be mixed with an old Unix ntdll implementation.
+
+The heap guard fixes one identifiable null-dereference path but is not
+proof that the child's crash occurred in that function. The underlying
+heap failure and any RV64 context preservation defect during system
+APCs still require symbolization and hardware testing. No speculative
+APC context rewrite has been made. Use WINEDEBUG=-all,+server,+heap,+seh
+to inspect remote mapping entry/exit, child termination and heap
+diagnostics. Standalone virtual sleep now waits 60 seconds on RV64;
+the parent normally terminates the child after the mapping tests.
+
+Stack TODOs remain unchanged. All changes above are source-reviewed,
+not compiled or hardware-validated.
