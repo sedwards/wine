@@ -2045,6 +2045,19 @@ void *WINAPI DECLSPEC_HOTPATCH RtlAllocateHeap( HANDLE handle, ULONG flags, SIZE
     NTSTATUS status;
 
     heap = unsafe_heap_from_handle( handle, flags, &heap_flags );
+#if defined(__riscv) && __riscv_xlen == 64
+    /* The RV64 remote mapping child has reported a null heap followed
+     * by an access at 0x8a0. Do not use uninitialized heap_flags or
+     * dereference heap->bins after a failed handle lookup. */
+    if (!heap)
+    {
+        ERR( "RV64 invalid allocation heap %p process_heap=%p peb_heap=%p caller=%p size=%#Ix\n",
+             handle, process_heap, NtCurrentTeb()->Peb->ProcessHeap,
+             __builtin_return_address(0), size );
+        status = STATUS_INVALID_HANDLE;
+    }
+    else
+#endif
     if ((block_size = heap_get_block_size( heap, heap_flags, size )) == ~0U)
         status = STATUS_NO_MEMORY;
     else if (block_size >= HEAP_MIN_LARGE_BLOCK_SIZE)
