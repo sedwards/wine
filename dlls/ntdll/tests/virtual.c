@@ -1632,6 +1632,17 @@ static void test_NtMapViewOfSection(void)
 
     for (zero_bits = 2; zero_bits <= 20; zero_bits++)
     {
+        if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0)
+        {
+            DWORD exit_code = 0;
+            GetExitCodeProcess(process, &exit_code);
+            ok(0, "Remote mapping child terminated unexpectedly, exit %#lx\n", exit_code);
+            CloseHandle(mapping);
+            CloseHandle(file);
+            CloseHandle(process);
+            DeleteFileA(testfile);
+            return;
+        }
         ptr2 = NULL;
         size = 0;
         offset.QuadPart = 0;
@@ -3823,7 +3834,11 @@ START_TEST(virtual)
     {
         if (!strcmp(argv[2], "sleep"))
         {
+#if defined(__riscv) && __riscv_xlen == 64
+            Sleep(60000); /* slow native boards need time for remote mapping tests */
+#else
             Sleep(5000); /* spawned process runs for at most 5 seconds */
+#endif
             return;
         }
         return;
