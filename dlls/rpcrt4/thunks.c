@@ -570,11 +570,14 @@ __ASM_GLOBAL_FUNC( call_server_func,
 #elif defined(__riscv) && (__riscv_xlen == 64)
 __ASM_GLOBAL_FUNC( call_server_func,
                    "addi sp, sp, -32\n\t"
+                   __ASM_CFI(".cfi_adjust_cfa_offset 32\n\t")
                    "sd ra, 24(sp)\n\t"
                    "sd s0, 16(sp)\n\t"
                    "sd s1, 8(sp)\n\t"
+                   __ASM_CFI(".cfi_offset 1, -8\n\t.cfi_offset 8, -16\n\t.cfi_offset 9, -24\n\t")
                    "mv s0, a0\n\t"
                    "mv s1, sp\n\t"
+                   __ASM_CFI(".cfi_def_cfa 9, 32\n\t")
                    "addi t0, a2, 143\n\t"
                    "andi t0, t0, -16\n\t"
                    "sub sp, sp, t0\n\t"
@@ -601,10 +604,12 @@ __ASM_GLOBAL_FUNC( call_server_func,
                    "addi sp, sp, 128\n\t"
                    "jalr ra, s0, 0\n\t"
                    "mv sp, s1\n\t"
+                   __ASM_CFI(".cfi_def_cfa 2, 32\n\t")
                    "ld s1, 8(sp)\n\t"
                    "ld s0, 16(sp)\n\t"
                    "ld ra, 24(sp)\n\t"
                    "addi sp, sp, 32\n\t"
+                   __ASM_CFI(".cfi_adjust_cfa_offset -32\n\t.cfi_restore 1\n\t.cfi_restore 8\n\t.cfi_restore 9\n\t")
                    "ret" )
 
 #endif
