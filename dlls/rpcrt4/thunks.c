@@ -421,7 +421,31 @@ static void __attribute__((used)) args_stack_to_regs( void **args, void **regs, 
     for (i = pos = 0; i < size; i++, pos++)
     {
         if (data[i] < 0x80) continue;
-        else if (data[i] < 0x94) regs[data[i] - 0x80] = args[pos];
+        else if (data[i] < 0x94)
+        {
+#if defined(__riscv) && __riscv_xlen == 64
+            const NDR_PARAM_OIF *params = (const NDR_PARAM_OIF *)((const char *)ext + ext->Size);
+            ULONG_PTR value = (ULONG_PTR)args[pos];
+            unsigned int j;
+
+            /* RV64 has 16 argument registers in this array, not 20.
+             * The single-precision value loaded by fld must be NaN-boxed
+             * when it is destined for a hardware FP argument register. */
+            if (data[i] >= 0x90) RpcRaiseException(RPC_X_BAD_STUB_DATA);
+            if (data[i] >= 0x88)
+                for (j = 0; j < header->number_of_params; j++)
+                    if (params[j].stack_offset == pos * sizeof(void *) &&
+                        params[j].attr.IsIn && params[j].attr.IsBasetype &&
+                        params[j].u.type_format_char == FC_FLOAT)
+                    {
+                        value |= ~(ULONG_PTR)0xffffffff;
+                        break;
+                    }
+            regs[data[i] - 0x80] = (void *)value;
+#else
+            regs[data[i] - 0x80] = args[pos];
+#endif
+        }
         else if (data[i] == 0x9d) /* repeat */
         {
             if (i + 3 >= size) break;
