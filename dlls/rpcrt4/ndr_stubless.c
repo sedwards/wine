@@ -1058,7 +1058,9 @@ __ASM_GLOBAL_FUNC( NdrClientCall2,
 #elif defined(__riscv) && (__riscv_xlen == 64)
 __ASM_GLOBAL_FUNC( NdrClientCall2,
                    "addi sp, sp, -64\n\t"
+                   __ASM_CFI(".cfi_adjust_cfa_offset 64\n\t")
                    "sd ra, 0(sp)\n\t"
+                   __ASM_CFI(".cfi_offset 1, -64\n\t")
                    "sd a2, 16(sp)\n\t"
                    "sd a3, 24(sp)\n\t"
                    "sd a4, 32(sp)\n\t"
@@ -1070,6 +1072,8 @@ __ASM_GLOBAL_FUNC( NdrClientCall2,
                    "call NdrpClientCall2\n\t"
                    "ld ra, 0(sp)\n\t"
                    "addi sp, sp, 64\n\t"
+                   __ASM_CFI(".cfi_adjust_cfa_offset -64\n\t")
+                   __ASM_CFI(".cfi_restore 1\n\t")
                    "ret" )
 #endif
 
@@ -1909,7 +1913,9 @@ __ASM_GLOBAL_FUNC( NdrAsyncClientCall,
 #elif defined(__riscv) && (__riscv_xlen == 64)
 __ASM_GLOBAL_FUNC( NdrAsyncClientCall,
                    "addi sp, sp, -64\n\t"
+                   __ASM_CFI(".cfi_adjust_cfa_offset 64\n\t")
                    "sd ra, 0(sp)\n\t"
+                   __ASM_CFI(".cfi_offset 1, -64\n\t")
                    "sd a2, 16(sp)\n\t"
                    "sd a3, 24(sp)\n\t"
                    "sd a4, 32(sp)\n\t"
@@ -1917,10 +1923,11 @@ __ASM_GLOBAL_FUNC( NdrAsyncClientCall,
                    "sd a6, 48(sp)\n\t"
                    "sd a7, 56(sp)\n\t"
                    "addi a2, sp, 16\n\t"
-                   "li a3, 0\n\t"
                    "call ndr_async_client_call\n\t"
                    "ld ra, 0(sp)\n\t"
                    "addi sp, sp, 64\n\t"
+                   __ASM_CFI(".cfi_adjust_cfa_offset -64\n\t")
+                   __ASM_CFI(".cfi_restore 1\n\t")
                    "ret" )
 #endif
 
@@ -2273,16 +2280,22 @@ __ASM_GLOBAL_FUNC( NdrClientCall3,
 #elif defined(__riscv) && (__riscv_xlen == 64)
 __ASM_GLOBAL_FUNC( NdrClientCall3,
                    "addi sp, sp, -64\n\t"
+                   __ASM_CFI(".cfi_adjust_cfa_offset 64\n\t")
                    "sd ra, 0(sp)\n\t"
+                   __ASM_CFI(".cfi_offset 1, -64\n\t")
                    "sd a3, 24(sp)\n\t"
                    "sd a4, 32(sp)\n\t"
                    "sd a5, 40(sp)\n\t"
                    "sd a6, 48(sp)\n\t"
                    "sd a7, 56(sp)\n\t"
                    "addi a3, sp, 24\n\t"
+                   /* ndr64_client_call takes four arguments, not an FP array.
+                    * Variadic FP arguments use integer slots on LP64D. */
                    "call ndr64_client_call\n\t"
                    "ld ra, 0(sp)\n\t"
                    "addi sp, sp, 64\n\t"
+                   __ASM_CFI(".cfi_adjust_cfa_offset -64\n\t")
+                   __ASM_CFI(".cfi_restore 1\n\t")
                    "ret" )
 #endif
 
@@ -2359,7 +2372,9 @@ __ASM_GLOBAL_FUNC( Ndr64AsyncClientCall,
 #elif defined(__riscv) && (__riscv_xlen == 64)
 __ASM_GLOBAL_FUNC( Ndr64AsyncClientCall,
                    "addi sp, sp, -64\n\t"
+                   __ASM_CFI(".cfi_adjust_cfa_offset 64\n\t")
                    "sd ra, 0(sp)\n\t"
+                   __ASM_CFI(".cfi_offset 1, -64\n\t")
                    "sd a3, 24(sp)\n\t"
                    "sd a4, 32(sp)\n\t"
                    "sd a5, 40(sp)\n\t"
@@ -2370,6 +2385,8 @@ __ASM_GLOBAL_FUNC( Ndr64AsyncClientCall,
                    "call ndr64_async_client_call\n\t"
                    "ld ra, 0(sp)\n\t"
                    "addi sp, sp, 64\n\t"
+                   __ASM_CFI(".cfi_adjust_cfa_offset -64\n\t")
+                   __ASM_CFI(".cfi_restore 1\n\t")
                    "ret" )
 #endif
 
