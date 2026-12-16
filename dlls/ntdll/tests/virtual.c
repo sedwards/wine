@@ -2481,11 +2481,22 @@ static void test_syscalls(void)
     GetModuleFileNameW( module, path, MAX_PATH );
     file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0 );
     ok( file != INVALID_HANDLE_VALUE, "can't open %s: %lu\n", wine_dbgstr_w(path), GetLastError() );
+    if (file == INVALID_HANDLE_VALUE) return;
     mapping = CreateFileMappingW( file, NULL, SEC_IMAGE | PAGE_READONLY, 0, 0, NULL );
     ok( mapping != NULL, "CreateFileMappingW failed err %lu\n", GetLastError() );
+    if (!mapping)
+    {
+        CloseHandle( file );
+        return;
+    }
     ptr = MapViewOfFile( mapping, FILE_MAP_READ, 0, 0, 0 );
     ok( ptr != NULL, "MapViewOfFile failed err %lu\n", GetLastError() );
     CloseHandle( mapping );
+    if (!ptr)
+    {
+        CloseHandle( file );
+        return;
+    }
     delta = (char *)ptr - (char *)module;
 
     if (memcmp( ptr, module, 0x1000 ))
