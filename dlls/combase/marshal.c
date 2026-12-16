@@ -854,8 +854,16 @@ static inline HRESULT get_facbuf_for_iid(REFIID riid, IPSFactoryBuffer **facbuf)
 
     hr = CoGetPSClsid(riid, &clsid);
     if (hr != S_OK)
+    {
+        WARN("proxy CLSID lookup for %s failed, hr %#lx\n", debugstr_guid(riid), hr);
         return hr;
-    return CoGetClassObject(&clsid, CLSCTX_INPROC_SERVER | CLSCTX_PS_DLL, NULL, &IID_IPSFactoryBuffer, (void **)facbuf);
+    }
+    hr = CoGetClassObject(&clsid, CLSCTX_INPROC_SERVER | CLSCTX_PS_DLL, NULL, &IID_IPSFactoryBuffer, (void **)facbuf);
+    TRACE("proxy factory iid %s clsid %s hr %#lx\n", debugstr_guid(riid), debugstr_guid(&clsid), hr);
+    if (hr != S_OK)
+        WARN("proxy factory activation for %s clsid %s failed, hr %#lx\n",
+                debugstr_guid(riid), debugstr_guid(&clsid), hr);
+    return hr;
 }
 
 /* marshals an object into a STDOBJREF structure */
@@ -904,7 +912,7 @@ HRESULT marshal_object(struct apartment *apt, STDOBJREF *stdobjref, REFIID riid,
                     ERR("Failed to create an IRpcStubBuffer from IPSFactory for %s with error %#lx\n",
                         debugstr_guid(riid), hr);
             }else {
-                WARN("couldn't get IPSFactory buffer for interface %s\n", debugstr_guid(riid));
+                WARN("couldn't get IPSFactory buffer for interface %s, original hr %#lx\n", debugstr_guid(riid), hr);
                 hr = E_NOINTERFACE;
             }
 
