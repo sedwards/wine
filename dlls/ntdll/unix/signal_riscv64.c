@@ -374,6 +374,9 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context_ptr, unsigned int flags,
     if (context_ptr)
     {
         memmove( &stack->context, context_ptr, sizeof(stack->context) );
+        /* KiUserApcDispatcher obtains its argument from SP. Do not
+         * request full integer restoration here: the saved context
+         * (including a0) is resumed by the dispatcher's NtContinue. */
         ret = NtSetContextThread( GetCurrentThread(), &stack->context );
     }
     else
@@ -423,6 +426,9 @@ NTSTATUS call_user_exception_dispatcher( struct thread_data *data,
     NTSTATUS status;
 
     if (!frame) return STATUS_ACCESS_DENIED;
+    /* KiUserExceptionDispatcher reads the exception record and CONTEXT
+     * from SP. The exception's register image is resumed explicitly by
+     * NtContinue after dispatch, not by this syscall's return path. */
     status = NtSetContextThread( GetCurrentThread(), context );
     if (status) return status;
 
@@ -514,6 +520,10 @@ static void usr1_handler( int sig, siginfo_t *info, void *opaque )
         context.ContextFlags = CONTEXT_FULL | CONTEXT_EXCEPTION_REQUEST;
         if (NtGetContextThread( GetCurrentThread(), &context )) return;
         wait_suspend( &context );
+        /* This is an interrupted syscall, not NtContinue. Updating the
+         * saved context must leave its eventual service result in a0.
+         * A thread interrupted outside the syscall instead resumes the
+         * original Linux signal context below. */
         NtSetContextThread( GetCurrentThread(), &context );
     }
     else
