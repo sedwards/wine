@@ -2454,7 +2454,9 @@ static void test_syscalls(void)
     /* syscall thunk copy */
     ptr = VirtualAlloc( NULL, 0x1000, MEM_COMMIT, PAGE_EXECUTE_READWRITE );
     ok( ptr != NULL, "VirtualAlloc failed\n" );
+    if (!ptr) return;
     memcpy( ptr, pNtClose, 32 );
+    FlushInstructionCache( GetCurrentProcess(), ptr, 32 );
     pNtClose = ptr;
     handle = CreateEventW( NULL, FALSE, FALSE, NULL );
     ok( handle != 0, "CreateEventWfailed %lu\n", GetLastError() );
@@ -2462,7 +2464,7 @@ static void test_syscalls(void)
     ok( !status, "NtClose failed %lx\n", status );
     status = pNtClose( handle );
     ok( status == STATUS_INVALID_HANDLE, "NtClose failed %lx\n", status );
-    VirtualFree( ptr, 0, MEM_FREE );
+    VirtualFree( ptr, 0, MEM_RELEASE );
 
     /* new mapping */
     GetModuleFileNameW( module, path, MAX_PATH );
@@ -2556,6 +2558,9 @@ static void test_invalid_syscalls(void)
     NTSTATUS status;
     DWORD prot, i;
     LONG old_id, new_id, *id;
+#if defined(__riscv) && __riscv_xlen == 64
+    LONG old_low;
+#endif
 
     /* grab a syscall that's unlikely to be used while we are testing */
     pNtImpersonateAnonymousToken = (void *)GetProcAddress( module, "NtImpersonateAnonymousToken" );
@@ -2583,6 +2588,11 @@ static void test_invalid_syscalls(void)
 #elif defined __arm__
         id = (LONG *)(((ULONG_PTR)pNtImpersonateAnonymousToken & ~1) + 2);
         new_id = 0x0c00f240 | ((new_id & 0xff) << 16) | ((new_id & 0xf00) << 20) | (new_id >> 12); /* movw ip, #0xnnn */
+#elif defined(__riscv) && __riscv_xlen == 64
+        id = (LONG *)pNtImpersonateAnonymousToken;
+        old_low = id[1];
+        id[1] = ((new_id & 0xfff) << 20) | 0x00038393; /* addi t2,t2,lo */
+        new_id = ((new_id + 0x800) & ~0xfff) | 0x3b7; /* lui t2,hi */
 #endif
         old_id = *id;
         *id = new_id;
@@ -2590,6 +2600,9 @@ static void test_invalid_syscalls(void)
         status = pNtImpersonateAnonymousToken( 0 );
         ok( status == STATUS_INVALID_SYSTEM_SERVICE, "wrong status %lx\n", status );
         *id = old_id;
+#if defined(__riscv) && __riscv_xlen == 64
+        id[1] = old_low;
+#endif
         NtFlushInstructionCache( GetCurrentProcess(), pNtImpersonateAnonymousToken, 32 );
         winetest_pop_context();
     }
@@ -2686,6 +2699,14 @@ static int get_syscall_id( void *code )
             }
         }
     }
+#elif defined(__riscv) && __riscv_xlen == 64
+    UINT instr[5];
+    memcpy(instr, code, sizeof(instr));
+    if ((instr[0] & 0xfff) == 0x3b7 &&
+        (instr[1] & 0xfffff) == 0x38393 &&
+        instr[2] == 0x7ffe1337 && instr[3] == 0x00033303 &&
+        instr[4] == 0x00030067)
+        return (instr[0] & ~0xfff) + ((INT)instr[1] >> 20);
 #endif
     return -1;
 }
