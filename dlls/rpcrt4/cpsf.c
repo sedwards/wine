@@ -51,14 +51,22 @@ static void format_clsid( WCHAR *buffer, const CLSID *clsid )
 static BOOL FindProxyInfo(const ProxyFileInfo **pProxyFileList, REFIID riid, const ProxyFileInfo **pProxyInfo, int *pIndex)
 {
   while (*pProxyFileList) {
+    TRACE("proxy lookup iid %s table %p count %u lookup %p\n", debugstr_guid(riid),
+          *pProxyFileList, (*pProxyFileList)->TableSize, (*pProxyFileList)->pIIDLookupRtn);
     if ((*pProxyFileList)->pIIDLookupRtn(riid, pIndex)) {
+      if (*pIndex < 0 || *pIndex >= (*pProxyFileList)->TableSize)
+      {
+        ERR("invalid proxy IID index %d for table %p size %u\n",
+            *pIndex, *pProxyFileList, (*pProxyFileList)->TableSize);
+        return FALSE;
+      }
       *pProxyInfo = *pProxyFileList;
       TRACE("found: ProxyInfo %p Index %d\n", *pProxyInfo, *pIndex);
       return TRUE;
     }
     pProxyFileList++;
   }
-  TRACE("not found\n");
+  TRACE("proxy iid %s not found\n", debugstr_guid(riid));
   return FALSE;
 }
 
@@ -118,7 +126,12 @@ static HRESULT WINAPI CStdPSFactory_CreateStub(LPPSFACTORYBUFFER iface,
   TRACE("(%p)->CreateStub(%s,%p,%p)\n",iface,debugstr_guid(riid),
        pUnkServer,ppStub);
   if (!FindProxyInfo(This->pProxyFileList,riid,&ProxyInfo,&Index))
+  {
+    WARN("stub factory %p has no interface %s\n", iface, debugstr_guid(riid));
     return E_NOINTERFACE;
+  }
+  TRACE("stub factory iid %s index %d name %s vtbl %p\n", debugstr_guid(riid), Index,
+        debugstr_a(ProxyInfo->pNamesArray[Index]), ProxyInfo->pStubVtblList[Index]);
 
   if(ProxyInfo->pDelegatedIIDs && ProxyInfo->pDelegatedIIDs[Index])
     return  CStdStubBuffer_Delegating_Construct(riid, pUnkServer, ProxyInfo->pNamesArray[Index],
