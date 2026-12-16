@@ -4033,6 +4033,20 @@ struct thread_data *virtual_alloc_first_thread_data(void)
         exit(1);
     }
 
+#if defined(__riscv) && __riscv_xlen == 64
+    /* Process-private dispatcher slot, following the x86-64 convention.
+     * Track the page in the virtual address tree before any user code runs. */
+    ptr = (char *)user_shared_data + page_size;
+    status = map_view( &view, ptr, page_size, 0,
+                       VPROT_READ | VPROT_WRITE | VPROT_COMMITTED, 0, 0, 0 );
+    if (status)
+    {
+        ERR( "failed to map RV64 syscall dispatcher slot: %08x\n", status );
+        exit(1);
+    }
+    *(void **)ptr = __wine_syscall_dispatcher;
+#endif
+
     ptr = map_anon_area( size, PROT_READ | PROT_WRITE, granularity_mask );
     assert( ptr != MAP_FAILED );
     status = create_view( &view, ptr, size, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED );
