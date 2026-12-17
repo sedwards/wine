@@ -504,14 +504,20 @@ struct riscv64_callback_stack
 
 static void __attribute__((used,noreturn)) riscv64_dispatch_callback( struct riscv64_callback_stack *stack )
 {
-    NTSTATUS (WINAPI *callback)( void *, ULONG );
     NTSTATUS status;
+#if defined(__WINE_PE_BUILD)
+    NTSTATUS (WINAPI *callback)( void *, ULONG );
     NTSTATUS (WINAPI **table)( void *, ULONG ) = NtCurrentTeb()->Peb->KernelCallbackTable;
 
     if (!table) RtlRaiseStatus( STATUS_INVALID_PARAMETER );
     callback = table[stack->id];
     if (!callback) RtlRaiseStatus( STATUS_INVALID_PARAMETER );
     status = callback( stack->args, stack->len );
+#else
+    /* Like the native x86-64 callback dispatcher, catch exceptions in
+     * the user callback before returning to the suspended Unix frame. */
+    status = dispatch_user_callback( stack->args, stack->len, stack->id );
+#endif
     status = NtCallbackReturn( NULL, 0, status );
     RtlRaiseStatus( status );
     __builtin_unreachable();
