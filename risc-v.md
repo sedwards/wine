@@ -1045,3 +1045,73 @@ WINEDEBUG=-all,+timestamp,+pid,+tid,+service,+ntoskrnl,+mountmgr,+seh,+riscv64 \
 
 These are source-reviewed changes; they require a native build and runtime
 validation. Do not bypass winetest's MountPointManager startup check.
+
+### Clean-prefix RPC/COM registration and native INF sections
+
+A later clean winecfg prefix initialization no longer reported the
+recursive NtContinue/STATUS_NOT_SUPPORTED failure, but IServiceProvider
+(6d5140c1-7436-11ce-8034-00aa006009fa) marshaling failed with E_NOINTERFACE
+and start_rpcss failed at OpenServiceW. The previous RpcSs diagnostic
+did not distinguish a missing service from a service-control RPC error.
+
+The RV64 setupapi platform suffix is .NTriscv64; wine.inf previously
+lacked a matching native section and fell back to the generic
+DefaultInstall section (which includes x86-specific resources).
+The new native sections use FakeDllsWin64, register RpcSs (demand
+start) during PreInstall, and stage atl100, actxprxy and rpcss PE
+companions before the general installation. Wineboot avoids creating
+its progress dialog during RV64 installation to reduce early explorer
+and COM initialization. This ordering change is experimental.
+
+Wineboot now checks the installer process exits and validates the
+presence of RpcSs, MountMgr and the IServiceProvider proxy registration
+before writing a new update timestamp. InstallHinfSectionW is a void
+rundll32 entry point; a zero subprocess exit alone is not proof that all
+INF operations succeeded. SetupAPI logs section, resource-registration
+and service errors separately. Optional resources remain best-effort.
+No manual registry entries are synthesized.
+
+GnuTLS development files enable the secur32 Schannel backend and are
+recommended for the native build. RpcSs itself imports rpcrt4 and
+advapi32 and its local named-pipe/ncalrpc endpoints do not inherently
+require GnuTLS. Missing GnuTLS does not explain an absent service
+registration by itself. After installing libgnutls28-dev on Debian,
+rerun the existing configure configuration and check for
+SONAME_LIBGNUTLS in include/config.h.
+
+The build rules already pass generated IDL registration resources and
+other resources into the PE fake-module generator, which emits .rsrc.
+Verify actual artifacts rather than assuming generation worked:
+
+```sh
+python3 tools/rv64-prefix-audit.py
+```
+
+The auditor checks RV64 PE32+ headers, IServiceProvider IID/CLSID
+registry data, the Common Controls assembly manifest, and wineusb.inf
+resource ID 1 if the optional USB module is present.
+
+Use a fresh isolated prefix, not an existing prefix that may already
+contain manually registered interfaces:
+
+```sh
+export WINEPREFIX=$(mktemp -d "$HOME/.wine-rv64-rpc-XXXXXX")
+WINEDEBUG=-all,+timestamp,+pid,+tid,+wineboot,+setupapi,+service,+ole,+rpc,+module,+actctx,+ntoskrnl,+mountmgr \
+    ./wine programs/wineboot/wineboot.exe.so --init \
+    > /tmp/rv64-prefix-rpc.log 2>&1
+
+./wine programs/sc/sc.exe.so query RpcSs
+./wine programs/sc/sc.exe.so query MountMgr
+./wine dlls/ole32/tests/ole32_test.exe.so marshal rv64_prefix_registration
+./wine dlls/ole32/tests/ole32_test.exe.so marshal rv64_service_provider
+```
+
+The isolated tests distinguish service registration, proxy lookup,
+factory activation, stub construction and local marshaling. RpcSs now
+logs its RPC interface registrations, endpoint bindings and listen
+result, and publishes initialization failures to the SCM. A demand
+start service need not be running until requested.
+
+These changes need a native rebuild and runtime validation. Optional
+dependency failures and the root cause of the original marshaling error
+are not yet confirmed.
