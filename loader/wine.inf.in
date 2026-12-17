@@ -37,6 +37,20 @@ AddReg=Wow64
 WineFakeDlls=FakeDllsPreInstall
 AddReg=Wow64
 
+; Native RV64 has no supported 32-bit guest architecture. Install the
+; essential COM proxy and register RpcSs before the first desktop UI.
+[PreInstall.ntriscv64]
+WineFakeDlls=FakeDllsPreInstall,FakeDllsPreInstall.ntriscv64
+
+[PreInstall.ntriscv64.Services]
+AddService=RpcSs,0,RpcSsService
+AddService=MountMgr,0x800,MountMgrService
+
+[FakeDllsPreInstall.ntriscv64]
+11,,atl100.dll
+11,,actxprxy.dll
+11,,rpcss.exe
+
 [PreInstall.Services]
 AddService=MountMgr,0x800,MountMgrService
 
@@ -108,6 +122,11 @@ AddReg=\
     VCRuntime.ntarm64,\
     VersionInfo
 
+[DefaultInstall.ntriscv64]
+Needs=BaseInstall
+WineFakeDlls=FakeDllsWin64
+AddReg=VersionInfo
+
 [BaseWow64Install]
 RegisterDlls=RegisterDllsSection
 WineFakeDlls=FakeDllsWin32,FakeDllsWow64
@@ -153,6 +172,28 @@ AddService=Winmgmt,0,WinmgmtService
 AddService=wuauserv,0,wuauService
 AddService=NDIS,0x800,NDISService
 AddService=nsiproxy,0x800,NsiProxyService
+
+[DefaultInstall.ntriscv64.Services]
+AddService=BITS,0,BITSService
+AddService=EventLog,0x800,EventLogService
+AddService=HTTP,0,HTTPService
+AddService=MSIServer,0,MSIService
+AddService=RpcSs,0,RpcSsService
+AddService=SamSs,0,SamSsService
+AddService=scardsvr,0,ScardSvrService
+AddService=Spooler,0,SpoolerService
+AddService=StiSvc,0,StiService
+AddService=TermService,0,TerminalServices
+AddService=PlugPlay,0x800,PlugPlayService
+AddService=FontCache3.0.0.0,0,WPFFontCacheService
+AddService=LanmanServer,0,LanmanServerService
+AddService=FontCache,0,FontCacheService
+AddService=Schedule,0,TaskSchedulerService
+AddService=Winmgmt,0,WinmgmtService
+AddService=wuauserv,0,wuauService
+AddService=NDIS,0x800,NDISService
+AddService=nsiproxy,0x800,NsiProxyService
+
 
 [DefaultInstall.ntx86.Services]
 AddService=BITS,0,BITSService
