@@ -811,8 +811,13 @@ static BOOL install_section_callback( HINF hinf, PCWSTR field, void *arg )
     struct install_section_callback_info *info = arg;
 
     TRACE( "installing %s\n", debugstr_w(field) );
-    SetupInstallFromInfSectionW( info->hwnd, hinf, field, SPINST_ALL, NULL, NULL, SP_COPY_NEWER,
-                                 info->callback, info->callback_context, NULL, NULL );
+    if (!SetupInstallFromInfSectionW( info->hwnd, hinf, field, SPINST_ALL, NULL, NULL, SP_COPY_NEWER,
+                                      info->callback, info->callback_context, NULL, NULL ))
+    {
+        ERR( "installing INF section %s failed, error %lu\n", debugstr_w(field), GetLastError() );
+        return FALSE;
+    }
+    TRACE( "installed INF section %s\n", debugstr_w(field) );
     return TRUE;
 }
 
@@ -1288,19 +1293,38 @@ void WINAPI InstallHinfSectionW( HWND hwnd, HINSTANCE handle, LPCWSTR cmdline, I
     path = s;
 
     hinf = SetupOpenInfFileW( path, NULL, INF_STYLE_WIN4, NULL );
-    if (hinf == INVALID_HANDLE_VALUE) return;
+    if (hinf == INVALID_HANDLE_VALUE)
+    {
+        ERR( "opening INF %s failed, error %lu\n", debugstr_w(path), GetLastError() );
+        return;
+    }
 
-    SetupDiGetActualSectionToInstallW( hinf, section, section, ARRAY_SIZE(section), NULL, NULL );
+    if (!SetupDiGetActualSectionToInstallW( hinf, section, section, ARRAY_SIZE(section), NULL, NULL ))
+    {
+        ERR( "resolving INF section %s failed, error %lu\n", debugstr_w(section), GetLastError() );
+        SetupCloseInfFile( hinf );
+        return;
+    }
     TRACE( "using section %s\n", debugstr_w(section) );
 
     iterate_section_fields( hinf, section, L"Include", include_callback, NULL );
 
     info.callback_context = SetupInitDefaultQueueCallback( hwnd );
-    install_section_callback( hinf, section, &info );
-    iterate_section_fields( hinf, section, L"Needs", install_section_callback, &info );
+    if (!install_section_callback( hinf, section, &info ))
+        WARN( "INF section %s incomplete\n", debugstr_w(section) );
+    if (!iterate_section_fields( hinf, section, L"Needs", install_section_callback, &info ))
+        WARN( "INF section %s has incomplete Needs dependencies\n", debugstr_w(section) );
     SetupTermDefaultQueueCallback( info.callback_context );
     lstrcatW( section, L".Services" );
-    SetupInstallServicesFromInfSectionW( hinf, section, 0 );
+    if (!SetupInstallServicesFromInfSectionW( hinf, section, 0 ))
+    {
+        DWORD error = GetLastError();
+        /* Many valid INF files do not have a Services section. */
+        if (error != ERROR_SECTION_NOT_FOUND)
+            ERR( "installing services from %s failed, error %lu\n", debugstr_w(section), error );
+        else TRACE( "no service section %s\n", debugstr_w(section) );
+    }
+    else TRACE( "installed services from %s\n", debugstr_w(section) );
     SetupCloseInfFile( hinf );
 
     /* FIXME: should check the mode and maybe reboot */
@@ -1448,11 +1472,22 @@ static BOOL add_service( SC_HANDLE scm, HINF hinf, const WCHAR *name, const WCHA
     }
     iterate_section_fields( hinf, section, L"BitReg", bitreg_callback, NULL );
 
-    if (flags & SPSVCINST_STARTSERVICE) StartServiceW( service, 0, NULL );
+    if (flags & SPSVCINST_STARTSERVICE)
+    {
+        if (!StartServiceW( service, 0, NULL ))
+        {
+            DWORD error = GetLastError();
+            if (error != ERROR_SERVICE_ALREADY_RUNNING)
+                WARN( "service %s start failed, error %lu\n", debugstr_w(name), error );
+            else TRACE( "service %s already running\n", debugstr_w(name) );
+        }
+        else TRACE( "service %s start requested successfully\n", debugstr_w(name) );
+    }
+    TRACE( "service %s installation completed\n", debugstr_w(name) );
     CloseServiceHandle( service );
 
 done:
-    if (!service) WARN( "failed err %lu\n", GetLastError() );
+    if (!service) ERR( "service %s installation failed, error %lu\n", debugstr_w(name), GetLastError() );
     free( binary_path );
     free( display_name );
     free( start_name );
@@ -1504,7 +1539,11 @@ BOOL WINAPI SetupInstallServicesFromInfSectionW( HINF hinf, PCWSTR section, DWOR
         SetLastError( ERROR_SECTION_NOT_FOUND );
         return FALSE;
     }
-    if (!(scm = OpenSCManagerW( NULL, NULL, SC_MANAGER_ALL_ACCESS ))) return FALSE;
+    if (!(scm = OpenSCManagerW( NULL, NULL, SC_MANAGER_ALL_ACCESS )))
+    {
+        ERR( "opening service manager for INF section %s failed, error %lu\n", debugstr_w(section), GetLastError() );
+        return FALSE;
+    }
 
     if (SetupFindFirstLineW( hinf, section, L"AddService", &context ))
     {
@@ -1515,8 +1554,16 @@ BOOL WINAPI SetupInstallServicesFromInfSectionW( HINF hinf, PCWSTR section, DWOR
             if (!SetupGetIntField( &context, 2, &section_flags )) section_flags = 0;
             if (!SetupGetStringFieldW( &context, 3, service_section, MAX_INF_STRING_LENGTH, NULL ))
                 continue;
+            TRACE( "INF %s AddService %s section %s flags %#x\n",
+                   debugstr_w(section), debugstr_w(service_name), debugstr_w(service_section), section_flags | flags );
             if (!(ret = add_service( scm, hinf, service_name, service_section, section_flags | flags )))
+            {
+                DWORD error = GetLastError();
+                ERR( "INF %s stopped at AddService %s, error %lu\n",
+                     debugstr_w(section), debugstr_w(service_name), error );
+                SetLastError( error );
                 goto done;
+            }
         } while (SetupFindNextMatchLineW( &context, L"AddService", &context ));
     }
 
@@ -1532,7 +1579,11 @@ BOOL WINAPI SetupInstallServicesFromInfSectionW( HINF hinf, PCWSTR section, DWOR
     }
     if (ret) SetLastError( ERROR_SUCCESS );
  done:
-    CloseServiceHandle( scm );
+    {
+        DWORD error = GetLastError();
+        CloseServiceHandle( scm );
+        SetLastError( error );
+    }
     return ret;
 }
 
