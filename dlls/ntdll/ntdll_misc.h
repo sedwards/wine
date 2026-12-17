@@ -62,6 +62,10 @@ extern EXCEPTION_DISPOSITION WINAPI user_callback_handler( EXCEPTION_RECORD *rec
 extern void DECLSPEC_NORETURN raise_status( NTSTATUS status, EXCEPTION_RECORD *rec );
 extern LONG WINAPI call_unhandled_exception_filter( PEXCEPTION_POINTERS eptr );
 extern void WINAPI process_breakpoint(void);
+#if defined(__riscv) && __riscv_xlen == 64
+extern void DECLSPEC_NORETURN riscv64_failed_continuation( const char *caller, NTSTATUS status,
+                                                         const CONTEXT *context );
+#endif
 
 static inline BOOL is_valid_frame( ULONG_PTR frame )
 {
