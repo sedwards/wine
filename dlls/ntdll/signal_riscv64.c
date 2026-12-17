@@ -522,6 +522,63 @@ __ASM_GLOBAL_FUNC( KiUserCallbackDispatcher,
                    "call " __ASM_NAME("riscv64_dispatch_callback") "\n\t"
                    "ebreak\n\t" )
 
+/* Native Winelib unwind handlers need a registration record analogous to
+ * ARM64's assembly unwind_exception_handler. A second unwind crossing this
+ * call must restart from the original dispatch context, not from the
+ * handler's own C frame. */
+struct riscv64_unwind_registration
+{
+    EXCEPTION_REGISTRATION_RECORD frame;
+    DISPATCHER_CONTEXT *dispatch;
+};
+
+static DWORD CDECL collided_seh_handler( EXCEPTION_RECORD *rec,
+                                        EXCEPTION_REGISTRATION_RECORD *frame,
+                                        CONTEXT *context, EXCEPTION_REGISTRATION_RECORD **dispatcher )
+{
+    struct riscv64_unwind_registration *registration =
+        CONTAINING_RECORD( frame, struct riscv64_unwind_registration, frame );
+    DISPATCHER_CONTEXT *dispatch = (DISPATCHER_CONTEXT *)dispatcher;
+    CONTEXT *dest = dispatch->ContextRecord;
+    ULONG_PTR target = dispatch->TargetPc;
+
+    if (!(rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)))
+        return ExceptionContinueSearch;
+
+    *dest = *registration->dispatch->ContextRecord;
+    *dispatch = *registration->dispatch;
+    dispatch->ContextRecord = dest;
+    dispatch->TargetPc = target;
+    TRACE( "RV64 collided unwind restored pc=%p sp=%p target=%p\n",
+           (void *)(ULONG_PTR)dest->Pc, (void *)(ULONG_PTR)dest->Gpr.X[2], (void *)target );
+    return ExceptionCollidedUnwind;
+}
+
+static EXCEPTION_DISPOSITION call_unwind_handler( EXCEPTION_RECORD *rec, void *frame,
+                                                 CONTEXT *context, DISPATCHER_CONTEXT *dispatch,
+                                                 PEXCEPTION_ROUTINE handler )
+{
+    struct riscv64_unwind_registration registration;
+    EXCEPTION_DISPOSITION result;
+
+    registration.frame.Handler = collided_seh_handler;
+    registration.dispatch = dispatch;
+    __wine_push_frame( &registration.frame );
+    result = handler( rec, frame, context, dispatch );
+    __wine_pop_frame( &registration.frame );
+    return result;
+}
+
+/* Recompute the caller from the recovered context using the same ELF/PE
+ * unwind bridge as the normal walk. Retain the recovered dispatcher and
+ * its scope index for subsequent termination-handler processing. */
+static NTSTATUS restart_collided_unwind( DISPATCHER_CONTEXT *dispatch, CONTEXT *next )
+{
+    DISPATCHER_CONTEXT scratch = *dispatch;
+    *next = *dispatch->ContextRecord;
+    return virtual_unwind( UNW_FLAG_NHANDLER, &scratch, next );
+}
+
 /* Unwinding. */
 /* Walk native ELF and PE frames, invoking termination handlers before
  * restoring the requested continuation.  This follows the arm64/x86-64
@@ -581,6 +638,7 @@ void WINAPI RtlUnwindEx( PVOID end_frame, PVOID target_ip, EXCEPTION_RECORD *rec
                depth, (void *)old_pc, (void *)old_sp,
                (void *)(ULONG_PTR)next.Pc, (void *)(ULONG_PTR)next.Gpr.X[2],
                (void *)dispatch.EstablisherFrame, dispatch.LanguageHandler, target_ip );
+    unwind_done:
         sp = dispatch.EstablisherFrame;
         if (!sp) break;
         if (!riscv64_valid_seh_frame( (void *)sp ))
@@ -595,13 +653,16 @@ void WINAPI RtlUnwindEx( PVOID end_frame, PVOID target_ip, EXCEPTION_RECORD *rec
                 raise_status( STATUS_INVALID_UNWIND_TARGET, rec );
             }
             if (sp == (ULONG_PTR)end_frame) rec->ExceptionFlags |= EXCEPTION_TARGET_UNWIND;
-            disposition = dispatch.LanguageHandler( rec, (void *)sp, context, &dispatch );
+            disposition = call_unwind_handler( rec, (void *)sp, context, &dispatch,
+                                               dispatch.LanguageHandler );
             if (disposition == ExceptionCollidedUnwind)
             {
-                /* The handler has supplied a replacement dispatcher context. */
-                next = *dispatch.ContextRecord;
+                status = restart_collided_unwind( &dispatch, &next );
+                if (status) raise_status( status, rec );
+                old_sp = context->Gpr.X[2];
+                old_pc = context->Pc;
                 rec->ExceptionFlags |= EXCEPTION_COLLIDED_UNWIND;
-                continue;
+                goto unwind_done;
             }
             if (disposition != ExceptionContinueSearch)
                 raise_status( STATUS_INVALID_DISPOSITION, rec );
@@ -626,13 +687,17 @@ void WINAPI RtlUnwindEx( PVOID end_frame, PVOID target_ip, EXCEPTION_RECORD *rec
                 }
                 TRACE( "RV64 unwind TEB handler=%p frame=%p prev=%p limit=%p target=%p\n",
                        frame->Handler, frame, frame->Prev, (void *)limit, end_frame );
-                disposition = ((PEXCEPTION_ROUTINE)frame->Handler)( rec, frame, context, &dispatch );
+                disposition = call_unwind_handler( rec, frame, context, &dispatch,
+                                                   (PEXCEPTION_ROUTINE)frame->Handler );
                 teb_frame = __wine_pop_frame( frame );
                 if (disposition == ExceptionCollidedUnwind)
                 {
-                    next = *dispatch.ContextRecord;
+                    status = restart_collided_unwind( &dispatch, &next );
+                    if (status) raise_status( status, rec );
+                    old_sp = context->Gpr.X[2];
+                    old_pc = context->Pc;
                     rec->ExceptionFlags |= EXCEPTION_COLLIDED_UNWIND;
-                    break;
+                    goto unwind_done;
                 }
                 if (disposition != ExceptionContinueSearch)
                     raise_status( STATUS_INVALID_DISPOSITION, rec );
@@ -641,8 +706,6 @@ void WINAPI RtlUnwindEx( PVOID end_frame, PVOID target_ip, EXCEPTION_RECORD *rec
                     (ULONG_PTR)teb_frame <= (ULONG_PTR)frame)
                     raise_status( STATUS_BAD_STACK, rec );
             }
-            if (disposition == ExceptionCollidedUnwind) continue;
-
             /* A Winelib registration record lives inside a native frame,
              * not necessarily at its establisher SP. Keep the context of
              * that containing frame and leave the target record linked:
