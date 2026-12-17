@@ -35,6 +35,9 @@
 #include "excpt.h"
 #include "wine/test.h"
 #include "intrin.h"
+#if defined(__riscv) && __riscv_xlen == 64 && !defined(__WINE_PE_BUILD)
+#include "wine/exception.h"
+#endif
 
 static void *code_mem;
 static HMODULE hntdll;
@@ -13829,6 +13832,67 @@ static void test_thread_context(void)
 }
 #endif
 
+#if defined(__riscv) && __riscv_xlen == 64 && !defined(__WINE_PE_BUILD)
+#define RV64_UNWIND_TEST_CODE 0xe1234567
+static unsigned int rv64_unwind_order;
+
+static void CALLBACK rv64_unwind_finally_inner(BOOL normal)
+{
+    ok(!normal, "inner finally executed normally\n");
+    ok(rv64_unwind_order == 0, "inner finally order %u\n", rv64_unwind_order);
+    rv64_unwind_order = 1;
+}
+
+static void CALLBACK rv64_unwind_finally_outer(BOOL normal)
+{
+    ok(!normal, "outer finally executed normally\n");
+    ok(rv64_unwind_order == 1, "outer finally order %u\n", rv64_unwind_order);
+    rv64_unwind_order = 2;
+}
+
+static DECLSPEC_NOINLINE void rv64_unwind_raise(void)
+{
+    __TRY
+    {
+        RaiseException(RV64_UNWIND_TEST_CODE, 0, 0, NULL);
+        ok(0, "RaiseException returned unexpectedly\n");
+    }
+    __FINALLY(rv64_unwind_finally_inner)
+}
+
+static void test_rv64_registered_unwind(void)
+{
+    EXCEPTION_REGISTRATION_RECORD *head = __wine_get_frame();
+    volatile unsigned int caught = 0;
+
+    trace("RV64 native registered unwind test\n");
+    rv64_unwind_order = 0;
+    __TRY
+    {
+        __TRY
+        {
+            rv64_unwind_raise();
+        }
+        __FINALLY(rv64_unwind_finally_outer)
+    }
+    __EXCEPT_ALL
+    {
+        ++caught;
+        ok(GetExceptionCode() == RV64_UNWIND_TEST_CODE,
+           "unexpected exception %#lx\n", GetExceptionCode());
+        ok(rv64_unwind_order == 2, "finally order %u\n", rv64_unwind_order);
+        ok(__wine_get_frame() == head, "stale registration head %p expected %p\n",
+           __wine_get_frame(), head);
+    }
+    __ENDTRY
+
+    ok(caught == 1, "caught %u exceptions\n", caught);
+    ok(rv64_unwind_order == 2, "final unwind order %u\n", rv64_unwind_order);
+    ok(__wine_get_frame() == head, "registration head %p expected %p\n",
+       __wine_get_frame(), head);
+}
+#endif
+
 START_TEST(exception)
 {
     HMODULE hkernel32 = GetModuleHandleA("kernel32.dll");
@@ -14166,6 +14230,9 @@ START_TEST(exception)
     test_suspend_process();
     test_unload_trace();
 #if defined(__riscv) && __riscv_xlen == 64
+#if !defined(__WINE_PE_BUILD)
+    test_rv64_registered_unwind();
+#endif
     test_riscv64_backtrace();
 #endif
     test_backtrace();
