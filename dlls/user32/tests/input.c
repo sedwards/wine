@@ -6359,7 +6359,7 @@ static void test_clip_window_lifetime(void)
     RECT saved, clip, rect, screen = get_virtual_screen_rect();
     POINT pos;
     HWND hwnd;
-    unsigned int i;
+    unsigned int i, clipped = 0;
     BOOL have_pos = GetCursorPos( &pos );
 
     if (!GetClipCursor( &saved ))
@@ -6384,6 +6384,7 @@ static void test_clip_window_lifetime(void)
             SetRect( &clip, origin.x, origin.y, origin.x + 8, origin.y + 8 );
             if (IntersectRect( &clip, &clip, &screen ))
             {
+                ++clipped;
                 ok_ret( 1, ClipCursor( &clip ) );
                 ok_ret( 1, GetClipCursor( &rect ) );
                 ok_rect( clip, rect );
@@ -6395,6 +6396,7 @@ static void test_clip_window_lifetime(void)
         ok_ret( 1, GetClipCursor( &rect ) );
         ok_rect( screen, rect );
     }
+    if (!clipped) win_skip( "Could not obtain foreground window for clipping\n" );
     ok_ret( 1, ClipCursor( &saved ) );
     if (have_pos) SetCursorPos( pos.x, pos.y );
 }
