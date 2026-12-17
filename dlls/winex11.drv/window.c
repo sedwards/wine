@@ -1254,8 +1254,11 @@ Window init_clip_window(void)
     X11DRV_expect_error( data->display, clip_window_error, (void *)(ULONG_PTR)window );
     valid = XGetWindowAttributes( data->display, window, &attr ) && attr.class == InputOnly;
     if (valid && data->clip_window != window)
+    {
         XSelectInput( data->display, window, attr.your_event_mask | StructureNotifyMask );
-    XSync( data->display, False );
+        XSync( data->display, False );
+    }
+    /* XGetWindowAttributes is already synchronous for cached IDs. */
     if (X11DRV_check_error() || !valid)
     {
         WARN( "desktop clipping window %lx is stale or invalid\n", window );
