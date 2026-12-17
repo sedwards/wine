@@ -177,6 +177,31 @@ void set_process_instrumentation_callback( void *callback )
 }
 
 
+/* Unwind and exception-reporting bits describe the context, not additional
+ * register groups. Accept them without passing them to the restore machinery. */
+static NTSTATUS validate_context_flags( const CONTEXT *context, DWORD *flags, const char *caller )
+{
+    const DWORD supported = CONTEXT_FULL | CONTEXT_EXCEPTION_REQUEST | CONTEXT_EXCEPTION_REPORTING |
+                            CONTEXT_EXCEPTION_ACTIVE | CONTEXT_SERVICE_ACTIVE | CONTEXT_UNWOUND_TO_CALL;
+    DWORD unsupported;
+
+    if (!context) return STATUS_INVALID_PARAMETER;
+    if ((context->ContextFlags & CONTEXT_RISCV64) != CONTEXT_RISCV64)
+    {
+        ERR( "%s: RV64 invalid context architecture flags=%08x\n", caller, context->ContextFlags );
+        return STATUS_INVALID_PARAMETER;
+    }
+    unsupported = context->ContextFlags & ~supported;
+    if (unsupported)
+    {
+        ERR( "%s: RV64 unsupported context flags=%08x unsupported=%08x\n",
+             caller, context->ContextFlags, unsupported );
+        return STATUS_NOT_SUPPORTED;
+    }
+    *flags = context->ContextFlags & (CONTEXT_FULL & ~CONTEXT_RISCV64);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS signal_set_full_context( CONTEXT *context )
 {
     struct thread_data *data = get_thread_data();
@@ -213,14 +238,9 @@ NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
     struct thread_data *data = get_thread_data();
     struct syscall_frame *frame = data ? get_syscall_frame( data ) : NULL;
     DWORD flags;
+    NTSTATUS status;
 
-    if (!context) return STATUS_INVALID_PARAMETER;
-    flags = context->ContextFlags & ~CONTEXT_RISCV64;
-    if ((context->ContextFlags & CONTEXT_RISCV64) != CONTEXT_RISCV64)
-        return STATUS_INVALID_PARAMETER;
-    if (flags & ~(CONTEXT_FULL | CONTEXT_EXCEPTION_REQUEST | CONTEXT_EXCEPTION_REPORTING |
-                  CONTEXT_EXCEPTION_ACTIVE | CONTEXT_SERVICE_ACTIVE))
-        return STATUS_NOT_SUPPORTED;
+    if ((status = validate_context_flags( context, &flags, "NtGetContextThread" ))) return status;
 
     if (handle != GetCurrentThread())
     {
@@ -267,11 +287,9 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
     struct thread_data *data = get_thread_data();
     struct syscall_frame *frame = data ? get_syscall_frame( data ) : NULL;
     DWORD flags;
+    NTSTATUS status;
 
-    if (!context) return STATUS_INVALID_PARAMETER;
-    flags = context->ContextFlags & ~CONTEXT_RISCV64;
-    if ((context->ContextFlags & CONTEXT_RISCV64) != CONTEXT_RISCV64)
-        return STATUS_INVALID_PARAMETER;
+    if ((status = validate_context_flags( context, &flags, "NtSetContextThread" ))) return status;
     if ((flags & CONTEXT_CONTROL) &&
         (!context->Pc || !context->Gpr.X[2] || (context->Gpr.X[2] & 15)))
     {
@@ -280,10 +298,6 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
              context->ContextFlags );
         return STATUS_INVALID_PARAMETER;
     }
-    if (flags & ~(CONTEXT_FULL | CONTEXT_EXCEPTION_REQUEST | CONTEXT_EXCEPTION_REPORTING |
-                  CONTEXT_EXCEPTION_ACTIVE | CONTEXT_SERVICE_ACTIVE))
-        return STATUS_NOT_SUPPORTED;
-
     if (handle != GetCurrentThread())
     {
         BOOL self = FALSE;
