@@ -225,7 +225,11 @@ static int read_file( const WCHAR *name, void **data, SIZE_T *size )
     const size_t min_size = sizeof(*dos) + 32 +
         FIELD_OFFSET( IMAGE_NT_HEADERS, OptionalHeader.MajorLinkerVersion );
 
-    if ((fd = _wopen( name, O_RDONLY | O_BINARY )) == -1) return 0;
+    if ((fd = _wopen( name, O_RDONLY | O_BINARY )) == -1)
+    {
+        TRACE( "PE companion unavailable %s errno=%d\n", debugstr_w(name), errno );
+        return 0;
+    }
     if (fstat( fd, &st ) == -1) goto done;
     *size = st.st_size;
     if (!file_buffer || st.st_size > file_buffer_size)
@@ -251,7 +255,8 @@ static int read_file( const WCHAR *name, void **data, SIZE_T *size )
     if (dos->e_lfanew + FIELD_OFFSET(IMAGE_NT_HEADERS,OptionalHeader.MajorLinkerVersion) > header_size)
         goto done;
     nt = (IMAGE_NT_HEADERS *)((char *)file_buffer + dos->e_lfanew);
-    if (nt->Signature == IMAGE_NT_SIGNATURE && nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR_MAGIC)
+    if (nt->Signature != IMAGE_NT_SIGNATURE) goto done;
+    if (nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR_MAGIC)
     {
         /* wrong 32/64 type, pretend it doesn't exist */
         ret = 0;
@@ -267,6 +272,7 @@ static int read_file( const WCHAR *name, void **data, SIZE_T *size )
         ret = 1;
     }
 done:
+    if (ret == -1) WARN( "invalid or unreadable PE companion %s\n", debugstr_w(name) );
     close( fd );
     return ret;
 }
@@ -900,17 +906,36 @@ static BOOL CALLBACK register_resource( HMODULE module, LPCWSTR type, LPWSTR nam
     char *str = LoadResource( module, rsrc );
     DWORD lenW, lenA = SizeofResource( module, rsrc );
 
-    if (!str) return FALSE;
-    lenW = MultiByteToWideChar( CP_UTF8, 0, str, lenA, NULL, 0 ) + 1;
-    if (!(buffer = malloc( lenW * sizeof(WCHAR) ))) return FALSE;
-    MultiByteToWideChar( CP_UTF8, 0, str, lenA, buffer, lenW );
-    buffer[lenW - 1] = 0;
+    if (!str || !lenA)
+    {
+        *hr = HRESULT_FROM_WIN32( ERROR_RESOURCE_DATA_NOT_FOUND );
+        return FALSE;
+    }
+    lenW = MultiByteToWideChar( CP_UTF8, 0, str, lenA, NULL, 0 );
+    if (!lenW)
+    {
+        *hr = HRESULT_FROM_WIN32( GetLastError() );
+        return FALSE;
+    }
+    if (!(buffer = malloc( (lenW + 1) * sizeof(WCHAR) )))
+    {
+        *hr = E_OUTOFMEMORY;
+        return FALSE;
+    }
+    if (!MultiByteToWideChar( CP_UTF8, 0, str, lenA, buffer, lenW ))
+    {
+        *hr = HRESULT_FROM_WIN32( GetLastError() );
+        free( buffer );
+        return FALSE;
+    }
+    buffer[lenW] = 0;
     *hr = IRegistrar_StringRegister( registrar, buffer );
     free( buffer );
-    return TRUE;
+    if (FAILED(*hr)) ERR( "WINE_REGISTRY resource %s failed hr=%#lx\n", debugstr_w(name), *hr );
+    return SUCCEEDED(*hr);
 }
 
-static void register_fake_dll( const WCHAR *name, const void *data, size_t size, struct list *delay_copy )
+static HRESULT register_fake_dll( const WCHAR *name, const void *data, size_t size, struct list *delay_copy )
 {
     const IMAGE_RESOURCE_DIRECTORY *resdir;
     LDR_RESOURCE_INFO info;
@@ -922,7 +947,18 @@ static void register_fake_dll( const WCHAR *name, const void *data, size_t size,
     EnumResourceNamesW( module, (WCHAR*)RT_MANIFEST, register_manifest, (LONG_PTR)&dll_data );
 
     info.Type = (ULONG_PTR)L"WINE_REGISTRY";
-    if (LdrFindResourceDirectory_U( module, &info, 1, &resdir )) return;
+    if (LdrFindResourceDirectory_U( module, &info, 1, &resdir ))
+    {
+        TRACE( "no WINE_REGISTRY resources in %s\n", debugstr_w(name) );
+#if defined(__riscv) && __riscv_xlen == 64
+        if (!lstrcmpiW( wcsrchr(name, '\\') ? wcsrchr(name, '\\') + 1 : name, L"actxprxy.dll" ))
+        {
+            ERR( "RV64 actxprxy companion has no readable WINE_REGISTRY resources: %s\n", debugstr_w(name) );
+            return HRESULT_FROM_WIN32( ERROR_RESOURCE_TYPE_NOT_FOUND );
+        }
+#endif
+        return S_OK;
+    }
 
     if (!registrar)
     {
@@ -936,18 +972,26 @@ static void register_fake_dll( const WCHAR *name, const void *data, size_t size,
 
         if (!registrar)
         {
-            ERR( "failed to create IRegistrar: %lx\n", hr );
-            return;
+            ERR( "failed to create IRegistrar for %s: %lx\n", debugstr_w(name), hr );
+            return FAILED(hr) ? hr : E_NOINTERFACE;
         }
     }
 
     TRACE( "registering %s\n", debugstr_w(name) );
-    IRegistrar_ClearReplacements( registrar );
-    IRegistrar_AddReplacement( registrar, L"MODULE", name );
-    GetEnvironmentVariableW( L"SystemRoot", buffer, ARRAY_SIZE(buffer) );
-    IRegistrar_AddReplacement( registrar, L"SystemRoot", buffer );
-    EnumResourceNamesW( module, L"WINE_REGISTRY", register_resource, (LONG_PTR)&hr );
+    hr = IRegistrar_ClearReplacements( registrar );
+    if (SUCCEEDED(hr)) hr = IRegistrar_AddReplacement( registrar, L"MODULE", name );
+    if (SUCCEEDED(hr))
+    {
+        DWORD len = GetEnvironmentVariableW( L"SystemRoot", buffer, ARRAY_SIZE(buffer) );
+        if (!len || len >= ARRAY_SIZE(buffer)) hr = E_FAIL;
+        else hr = IRegistrar_AddReplacement( registrar, L"SystemRoot", buffer );
+    }
+    if (SUCCEEDED(hr) && !EnumResourceNamesW( module, L"WINE_REGISTRY", register_resource, (LONG_PTR)&hr ) &&
+        SUCCEEDED(hr))
+        hr = HRESULT_FROM_WIN32( GetLastError() ? GetLastError() : ERROR_RESOURCE_DATA_NOT_FOUND );
     if (FAILED(hr)) ERR( "failed to register %s: %lx\n", debugstr_w(name), hr );
+    else TRACE( "registered WINE_REGISTRY resources for %s\n", debugstr_w(name) );
+    return hr;
 }
 
 /* copy a fake dll file to the dest directory */
@@ -984,7 +1028,10 @@ static int install_fake_dll( WCHAR *dest, WCHAR *file, BOOL delete, struct list 
             ret = (WriteFile( h, data, size, &written, NULL ) && written == size);
             if (!ret) ERR( "failed to write to %s (error=%lu)\n", debugstr_w(dest), GetLastError() );
             CloseHandle( h );
-            if (ret) register_fake_dll( dest, data, size, delay_copy );
+            if (ret)
+            {
+                if (FAILED(register_fake_dll( dest, data, size, delay_copy ))) ret = -1;
+            }
             else DeleteFileW( dest );
         }
     }
@@ -1114,6 +1161,7 @@ BOOL create_fake_dll( const WCHAR *name, const WCHAR *source )
     struct list delay_copy = LIST_INIT( delay_copy );
     HANDLE h;
     BOOL ret = FALSE;
+    HRESULT registration_hr = S_OK;
     SIZE_T size;
     const WCHAR *filename;
     void *buffer;
@@ -1144,15 +1192,18 @@ BOOL create_fake_dll( const WCHAR *name, const WCHAR *source )
         DWORD written;
 
         ret = (WriteFile( h, buffer, size, &written, NULL ) && written == size);
-        if (ret) register_fake_dll( name, buffer, size, &delay_copy );
+        if (ret) registration_hr = register_fake_dll( name, buffer, size, &delay_copy );
         else ERR( "failed to write to %s (error=%lu)\n", debugstr_w(name), GetLastError() );
     }
+
+    else WARN( "no usable PE companion for %s (source %s)\n", debugstr_w(name), debugstr_w(source) );
 
     CloseHandle( h );
     if (!ret) DeleteFileW( name );
 
     delay_copy_files( &delay_copy );
-    return ret;
+    /* A registration failure must not delete an otherwise valid image. */
+    return ret && SUCCEEDED(registration_hr);
 }
 
 
