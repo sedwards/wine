@@ -6352,6 +6352,53 @@ static void test_ClipCursor( char **argv )
     if (!EqualRect( &rect, &virtual_rect )) ok_ret( 1, ClipCursor( NULL ) );
 }
 
+/* Exercise the clip-window cleanup path while top-level windows are
+ * repeatedly mapped, focused, withdrawn and destroyed. */
+static void test_clip_window_lifetime(void)
+{
+    RECT saved, clip, rect, screen = get_virtual_screen_rect();
+    POINT pos;
+    HWND hwnd;
+    unsigned int i;
+    BOOL have_pos = GetCursorPos( &pos );
+
+    if (!GetClipCursor( &saved ))
+    {
+        win_skip( "Cannot query clipping rectangle\n" );
+        return;
+    }
+    trace( "cursor clipping and window lifetime test\n" );
+    for (i = 0; i < 8; ++i)
+    {
+        hwnd = CreateWindowExA( 0, "Static", "clip lifetime", WS_OVERLAPPEDWINDOW,
+                                screen.left + 20, screen.top + 20, 160, 100,
+                                NULL, NULL, GetModuleHandleA( NULL ), NULL );
+        ok( !!hwnd, "iteration %u: CreateWindow failed %lu\n", i, GetLastError() );
+        if (!hwnd) break;
+        ShowWindow( hwnd, SW_SHOW );
+        SetForegroundWindow( hwnd );
+        if (GetForegroundWindow() == hwnd && GetClientRect( hwnd, &rect ))
+        {
+            POINT origin = { 0, 0 };
+            ClientToScreen( hwnd, &origin );
+            SetRect( &clip, origin.x, origin.y, origin.x + 8, origin.y + 8 );
+            if (IntersectRect( &clip, &clip, &screen ))
+            {
+                ok_ret( 1, ClipCursor( &clip ) );
+                ok_ret( 1, GetClipCursor( &rect ) );
+                ok_rect( clip, rect );
+            }
+        }
+        ShowWindow( hwnd, SW_HIDE );
+        ok_ret( 1, DestroyWindow( hwnd ) );
+        ok_ret( 1, ClipCursor( NULL ) );
+        ok_ret( 1, GetClipCursor( &rect ) );
+        ok_rect( screen, rect );
+    }
+    ok_ret( 1, ClipCursor( &saved ) );
+    if (have_pos) SetCursorPos( pos.x, pos.y );
+}
+
 static void test_SetCursorPos(void)
 {
     RECT clip_rect = {50, 50, 51, 51};
@@ -6907,6 +6954,8 @@ START_TEST(input)
         return test_EnableMouseInPointer( argv[3] );
     if (argc >= 4 && !strcmp( argv[2], "test_ClipCursor_dirty" ))
         return test_ClipCursor_dirty( argv[3] );
+    if (argc >= 3 && !strcmp( argv[2], "test_clip_window_lifetime" ))
+        return test_clip_window_lifetime();
     if (argc >= 3 && !strcmp( argv[2], "test_ClipCursor_process" ))
         return test_ClipCursor_process();
     if (argc >= 3 && !strcmp( argv[2], "test_ClipCursor_desktop" ))
@@ -6969,5 +7018,6 @@ START_TEST(input)
     }
 
     test_ClipCursor( argv );
+    test_clip_window_lifetime();
     run_in_desktop( argv, "test_system_messages_with_rawinput_nolegacy", 1 );
 }
