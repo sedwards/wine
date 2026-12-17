@@ -554,6 +554,7 @@ static NTSTATUS WINAPI mountmgr_ioctl( DEVICE_OBJECT *device, IRP *irp )
 
 static DWORD WINAPI device_op_thread( void *arg )
 {
+    TRACE( "mountmgr device operation thread started tid=%04lx\n", GetCurrentThreadId() );
     for (;;) SleepEx( INFINITE, TRUE );  /* wait for APCs */
     return 0;
 }
@@ -561,11 +562,17 @@ static DWORD WINAPI device_op_thread( void *arg )
 static DWORD WINAPI run_loop_thread( void *arg )
 {
     struct run_loop_params params = {.op_thread = arg, .op_apc = device_op};
-    return MOUNTMGR_CALL( run_loop, &params );
+    NTSTATUS status;
+
+    TRACE( "mountmgr run loop started tid=%04lx op_thread=%p\n", GetCurrentThreadId(), arg );
+    status = MOUNTMGR_CALL( run_loop, &params );
+    TRACE( "mountmgr run loop returned status=%#lx\n", status );
+    return status;
 }
 
 static NTSTATUS WINAPI mountmgr_create( DEVICE_OBJECT *device, IRP *irp )
 {
+    TRACE( "MountPointManager open device=%p irp=%p\n", device, irp );
     irp->IoStatus.Status = STATUS_SUCCESS;
     IoCompleteRequest( irp, IO_NO_INCREMENT );
     return STATUS_SUCCESS;
@@ -585,21 +592,36 @@ NTSTATUS WINAPI DriverEntry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
     DEVICE_OBJECT *device;
     HKEY devicemap_key;
     NTSTATUS status;
-    HANDLE thread;
+    HANDLE thread, loop_thread;
+    NTSTATUS aux_status;
 
-    TRACE( "%s\n", debugstr_w(path->Buffer) );
+    TRACE( "mountmgr DriverEntry pid=%04lx tid=%04lx driver=%p path=%s\n",
+           GetCurrentProcessId(), GetCurrentThreadId(), driver, debugstr_w(path->Buffer) );
 
     status = __wine_init_unix_call();
-    if (status) return status;
+    TRACE( "mountmgr unix call initialization status=%#lx\n", status );
+    if (status)
+    {
+        ERR( "mountmgr unix call initialization failed status=%#lx\n", status );
+        return status;
+    }
 
     driver->MajorFunction[IRP_MJ_CREATE] = mountmgr_create;
     driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = mountmgr_ioctl;
 
-    if (!(status = IoCreateDevice( driver, 0, &device_mount_point_manager, 0, 0, FALSE, &device )))
-        status = IoCreateSymbolicLink( &object_mount_point_manager, &device_mount_point_manager );
+    status = IoCreateDevice( driver, 0, &device_mount_point_manager, 0, 0, FALSE, &device );
+    TRACE( "mountmgr IoCreateDevice %s status=%#lx\n", debugstr_w(device_mount_point_manager.Buffer), status );
     if (status)
     {
-        FIXME( "failed to create device error %lx\n", status );
+        ERR( "mountmgr device creation failed status=%#lx\n", status );
+        return status;
+    }
+    status = IoCreateSymbolicLink( &object_mount_point_manager, &device_mount_point_manager );
+    TRACE( "mountmgr IoCreateSymbolicLink %s -> %s status=%#lx\n",
+           debugstr_w(object_mount_point_manager.Buffer), debugstr_w(device_mount_point_manager.Buffer), status );
+    if (status)
+    {
+        ERR( "mountmgr symbolic link creation failed status=%#lx\n", status );
         return status;
     }
 
@@ -611,9 +633,19 @@ NTSTATUS WINAPI DriverEntry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
         RegCloseKey( devicemap_key );
 
     status = IoCreateDriver( &driver_harddisk, disk_driver_entry );
+    TRACE( "mountmgr harddisk driver initialization status=%#lx\n", status );
 
     thread = CreateThread( NULL, 0, device_op_thread, NULL, 0, NULL );
-    CloseHandle( CreateThread( NULL, 0, run_loop_thread, thread, 0, NULL ));
+    if (!thread) ERR( "mountmgr device operation thread creation failed error=%lu\n", GetLastError() );
+    else TRACE( "mountmgr device operation thread handle=%p\n", thread );
+
+    loop_thread = CreateThread( NULL, 0, run_loop_thread, thread, 0, NULL );
+    if (!loop_thread) ERR( "mountmgr run loop thread creation failed error=%lu\n", GetLastError() );
+    else
+    {
+        TRACE( "mountmgr run loop thread handle=%p\n", loop_thread );
+        CloseHandle( loop_thread );
+    }
 
 #ifdef _WIN64
     /* create a symlink so that the Wine port overrides key can be edited with 32-bit reg or regedit */
@@ -625,8 +657,11 @@ NTSTATUS WINAPI DriverEntry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
     RegCloseKey( wow64_ports_key );
 #endif
 
-    IoCreateDriver( &driver_serial, serial_driver_entry );
-    IoCreateDriver( &driver_parallel, parallel_driver_entry );
+    aux_status = IoCreateDriver( &driver_serial, serial_driver_entry );
+    TRACE( "mountmgr serial driver initialization status=%#lx\n", aux_status );
+    aux_status = IoCreateDriver( &driver_parallel, parallel_driver_entry );
+    TRACE( "mountmgr parallel driver initialization status=%#lx\n", aux_status );
 
+    TRACE( "mountmgr DriverEntry completed status=%#lx\n", status );
     return status;
 }
