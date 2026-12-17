@@ -624,6 +624,7 @@ static void riscv64_report_missing_thread_data( int sig, const siginfo_t *info, 
 }
 
 static int riscv64_transition_diag;
+static int riscv64_abort_recursion;
 
 static int riscv64_transition_diag_enabled(void)
 {
@@ -654,6 +655,10 @@ struct riscv64_continuation_data
     unsigned int repeated_faults;
     unsigned int descending_faults;
     ULONG_PTR first_fault_sp;
+    ULONG_PTR first_fault_pc, first_fault_ra, first_fault_addr;
+    ULONG_PTR last_fault_addr;
+    unsigned int first_fault_status, last_fault_status;
+    unsigned int recursion_reported;
     ULONG_PTR last_continue_pc;
     ULONG_PTR last_continue_sp;
     unsigned int repeated_continuations;
@@ -945,23 +950,33 @@ static void riscv64_fault_handler( int sig, siginfo_t *info, void *opaque )
         ULONG_PTR bottom = (ULONG_PTR)data->teb->DeallocationStack;
         ULONG_PTR limit = (ULONG_PTR)data->teb->Tib.StackLimit;
         ULONG_PTR top = (ULONG_PTR)data->teb->Tib.StackBase;
-        BOOL descending = sp < state->last_fault_sp &&
+        ULONG_PTR addr = (ULONG_PTR)(info ? info->si_addr : NULL);
+        BOOL descending = state->first_fault_sp && sp < state->last_fault_sp &&
                           state->last_fault_sp - sp <= 0x10000 &&
                           sp >= bottom && sp < top;
 
         if (descending)
         {
             ++state->descending_faults;
-            if (pc == state->last_fault_pc) ++state->repeated_faults;
+            if (pc == state->last_fault_pc && addr == state->last_fault_addr &&
+                (unsigned int)rec.ExceptionCode == state->last_fault_status)
+                ++state->repeated_faults;
             else state->repeated_faults = 0;
         }
         else
         {
             state->descending_faults = state->repeated_faults = 0;
             state->first_fault_sp = sp;
+            state->first_fault_pc = pc;
+            state->first_fault_ra = RA_sig( uc );
+            state->first_fault_addr = addr;
+            state->first_fault_status = rec.ExceptionCode;
+            state->recursion_reported = 0;
         }
         state->last_fault_pc = pc;
         state->last_fault_sp = sp;
+        state->last_fault_addr = addr;
+        state->last_fault_status = rec.ExceptionCode;
 
         if (riscv64_transition_diag_enabled())
         {
@@ -1013,16 +1028,53 @@ static void riscv64_fault_handler( int sig, siginfo_t *info, void *opaque )
             }
 #endif
         }
-        /* Preserve ordinary STATUS_STACK_OVERFLOW delivery. The broader
-         * multi-PC heuristic is opt-in because legitimate nested SEH
-         * can also consume stack. */
+        /* A descending SP alone does not prove recursive SEH: separately
+         * handled exceptions in progressively deeper calls look similar.
+         * Report the suspected loop without killing a service by default.
+         * virtual_setup_exception still enforces the real stack bounds. */
         if (rec.ExceptionCode != STATUS_STACK_OVERFLOW &&
-            (state->repeated_faults >= 3 ||
-             (riscv64_transition_diag_enabled() && state->descending_faults >= 12)))
+            (state->repeated_faults >= 3 || state->descending_faults >= 12))
         {
-            static const char msg[] = "RV64-SEH recursive descending faults; stopping diagnostic path\n";
-            write( 2, msg, sizeof(msg) - 1 );
-            _exit( 128 + sig );
+            if (!state->recursion_reported || riscv64_abort_recursion)
+            {
+                char buf[768], *p = buf;
+                p = riscv64_diag_text( p, "RV64-SEH suspected recursion pid=" );
+                p = riscv64_diag_dec( p, getpid() );
+                p = riscv64_diag_text( p, " tid=" );
+                p = riscv64_diag_dec( p, syscall( 178 ) );
+                p = riscv64_diag_text( p, " winpid=" );
+                p = riscv64_diag_hex( p, (ULONG_PTR)data->teb->ClientId.UniqueProcess );
+                p = riscv64_diag_text( p, " wintid=" );
+                p = riscv64_diag_hex( p, (ULONG_PTR)data->teb->ClientId.UniqueThread );
+                p = riscv64_diag_text( p, " first_pc=" );
+                p = riscv64_diag_hex( p, state->first_fault_pc );
+                p = riscv64_diag_text( p, " first_sp=" );
+                p = riscv64_diag_hex( p, state->first_fault_sp );
+                p = riscv64_diag_text( p, " first_ra=" );
+                p = riscv64_diag_hex( p, state->first_fault_ra );
+                p = riscv64_diag_text( p, " first_addr=" );
+                p = riscv64_diag_hex( p, state->first_fault_addr );
+                p = riscv64_diag_text( p, " first_status=" );
+                p = riscv64_diag_hex( p, state->first_fault_status );
+                p = riscv64_diag_text( p, " pc=" );
+                p = riscv64_diag_hex( p, pc );
+                p = riscv64_diag_text( p, " sp=" );
+                p = riscv64_diag_hex( p, sp );
+                p = riscv64_diag_text( p, " ra=" );
+                p = riscv64_diag_hex( p, RA_sig( uc ) );
+                p = riscv64_diag_text( p, " addr=" );
+                p = riscv64_diag_hex( p, addr );
+                p = riscv64_diag_text( p, " status=" );
+                p = riscv64_diag_hex( p, (unsigned int)rec.ExceptionCode );
+                p = riscv64_diag_text( p, " same=" );
+                p = riscv64_diag_dec( p, state->repeated_faults );
+                p = riscv64_diag_text( p, " descending=" );
+                p = riscv64_diag_dec( p, state->descending_faults );
+                p = riscv64_diag_text( p, riscv64_abort_recursion ? " action=abort\n" : " action=continue\n" );
+                write( 2, buf, p - buf );
+                state->recursion_reported = 1;
+            }
+            if (riscv64_abort_recursion) _exit( 128 + sig );
         }
     }
 
@@ -1080,6 +1132,15 @@ static void riscv64_sigreturn_handler( int sig, siginfo_t *info, void *opaque )
         p = riscv64_diag_hex( p, frame->ra );
         *p++ = '\n';
         write( 2, buf, p - buf );
+    }
+    /* Returning to or above the original fault stack level completes the
+     * exception episode. Do not clear tracking on nested dispatcher entry. */
+    if (continuation->first_fault_sp && frame->sp >= continuation->first_fault_sp &&
+        frame->sp <= (ULONG_PTR)data->teb->Tib.StackBase)
+    {
+        continuation->first_fault_sp = continuation->last_fault_sp = 0;
+        continuation->repeated_faults = continuation->descending_faults = 0;
+        continuation->recursion_reported = 0;
     }
     /* Detect the recurring 0x800-byte stack descent seen in pipe tests.
      * This is a loop guard, not an attempt to synthesize a new stack or
@@ -1312,6 +1373,8 @@ void signal_init_process( TEB *teb )
     struct sigaction action;
     const char *diag = getenv( "WINE_RISCV_DIAG" );
     riscv64_transition_diag = diag && *diag && strcmp( diag, "0" );
+    diag = getenv( "WINE_RISCV_ABORT_RECURSION" );
+    riscv64_abort_recursion = diag && !strcmp( diag, "1" );
 
     alloc_syscall_frame( sizeof(struct syscall_frame) );
     memset( &action, 0, sizeof(action) );
