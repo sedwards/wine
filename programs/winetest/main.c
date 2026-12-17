@@ -1096,6 +1096,8 @@ run_test (struct wine_test* test, const char* subtest, HANDLE out_file, const ch
         DWORD pid, size, output_size = 0, start = GetTickCount();
         char *cmd = strmake("%s %s", test->exename, subtest);
 
+        fprintf( stderr, "winetest execution: starting %s:%s\n", test->name, subtest );
+        fflush( stderr );
         report_test_start( test, subtest, file );
         /* Flush to disk so we know which test caused Windows to crash if it does */
         FlushFileBuffers(out_file);
@@ -1235,6 +1237,8 @@ extract_test_proc (HMODULE hModule, LPCSTR lpszType, LPSTR lpszName, LONG_PTR lP
         if (exclude_tests) xprintf ("    %s=skipped\n", dllname);
         return TRUE;
     }
+    fprintf( stderr, "winetest extraction: %s\n", lpszName );
+    fflush( stderr );
     extract_test (&wine_tests[nr_of_files], tempdir, lpszName);
 
     if (pCreateActCtxA != NULL && pActivateActCtx != NULL &&
@@ -1336,6 +1340,8 @@ run_tests (char *logname, char *outdir)
     DWORD needed;
     HMODULE kernel32;
 
+    fprintf( stderr, "winetest execution: preparing test directory and report\n" );
+    fflush( stderr );
     /* Get the current PATH only once */
     needed = GetEnvironmentVariableA("PATH", NULL, 0);
     curpath = xalloc(needed);
@@ -1400,6 +1406,8 @@ run_tests (char *logname, char *outdir)
     print_language ();
     xprintf ("Dll info:\n" );
 
+    fprintf( stderr, "winetest extraction: counting embedded test resources\n" );
+    fflush( stderr );
     report (R_STATUS, "Counting tests");
     if (!EnumResourceNamesA (NULL, "TESTRES", EnumTestFileProc, (LPARAM)&nr_of_files))
         report (R_FATAL, "Can't enumerate test files: %d",
@@ -1417,6 +1425,8 @@ run_tests (char *logname, char *outdir)
     pDeactivateActCtx = (void *)GetProcAddress(kernel32, "DeactivateActCtx");
     pReleaseActCtx = (void *)GetProcAddress(kernel32, "ReleaseActCtx");
 
+    fprintf( stderr, "winetest extraction: extracting %d test modules into %s\n", nr_of_files, tempdir );
+    fflush( stderr );
     report (R_STATUS, "Extracting tests");
     report (R_PROGRESS, 0, nr_of_files);
     nr_of_files = 0;
@@ -1437,6 +1447,8 @@ run_tests (char *logname, char *outdir)
     if (nr_native_dlls)
         report( R_WARNING, "Some dlls are configured as native, you won't be able to submit results." );
 
+    fprintf( stderr, "winetest execution: extracted %d modules, %d subtests\n", nr_of_files, nr_of_tests );
+    fflush( stderr );
     report (R_STATUS, "Running tests");
     report (R_PROGRESS, 1, nr_of_tests);
     for (i = 0; i < nr_of_files; i++) {
@@ -1769,6 +1781,8 @@ int __cdecl main( int argc, char *argv[] )
         }
 
         while (!tag) {
+            fprintf( stderr, "winetest startup: requesting report tag\n" );
+            fflush( stderr );
             if (!interactive)
                 report (R_FATAL, "Please specify a tag (-t option) if "
                         "running noninteractive!");
@@ -1777,6 +1791,8 @@ int __cdecl main( int argc, char *argv[] )
         report (R_TAG);
 
         while (!email) {
+            fprintf( stderr, "winetest startup: requesting report contact\n" );
+            fflush( stderr );
             if (!interactive)
             {
                 if (url) break;
