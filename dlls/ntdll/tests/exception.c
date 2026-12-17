@@ -13836,6 +13836,69 @@ static void test_thread_context(void)
 #define RV64_UNWIND_TEST_CODE 0xe1234567
 static unsigned int rv64_unwind_order;
 
+static DECLSPEC_NOINLINE void rv64_continue_unwound( BOOL extended )
+{
+    void (WINAPI *capture)(CONTEXT *) = (void *)GetProcAddress( hntdll, "RtlCaptureContext" );
+    NTSTATUS (WINAPI *cont)(CONTEXT *, BOOLEAN) = (void *)GetProcAddress( hntdll, "NtContinue" );
+    NTSTATUS (WINAPI *cont_ex)(CONTEXT *, KCONTINUE_ARGUMENT *) = (void *)GetProcAddress( hntdll, "NtContinueEx" );
+    CONTEXT context;
+    volatile LONG resumed = 0;
+    NTSTATUS status;
+
+    if (!capture || !cont || (extended && !cont_ex))
+    {
+        win_skip( "RV64 continuation entry points unavailable\n" );
+        return;
+    }
+
+    /* Capture a real, aligned caller context. Only the volatile memory
+     * marker distinguishes the restored execution from the first pass. */
+    capture( &context );
+    if (resumed)
+    {
+        ok( resumed == 1, "Unexpected continuation marker %ld\n", resumed );
+        return;
+    }
+
+    context.ContextFlags |= CONTEXT_UNWOUND_TO_CALL;
+    resumed = 1;
+    if (extended) status = cont_ex( &context, NULL );
+    else status = cont( &context, FALSE );
+    ok( 0, "%s returned %#lx for unwound context flags %#lx\n",
+        extended ? "NtContinueEx" : "NtContinue", status, context.ContextFlags );
+}
+
+static void test_rv64_unwound_context(void)
+{
+    NTSTATUS (WINAPI *get)(HANDLE, CONTEXT *) = (void *)GetProcAddress( hntdll, "NtGetContextThread" );
+    NTSTATUS (WINAPI *set)(HANDLE, const CONTEXT *) = (void *)GetProcAddress( hntdll, "NtSetContextThread" );
+    CONTEXT context = {0};
+    NTSTATUS status;
+
+    trace( "RV64 unwind-metadata context test\n" );
+    if (!get || !set)
+    {
+        win_skip( "RV64 context APIs unavailable\n" );
+        return;
+    }
+
+    context.ContextFlags = CONTEXT_FULL | CONTEXT_UNWOUND_TO_CALL;
+    status = get( GetCurrentThread(), &context );
+    ok( !status, "NtGetContextThread rejected unwound context: %#lx\n", status );
+
+    /* Metadata alone must not overwrite any saved architectural state. */
+    context.ContextFlags = CONTEXT_RISCV64 | CONTEXT_UNWOUND_TO_CALL;
+    status = set( GetCurrentThread(), &context );
+    ok( !status, "NtSetContextThread rejected unwind metadata: %#lx\n", status );
+
+    context.ContextFlags = CONTEXT_RISCV64 | CONTEXT_UNWOUND_TO_CALL | 0x8;
+    status = set( GetCurrentThread(), &context );
+    ok( status == STATUS_NOT_SUPPORTED, "Unsupported debug context returned %#lx\n", status );
+
+    rv64_continue_unwound( FALSE );
+    rv64_continue_unwound( TRUE );
+}
+
 static void CALLBACK rv64_unwind_finally_inner(BOOL normal)
 {
     ok(!normal, "inner finally executed normally\n");
@@ -13904,6 +13967,12 @@ START_TEST(exception)
     if (my_argc >= 3 && !strcmp(my_argv[2], "rv64_registered_unwind"))
     {
         test_rv64_registered_unwind();
+        test_rv64_registered_unwind();
+        return;
+    }
+    if (my_argc >= 3 && !strcmp(my_argv[2], "rv64_unwound_context"))
+    {
+        test_rv64_unwound_context();
         return;
     }
 #endif
@@ -14239,6 +14308,8 @@ START_TEST(exception)
     test_unload_trace();
 #if defined(__riscv) && __riscv_xlen == 64
 #if !defined(__WINE_PE_BUILD)
+    test_rv64_unwound_context();
+    test_rv64_registered_unwind();
     test_rv64_registered_unwind();
 #endif
     test_riscv64_backtrace();
