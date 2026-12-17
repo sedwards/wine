@@ -179,6 +179,7 @@ static RPC_STATUS RPCSS_Initialize(void)
     for (i = 0, j = 0; i < ARRAY_SIZE(ifspecs); ++i, j = i)
     {
         status = RpcServerRegisterIf(ifspecs[i], NULL, NULL);
+        TRACE("RpcSs register interface %d status %ld\n", i, status);
         if (status != RPC_S_OK)
             goto fail;
     }
@@ -187,11 +188,14 @@ static RPC_STATUS RPCSS_Initialize(void)
     {
         status = RpcServerUseProtseqEpW(protseqs[i].protseq, RPC_C_PROTSEQ_MAX_REQS_DEFAULT,
                 protseqs[i].endpoint, NULL);
+        TRACE("RpcSs endpoint %s/%s status %ld\n", debugstr_w(protseqs[i].protseq),
+              debugstr_w(protseqs[i].endpoint), status);
         if (status != RPC_S_OK)
             goto fail;
     }
 
     status = RpcServerListen(1, RPC_C_LISTEN_MAX_CALLS_DEFAULT, TRUE);
+    TRACE("RpcSs listen status %ld\n", status);
     if (status != RPC_S_OK)
         goto fail;
 
@@ -238,37 +242,53 @@ static DWORD WINAPI service_handler( DWORD ctrl, DWORD event_type, LPVOID event_
 
 static void WINAPI ServiceMain( DWORD argc, LPWSTR *argv )
 {
-    SERVICE_STATUS status;
+    SERVICE_STATUS status = { .dwServiceType = SERVICE_WIN32,
+                              .dwCurrentState = SERVICE_START_PENDING,
+                              .dwWaitHint = 10000, .dwCheckPoint = 1 };
     RPC_STATUS ret;
 
-    TRACE( "starting service\n" );
-
-    if ((ret = RPCSS_Initialize()))
-    {
-        WARN("Failed to initialize rpc interfaces, status %ld.\n", ret);
-        return;
-    }
-
-    exit_event = CreateEventW( NULL, TRUE, FALSE, NULL );
+    TRACE( "starting RpcSs service pid=%04lx tid=%04lx\n", GetCurrentProcessId(), GetCurrentThreadId() );
 
     service_handle = RegisterServiceCtrlHandlerExW( rpcssW, service_handler, NULL );
-    if (!service_handle) return;
-
-    status.dwServiceType             = SERVICE_WIN32;
-    status.dwCurrentState            = SERVICE_RUNNING;
-    status.dwControlsAccepted        = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
-    status.dwWin32ExitCode           = 0;
-    status.dwServiceSpecificExitCode = 0;
-    status.dwCheckPoint              = 0;
-    status.dwWaitHint                = 10000;
+    if (!service_handle)
+    {
+        ERR( "RpcSs RegisterServiceCtrlHandlerExW failed, error %lu\n", GetLastError() );
+        return;
+    }
     SetServiceStatus( service_handle, &status );
+
+    exit_event = CreateEventW( NULL, TRUE, FALSE, NULL );
+    if (!exit_event)
+    {
+        status.dwWin32ExitCode = GetLastError();
+        ERR( "RpcSs CreateEventW failed, error %lu\n", status.dwWin32ExitCode );
+        goto stopped;
+    }
+    if ((ret = RPCSS_Initialize()))
+    {
+        status.dwWin32ExitCode = ret;
+        ERR( "Failed to initialize rpc interfaces, status %ld\n", ret );
+        goto stopped;
+    }
+
+    status.dwCurrentState = SERVICE_RUNNING;
+    status.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+    status.dwCheckPoint = 0;
+    status.dwWaitHint = 0;
+    if (!SetServiceStatus( service_handle, &status ))
+        ERR( "RpcSs SetServiceStatus(RUNNING) failed, error %lu\n", GetLastError() );
 
     WaitForSingleObject( exit_event, INFINITE );
 
+stopped:
     status.dwCurrentState     = SERVICE_STOPPED;
     status.dwControlsAccepted = 0;
+    status.dwCheckPoint       = 0;
+    status.dwWaitHint         = 0;
     SetServiceStatus( service_handle, &status );
-    TRACE( "service stopped\n" );
+    if (exit_event) CloseHandle( exit_event );
+    exit_event = NULL;
+    TRACE( "RpcSs service stopped, error %lu\n", status.dwWin32ExitCode );
 }
 
 int __cdecl wmain( int argc, WCHAR *argv[] )
@@ -279,6 +299,11 @@ int __cdecl wmain( int argc, WCHAR *argv[] )
         { NULL, NULL }
     };
 
-    StartServiceCtrlDispatcherW( service_table );
+    if (!StartServiceCtrlDispatcherW( service_table ))
+    {
+        DWORD error = GetLastError();
+        ERR( "RpcSs StartServiceCtrlDispatcherW failed, error %lu\n", error );
+        return error;
+    }
     return 0;
 }
