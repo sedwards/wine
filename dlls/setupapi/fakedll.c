@@ -257,6 +257,14 @@ static int read_file( const WCHAR *name, void **data, SIZE_T *size )
         goto done;
     nt = (IMAGE_NT_HEADERS *)((char *)file_buffer + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE) goto done;
+#if defined(__riscv) && __riscv_xlen == 64
+    if (nt->FileHeader.Machine != IMAGE_FILE_MACHINE_RISCV64)
+    {
+        WARN( "RV64 PE companion %s has wrong machine %#x\n", debugstr_w(name), nt->FileHeader.Machine );
+        ret = 0;
+        goto done;
+    }
+#endif
     if (nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR_MAGIC)
     {
         /* wrong 32/64 type, pretend it doesn't exist */
@@ -1196,7 +1204,6 @@ BOOL create_fake_dll( const WCHAR *name, const WCHAR *source )
         if (ret) registration_hr = register_fake_dll( name, buffer, size, &delay_copy );
         else ERR( "failed to write to %s (error=%lu)\n", debugstr_w(name), GetLastError() );
     }
-
     else WARN( "no usable PE companion for %s (source %s)\n", debugstr_w(name), debugstr_w(source) );
 
     CloseHandle( h );
