@@ -313,10 +313,24 @@ NTSTATUS WINAPI dispatch_exception( EXCEPTION_RECORD *rec, CONTEXT *context )
     TRACE_CONTEXT( context );
 
     if (call_vectored_handlers( rec, context ) == EXCEPTION_CONTINUE_EXECUTION)
+    {
+#if defined(__riscv) && __riscv_xlen == 64
+        status = NtContinue( context, FALSE );
+        riscv64_failed_continuation( "dispatch_exception/vectored NtContinue", status, context );
+#else
         NtContinue( context, FALSE );
+#endif
+    }
 
     if ((status = call_seh_handlers( rec, context )) == STATUS_SUCCESS)
+    {
+#if defined(__riscv) && __riscv_xlen == 64
+        status = NtContinue( context, FALSE );
+        riscv64_failed_continuation( "dispatch_exception/SEH NtContinue", status, context );
+#else
         NtContinue( context, FALSE );
+#endif
+    }
 
     if (status != STATUS_UNHANDLED_EXCEPTION) RtlRaiseStatus( status );
     return NtRaiseException( rec, context, FALSE );
