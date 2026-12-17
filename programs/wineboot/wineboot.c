@@ -1802,7 +1802,7 @@ static BOOL rv64_prefix_registrations_ready(void)
     for (i = 0; i < ARRAY_SIZE(keys); i++)
     {
         HKEY key;
-        WCHAR value[MAX_PATH];
+        WCHAR value[MAX_PATH] = {0};
         DWORD size = sizeof(value), type = 0;
         LONG error = RegOpenKeyExW( HKEY_CLASSES_ROOT, keys[i], 0, KEY_READ, &key );
         if (!error)
@@ -1855,14 +1855,10 @@ static void update_wineprefix( BOOL force )
         BOOL success;
 
         process = start_rundll32( inf_path, L"PreInstall", IMAGE_FILE_MACHINE_TARGET_HOST );
-#if defined(__riscv) && __riscv_xlen == 64
-        /* Avoid starting explorer through the progress dialog while the
-         * essential COM and service registration is still in progress. */
-        success = wait_install_process( process, L"PreInstall", FALSE );
-#else
-        if (process) hwnd = show_wait_window();
+        /* Avoid starting explorer through the progress dialog on RV64
+         * while essential COM and service registration is in progress. */
+        if (process && machines[0].Machine != IMAGE_FILE_MACHINE_RISCV64) hwnd = show_wait_window();
         success = wait_install_process( process, L"PreInstall", !!hwnd );
-#endif
         if (success)
         {
             BOOL native_installed = FALSE;
