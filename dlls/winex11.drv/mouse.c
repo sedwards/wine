@@ -538,7 +538,14 @@ void invalidate_clip_window( struct x11drv_thread_data *data, Window window )
 {
     if (data->clip_window && data->clip_window != window) return;
     TRACE( "invalidate clip xid=%lx cached=%lx display=%p\n", window, data->clip_window, data->display );
-    if (data->clipping_cursor) clipping_cursor = FALSE;
+    if (data->clipping_cursor)
+    {
+        /* A destroyed grab window releases the server grab automatically.
+         * If the property changed while the old window was still live,
+         * explicitly release our grab before forgetting the XID. */
+        XUngrabPointer( data->display, CurrentTime );
+        clipping_cursor = FALSE;
+    }
     data->clipping_cursor = FALSE;
     data->clip_window = 0;
 #ifdef HAVE_X11_EXTENSIONS_XINPUT2_H
@@ -576,8 +583,11 @@ void ungrab_clipping_window(void)
     data->clipping_cursor = FALSE;
 
 #ifdef HAVE_X11_EXTENSIONS_XINPUT2_H
-    XIClearMask( data->root_mask, XI_ButtonPress );
-    pXISelectEvents( data->display, DefaultRootWindow( data->display ), &data->root_events, 1 );
+    if (xinput2_available)
+    {
+        XIClearMask( data->root_mask, XI_ButtonPress );
+        pXISelectEvents( data->display, DefaultRootWindow( data->display ), &data->root_events, 1 );
+    }
 #endif
 }
 
