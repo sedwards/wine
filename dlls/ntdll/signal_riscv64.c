@@ -368,6 +368,26 @@ struct riscv64_jump_buffer
     ULONG64 ra, sp, fcsr, reserved2;
     ULONG64 fs[12];
 };
+/* A failed transfer must not raise another breakpoint or software
+ * exception on the already-unwinding stack. Preserve the original failure
+ * status when terminating the process. Successful transfers never return. */
+static void DECLSPEC_NORETURN riscv64_failed_continuation( const char *caller, NTSTATUS status,
+                                                         const CONTEXT *context )
+{
+    if (context)
+        ERR( "%s: RV64 continuation returned %#lx flags=%08x pc=%p sp=%p ra=%p\n",
+             caller, (unsigned long)status, context->ContextFlags,
+             (void *)(ULONG_PTR)context->Pc, (void *)(ULONG_PTR)context->Gpr.X[2],
+             (void *)(ULONG_PTR)context->Gpr.X[1] );
+    else ERR( "%s: RV64 continuation returned %#lx\n", caller, (unsigned long)status );
+
+    if (!status) status = STATUS_UNSUCCESSFUL;
+    NtTerminateProcess( GetCurrentProcess(), status );
+    /* If process termination itself fails, do not return to a damaged
+     * continuation or enter exception dispatch again. */
+    for (;;) NtTerminateThread( GetCurrentThread(), status );
+}
+
 /* NtContinue performs the non-returning context transfer. */
 void WINAPI RtlRestoreContext( CONTEXT *context, EXCEPTION_RECORD *record )
 {
@@ -395,8 +415,7 @@ void WINAPI RtlRestoreContext( CONTEXT *context, EXCEPTION_RECORD *record )
            (ULONG_PTR)NtCurrentTeb()->Tib.ExceptionList < context->Gpr.X[2])
         __wine_pop_frame( NtCurrentTeb()->Tib.ExceptionList );
     status = NtContinue( context, FALSE );
-    ERR( "RISCV64 RtlRestoreContext: NtContinue returned %#lx\\n", (unsigned long)status );
-    __builtin_trap();
+    riscv64_failed_continuation( "RtlRestoreContext/NtContinue", status, context );
 }
 
 /* Capture the caller of RtlRaiseException, not the instruction after
@@ -479,8 +498,7 @@ void WINAPI DECLSPEC_NORETURN riscv64_dispatch_apc( struct riscv64_apc_stack *st
     NTSTATUS status;
     stack->func( stack->args[0], stack->args[1], stack->args[2] );
     status = NtContinue( &stack->context, stack->alertable );
-    RtlRaiseStatus( status );
-    __builtin_unreachable();
+    riscv64_failed_continuation( "KiUserApcDispatcher/NtContinue", status, &stack->context );
 }
 
 __ASM_GLOBAL_FUNC( KiUserApcDispatcher,
@@ -519,8 +537,7 @@ static void __attribute__((used,noreturn)) riscv64_dispatch_callback( struct ris
     status = dispatch_user_callback( stack->args, stack->len, stack->id );
 #endif
     status = NtCallbackReturn( NULL, 0, status );
-    RtlRaiseStatus( status );
-    __builtin_unreachable();
+    riscv64_failed_continuation( "KiUserCallbackDispatcher/NtCallbackReturn", status, NULL );
 }
 
 __ASM_GLOBAL_FUNC( KiUserCallbackDispatcher,
@@ -1005,10 +1022,7 @@ void WINAPI LdrInitializeThunk( CONTEXT *context, ULONG_PTR unk2,
           (void *)(ULONG_PTR)context->Gpr.X[4], pBaseThreadInitThunk );
     status = NtContinue( context, TRUE );
 
-    ERR( "RISCV64 NtContinue unexpectedly returned status=%#lx\n",
-         (unsigned long)status );
-
-    __builtin_trap();
+    riscv64_failed_continuation( "LdrInitializeThunk/NtContinue", status, context );
 }
 
 void WINAPI RtlUserThreadStart( PRTL_THREAD_START_ROUTINE entry, void *arg )
