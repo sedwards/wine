@@ -116,8 +116,9 @@ static WCHAR *get_wine_inf_path(void)
     return name;
 }
 
-/* update the timestamp if different from the reference time */
-static BOOL update_timestamp( const WCHAR *config_dir, unsigned long timestamp )
+/* Check for a pending update without writing the completion marker.
+ * Commit the timestamp only after the installation has completed. */
+static BOOL update_timestamp( const WCHAR *config_dir, unsigned long timestamp, BOOL commit )
 {
     BOOL ret = FALSE;
     int fd, count;
@@ -128,7 +129,7 @@ static BOOL update_timestamp( const WCHAR *config_dir, unsigned long timestamp )
     lstrcpyW( file, config_dir );
     lstrcatW( file, L"\\.update-timestamp" );
 
-    if ((fd = _wopen( file, O_RDWR )) != -1)
+    if ((fd = _wopen( file, commit ? O_RDWR : O_RDONLY )) != -1)
     {
         if ((count = read( fd, buffer, sizeof(buffer) - 1 )) >= 0)
         {
@@ -136,12 +137,22 @@ static BOOL update_timestamp( const WCHAR *config_dir, unsigned long timestamp )
             if (!strncmp( buffer, "disable", sizeof("disable")-1 )) goto done;
             if (timestamp == strtoul( buffer, NULL, 10 )) goto done;
         }
+        if (!commit)
+        {
+            ret = TRUE;
+            goto done;
+        }
         lseek( fd, 0, SEEK_SET );
         chsize( fd, 0 );
     }
     else
     {
         if (errno != ENOENT) goto done;
+        if (!commit)
+        {
+            ret = TRUE;
+            goto done;
+        }
         if ((fd = _wopen( file, O_WRONLY | O_CREAT | O_TRUNC, 0666 )) == -1) goto done;
     }
 
@@ -170,7 +181,8 @@ static BOOL prefix_needs_update(void)
 
     file = CreateFileW( L"c:\\windows\\system32\\ntdll.dll", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0 );
     if (file == INVALID_HANDLE_VALUE) return TRUE;
-    ReadFile( file, buffer, sizeof(buffer), &size, NULL );
+    if (!ReadFile( file, buffer, sizeof(buffer), &size, NULL )) size = 0;
+    CloseHandle( file );
     if (size < sizeof(*dos)) return TRUE;
     if (dos->e_magic != IMAGE_DOS_SIGNATURE) return TRUE;
     if (size < dos->e_lfanew) return TRUE;
@@ -1591,7 +1603,12 @@ static HANDLE start_rundll32( const WCHAR *inf_path, const WCHAR *install, WORD 
     DWORD len;
     BOOL ret;
 
-    if (!GetSystemWow64Directory2W( app, MAX_PATH, machine )) return 0;
+    if (!GetSystemWow64Directory2W( app, MAX_PATH, machine ))
+    {
+        WINE_ERR( "cannot resolve system directory for %s machine %x, error %lu\n",
+                  debugstr_w(install), machine, GetLastError() );
+        return 0;
+    }
     lstrcatW( app, L"\\rundll32.exe" );
     TRACE( "machine %x starting %s\n", machine, debugstr_w(app) );
 
@@ -1606,7 +1623,12 @@ static HANDLE start_rundll32( const WCHAR *inf_path, const WCHAR *install, WORD 
         ret = CreateProcessW( app, buffer, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi );
 
     free( buffer );
-    if (!ret) return 0;
+    if (!ret)
+    {
+        WINE_ERR( "cannot launch %s machine %x, error %lu\n", debugstr_w(install), machine, GetLastError() );
+        return 0;
+    }
+    TRACE( "launched %s machine %x pid=%04lx\n", debugstr_w(install), machine, pi.dwProcessId );
 
     CloseHandle( pi.hThread );
     return pi.hProcess;
@@ -1702,6 +1724,104 @@ static void update_user_profile(void)
 }
 
 /* execute rundll32 on the wine.inf file if necessary */
+static BOOL wait_install_process( HANDLE process, const WCHAR *section, BOOL pump_messages )
+{
+    DWORD result, exit_code = 0;
+    BOOL success = FALSE;
+
+    if (!process) return FALSE;
+    for (;;)
+    {
+        if (pump_messages)
+            result = MsgWaitForMultipleObjects( 1, &process, FALSE, INFINITE, QS_ALLINPUT );
+        else result = WaitForSingleObject( process, INFINITE );
+
+        if (result == WAIT_OBJECT_0)
+        {
+            if (!GetExitCodeProcess( process, &exit_code ))
+                WINE_ERR( "%s: cannot read installation exit code, error %lu\n", debugstr_w(section), GetLastError() );
+            else if (exit_code)
+                WINE_ERR( "%s installation process exited with %#lx\n", debugstr_w(section), exit_code );
+            else
+            {
+                TRACE( "%s installation process exited successfully\n", debugstr_w(section) );
+                success = TRUE;
+            }
+            break;
+        }
+        if (pump_messages && result == WAIT_OBJECT_0 + 1)
+        {
+            MSG msg;
+            while (PeekMessageW( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
+            continue;
+        }
+        WINE_ERR( "%s installation wait failed result=%#lx error=%lu\n",
+                  debugstr_w(section), result, GetLastError() );
+        break;
+    }
+    CloseHandle( process );
+    return success;
+}
+
+#if defined(__riscv) && __riscv_xlen == 64
+/* rundll32's InstallHinfSection entry point has no return status.
+ * Check indispensable registrations independently of its exit code. */
+static BOOL rv64_prefix_registrations_ready(void)
+{
+    static const WCHAR *const services[] = { L"RpcSs", L"MountMgr" };
+    static const WCHAR *const keys[] =
+    {
+        L"Interface\\{6D5140C1-7436-11CE-8034-00AA006009FA}\\ProxyStubClsid32",
+        L"CLSID\\{B8DA6310-E19B-11D0-933C-00A0C90DCAA9}\\InprocServer32"
+    };
+    SC_HANDLE scm, service;
+    BOOL ready = TRUE;
+    unsigned int i;
+
+    scm = OpenSCManagerW( NULL, NULL, SC_MANAGER_CONNECT );
+    if (!scm)
+    {
+        WINE_ERR( "RV64 prefix: cannot open service manager, error %lu\n", GetLastError() );
+        ready = FALSE;
+    }
+    else
+    {
+        for (i = 0; i < ARRAY_SIZE(services); i++)
+        {
+            service = OpenServiceW( scm, services[i], SERVICE_QUERY_STATUS );
+            if (!service)
+            {
+                WINE_ERR( "RV64 prefix: service %s missing or inaccessible, error %lu\n",
+                          debugstr_w(services[i]), GetLastError() );
+                ready = FALSE;
+            }
+            else CloseServiceHandle( service );
+        }
+        CloseServiceHandle( scm );
+    }
+    for (i = 0; i < ARRAY_SIZE(keys); i++)
+    {
+        HKEY key;
+        WCHAR value[MAX_PATH];
+        DWORD size = sizeof(value), type = 0;
+        LONG error = RegOpenKeyExW( HKEY_CLASSES_ROOT, keys[i], 0, KEY_READ, &key );
+        if (!error)
+        {
+            error = RegQueryValueExW( key, NULL, NULL, &type, (BYTE *)value, &size );
+            RegCloseKey( key );
+        }
+        if (error || (type != REG_SZ && type != REG_EXPAND_SZ) || size <= sizeof(WCHAR) || !value[0])
+        {
+            WINE_ERR( "RV64 prefix: incomplete COM registration %s error=%ld type=%lu size=%lu\n",
+                      debugstr_w(keys[i]), error, type, size );
+            ready = FALSE;
+        }
+        else TRACE( "RV64 prefix: COM registration present %s\n", debugstr_w(keys[i]) );
+    }
+    return ready;
+}
+#endif
+
 static void update_wineprefix( BOOL force )
 {
     const WCHAR *config_dir = _wgetenv( L"WINECONFIGDIR" );
@@ -1720,43 +1840,60 @@ static void update_wineprefix( BOOL force )
                       debugstr_w(config_dir), debugstr_w(inf_path), strerror(errno) );
         goto done;
     }
-    fstat( fd, &st );
+    if (fstat( fd, &st ) == -1)
+    {
+        close( fd );
+        goto done;
+    }
     close( fd );
 
-    if (update_timestamp( config_dir, st.st_mtime ) || force || prefix_needs_update())
+    if (update_timestamp( config_dir, st.st_mtime, FALSE ) || force || prefix_needs_update())
     {
         HANDLE process;
-        DWORD count = 0;
+        HWND hwnd = NULL;
+        DWORD count;
+        BOOL success;
 
-        if ((process = start_rundll32( inf_path, L"PreInstall", IMAGE_FILE_MACHINE_TARGET_HOST )))
+        process = start_rundll32( inf_path, L"PreInstall", IMAGE_FILE_MACHINE_TARGET_HOST );
+#if defined(__riscv) && __riscv_xlen == 64
+        /* Avoid starting explorer through the progress dialog while the
+         * essential COM and service registration is still in progress. */
+        success = wait_install_process( process, L"PreInstall", FALSE );
+#else
+        if (process) hwnd = show_wait_window();
+        success = wait_install_process( process, L"PreInstall", !!hwnd );
+#endif
+        if (success)
         {
-            HWND hwnd = show_wait_window();
-            for (;;)
+            BOOL native_installed = FALSE;
+            for (count = 0; machines[count].Machine; count++)
             {
-                if (process)
-                {
-                    MSG msg;
-                    DWORD res = MsgWaitForMultipleObjects( 1, &process, FALSE, INFINITE, QS_ALLINPUT );
-                    if (res != WAIT_OBJECT_0)
-                    {
-                        while (PeekMessageW( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
-                        continue;
-                    }
-                    CloseHandle( process );
-                }
-                if (!machines[count].Machine) break;
-                if (machines[count].Native)
-                    process = start_rundll32( inf_path, L"DefaultInstall", IMAGE_FILE_MACHINE_TARGET_HOST );
-                else
-                    process = start_rundll32( inf_path, L"Wow64Install", machines[count].Machine );
-                count++;
+                const WCHAR *section = machines[count].Native ? L"DefaultInstall" : L"Wow64Install";
+                WORD machine = machines[count].Native ? IMAGE_FILE_MACHINE_TARGET_HOST : machines[count].Machine;
+
+                process = start_rundll32( inf_path, section, machine );
+                if (!wait_install_process( process, section, !!hwnd )) success = FALSE;
+                else if (machines[count].Native) native_installed = TRUE;
             }
-            DestroyWindow( hwnd );
+            if (!native_installed)
+            {
+                WINE_ERR( "no native DefaultInstall completed\n" );
+                success = FALSE;
+            }
         }
+        if (hwnd) DestroyWindow( hwnd );
         install_root_pnp_devices();
         update_user_profile();
 
-        TRACE( "wine: configuration in %s has been updated.\n", debugstr_w(prettyprint_configdir()) );
+#if defined(__riscv) && __riscv_xlen == 64
+        if (!rv64_prefix_registrations_ready()) success = FALSE;
+#endif
+        if (success)
+        {
+            update_timestamp( config_dir, st.st_mtime, TRUE );
+            TRACE( "wine: configuration in %s has been updated.\n", debugstr_w(prettyprint_configdir()) );
+        }
+        else WINE_ERR( "wine: prefix installation incomplete; update timestamp not advanced\n" );
     }
 
 done:
