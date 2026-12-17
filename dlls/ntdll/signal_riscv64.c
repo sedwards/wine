@@ -599,7 +599,7 @@ void WINAPI RtlUnwindEx( PVOID end_frame, PVOID target_ip, EXCEPTION_RECORD *rec
     ULONG_PTR sp, old_sp, old_pc, limit;
     EXCEPTION_DISPOSITION disposition = ExceptionContinueSearch;
     NTSTATUS status;
-    unsigned int depth = 0;
+    unsigned int depth = 0, collisions = 0;
 
     RtlCaptureContext( context );
     next = *context;
@@ -663,6 +663,10 @@ void WINAPI RtlUnwindEx( PVOID end_frame, PVOID target_ip, EXCEPTION_RECORD *rec
                                                dispatch.LanguageHandler );
             if (disposition == ExceptionCollidedUnwind)
             {
+                if (++collisions > 64) raise_status( STATUS_BAD_STACK, rec );
+                if (!dispatch.ContextRecord) raise_status( STATUS_INVALID_DISPOSITION, rec );
+                *context = *dispatch.ContextRecord;
+                dispatch.ContextRecord = context;
                 status = restart_collided_unwind( &dispatch, &next );
                 if (status) raise_status( status, rec );
                 old_sp = context->Gpr.X[2];
@@ -698,6 +702,10 @@ void WINAPI RtlUnwindEx( PVOID end_frame, PVOID target_ip, EXCEPTION_RECORD *rec
                 teb_frame = __wine_pop_frame( frame );
                 if (disposition == ExceptionCollidedUnwind)
                 {
+                    if (++collisions > 64) raise_status( STATUS_BAD_STACK, rec );
+                    if (!dispatch.ContextRecord) raise_status( STATUS_INVALID_DISPOSITION, rec );
+                    *context = *dispatch.ContextRecord;
+                    dispatch.ContextRecord = context;
                     status = restart_collided_unwind( &dispatch, &next );
                     if (status) raise_status( status, rec );
                     old_sp = context->Gpr.X[2];
