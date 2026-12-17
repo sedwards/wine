@@ -13900,6 +13900,14 @@ START_TEST(exception)
 
     my_argc = winetest_get_mainargs( &my_argv );
 
+#if defined(__riscv) && __riscv_xlen == 64 && !defined(__WINE_PE_BUILD)
+    if (my_argc >= 3 && !strcmp(my_argv[2], "rv64_registered_unwind"))
+    {
+        test_rv64_registered_unwind();
+        return;
+    }
+#endif
+
 #if defined(__riscv) && __riscv_xlen == 64
     if (my_argc >= 4 && !strcmp(my_argv[2], "riscv64_debuggee"))
     {
