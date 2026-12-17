@@ -244,7 +244,12 @@ static BOOL check_mount_mgr(void)
 {
     HANDLE handle = CreateFileA( "\\\\.\\MountPointManager", GENERIC_READ,
                                  FILE_SHARE_READ|FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, 0 );
-    if (handle == INVALID_HANDLE_VALUE) return FALSE;
+    if (handle == INVALID_HANDLE_VALUE)
+    {
+        fprintf( stderr, "winetest startup: MountPointManager open failed, error %lu\n",
+                 GetLastError() );
+        return FALSE;
+    }
     CloseHandle( handle );
     return TRUE;
 }
@@ -268,8 +273,19 @@ static BOOL check_display_driver(void)
 {
     HWND hwnd = CreateWindowA( "STATIC", "", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, 0, CW_USEDEFAULT, 0,
                                0, 0, GetModuleHandleA(0), 0 );
-    if (!hwnd) return FALSE;
-    DestroyWindow( hwnd );
+    if (!hwnd)
+    {
+        fprintf( stderr, "winetest startup: CreateWindowA failed, error %lu\n", GetLastError() );
+        return FALSE;
+    }
+    fprintf( stderr, "winetest startup: created probe window %p, destroying it\n", hwnd );
+    fflush( stderr );
+    if (!DestroyWindow( hwnd ))
+    {
+        fprintf( stderr, "winetest startup: DestroyWindow failed, error %lu\n", GetLastError() );
+        /* Preserve the existing startup check's semantics. */
+    }
+    else fprintf( stderr, "winetest startup: DestroyWindow succeeded\n" );
     return TRUE;
 }
 
@@ -1697,23 +1713,33 @@ int __cdecl main( int argc, char *argv[] )
         if (is_win9x)
             report (R_WARNING, "Running on win9x is not supported. You won't be able to submit results.");
 
+        fprintf( stderr, "winetest startup: checking visible desktop\n" );
+        fflush( stderr );
         if (!running_on_visible_desktop ())
             report (R_FATAL, "Tests must be run on a visible desktop");
 
         if (running_under_wine())
         {
+            fprintf( stderr, "winetest startup: checking MountPointManager\n" );
+            fflush( stderr );
             if (!check_mount_mgr())
                 report (R_FATAL, "Mount manager not running, most likely your WINEPREFIX wasn't created correctly.");
 
+            fprintf( stderr, "winetest startup: checking WoW64 registry\n" );
+            fflush( stderr );
             if (!check_wow64_registry())
                 report (R_FATAL, "WoW64 keys missing, most likely your WINEPREFIX wasn't created correctly.");
 
+            fprintf( stderr, "winetest startup: checking display driver\n" );
+            fflush( stderr );
             if (!check_display_driver())
                 report (R_FATAL, "Unable to create a window, the display driver is not working.");
 
             if (!interactive) prev_crash_dialog = disable_crash_dialog();
         }
 
+        fprintf( stderr, "winetest startup: checks complete\n" );
+        fflush( stderr );
         SetConsoleCtrlHandler(ctrl_handler, TRUE);
 
         if (reset_env)
