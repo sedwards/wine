@@ -371,7 +371,7 @@ struct riscv64_jump_buffer
 /* A failed transfer must not raise another breakpoint or software
  * exception on the already-unwinding stack. Preserve the original failure
  * status when terminating the process. Successful transfers never return. */
-static void DECLSPEC_NORETURN riscv64_failed_continuation( const char *caller, NTSTATUS status,
+void DECLSPEC_NORETURN riscv64_failed_continuation( const char *caller, NTSTATUS status,
                                                          const CONTEXT *context )
 {
     if (context)
