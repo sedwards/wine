@@ -290,6 +290,9 @@ static int error_handler( Display *display, XErrorEvent *error_evt )
              error_evt->serial, error_evt->error_code, error_evt->request_code );
         assert( 0 );
     }
+    ERR( "unhandled X error display=%p xid=%lx serial=%lu request=%u minor=%u code=%u\n",
+         display, error_evt->resourceid, error_evt->serial, error_evt->request_code,
+         error_evt->minor_code, error_evt->error_code );
     old_error_handler( display, error_evt );
     return 0;
 }
