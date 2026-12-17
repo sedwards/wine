@@ -1080,6 +1080,18 @@ static void riscv64_fault_handler( int sig, siginfo_t *info, void *opaque )
 
     save_context( &context, uc );
     setup_raise_exception( data, uc, &rec, &context );
+    /* A debugger may consume the first-chance exception without entering
+     * KiUserExceptionDispatcher. Treat that restoration like NtContinue. */
+    if (data->teb && PC_sig( uc ) != (ULONG_PTR)pKiUserExceptionDispatcher)
+    {
+        struct riscv64_continuation_data *state = riscv64_continuation_data( data );
+        if (state->first_fault_sp && SP_sig( uc ) >= state->first_fault_sp)
+        {
+            state->first_fault_sp = state->last_fault_sp = 0;
+            state->repeated_faults = state->descending_faults = 0;
+            state->recursion_reported = 0;
+        }
+    }
 }
 
 /* A kernel-created signal frame is safer than fabricating an rt_sigframe:
