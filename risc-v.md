@@ -947,3 +947,51 @@ The startup messages identify the visible desktop, MountPointManager,
 WoW64 registry and display probe stages. Console mode does not bypass any
 of these checks. If window destruction still fails, collect the X11 and
 unwind traces rather than suppressing BadWindow globally.
+
+### Winetest desktop mode: recursive faults, Mount Manager and stale XIDs
+
+The first winetest retest passed all startup checks but reported recursive
+descending faults and X_UnmapWindow BadWindow. A subsequent virtual desktop
+run reported two recursion guard terminations, then MountPointManager
+open error 2. The guard's previous descending-stack heuristic could kill
+an otherwise recoverable process; the logs did not identify the victim.
+
+The heuristic now reports suspected recursion by default, with Linux
+PID/TID, Wine PID/TID, first and current PC/SP/RA/fault address and NT
+status. It checks matching fault signatures, resets tracking on a restored
+stack level, and reports the original integer register image with
+WINE_RISCV_DIAG=1. Set WINE_RISCV_ABORT_RECURSION=1 only for a deliberate
+fail-fast diagnostic run. Real stack-bound checks and the separate
+repeated sigreturn continuation guard remain in place.
+
+The X11 changes refresh and validate the desktop's cursor clipping XID,
+invalidate local caches on DestroyNotify or stale resources, and scope
+BadWindow recovery to that exact clipping window during grab/unmap.
+Unrelated X errors remain fatal according to the existing driver policy.
+The shared desktop property is not deleted by clients, to avoid racing a
+replacement desktop. These are defensive lifetime corrections, not proof
+that the reported invalid XID was the clipping window.
+
+Targeted tests (run with a visible X11 desktop, in a test prefix):
+
+```sh
+./wine dlls/ntdll/tests/ntdll_test.exe.so exception rv64_registered_unwind
+./wine dlls/user32/tests/user32_test.exe.so input test_clip_window_lifetime
+```
+
+Use the same prefix for these commands and for winetest. Stop its processes
+with wineserver -k/-w before a fresh session if no applications need to
+remain running. Capture a targeted winetest run:
+
+```sh
+WINE_RISCV_ABORT_RECURSION=0 WINE_RISCV_DIAG=1 \
+    WINEDEBUG=-all,+timestamp,+pid,+tid,+riscv64,+seh,+module,+process,+service,+x11drv \
+    ./wine programs/winetest/winetest.exe.so -c -o 'Z:\tmp\winetest.log' ntdll:pipe \
+    > /tmp/rv64-winetest-desktop.log 2>&1
+```
+
+The new winetest markers identify report dialogs, test resource extraction
+and execution. The complete log contains memory maps and X request
+serials; correlate the Wine process IDs with module/process traces.
+Mount Manager error 2 is ERROR_FILE_NOT_FOUND, so if it persists, verify
+the service/device creation separately rather than bypassing the check.
