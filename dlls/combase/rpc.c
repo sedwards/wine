@@ -184,7 +184,7 @@ static LONG WINAPI rpc_filter(EXCEPTION_POINTERS *eptr)
 
 static BOOL start_rpcss(void)
 {
-    SERVICE_STATUS_PROCESS status;
+    SERVICE_STATUS_PROCESS status = {0};
     SC_HANDLE scm, service;
     BOOL ret = FALSE;
 
@@ -192,13 +192,13 @@ static BOOL start_rpcss(void)
 
     if (!(scm = OpenSCManagerW(NULL, NULL, 0)))
     {
-        ERR("Failed to open service manager\n");
+        ERR("Failed to open service manager, error %lu\n", GetLastError());
         return FALSE;
     }
 
     if (!(service = OpenServiceW(scm, L"RpcSs", SERVICE_START | SERVICE_QUERY_STATUS)))
     {
-        ERR("Failed to open RpcSs service\n");
+        ERR("Failed to open RpcSs service, error %lu\n", GetLastError());
         CloseServiceHandle( scm );
         return FALSE;
     }
@@ -211,7 +211,12 @@ static BOOL start_rpcss(void)
             DWORD dummy;
 
             if (!QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, (BYTE *)&status, sizeof(status), &dummy))
+            {
+                ERR("Failed to query RpcSs status, error %lu\n", GetLastError());
                 break;
+            }
+            TRACE("RpcSs state %lu pid %lu win32 exit %lu service exit %lu\n",
+                  status.dwCurrentState, status.dwProcessId, status.dwWin32ExitCode, status.dwServiceSpecificExitCode);
             if (status.dwCurrentState == SERVICE_RUNNING)
             {
                 ret = TRUE;
@@ -223,10 +228,11 @@ static BOOL start_rpcss(void)
         } while (status.dwCurrentState == SERVICE_START_PENDING);
 
         if (status.dwCurrentState != SERVICE_RUNNING)
-            WARN("RpcSs failed to start %lu\n", status.dwCurrentState);
+            WARN("RpcSs failed to reach running state %lu, win32 exit %lu service exit %lu\n",
+                 status.dwCurrentState, status.dwWin32ExitCode, status.dwServiceSpecificExitCode);
     }
     else
-        ERR("Failed to start RpcSs service\n");
+        ERR("Failed to start RpcSs service, error %lu\n", GetLastError());
 
     CloseServiceHandle(service);
     CloseServiceHandle(scm);
