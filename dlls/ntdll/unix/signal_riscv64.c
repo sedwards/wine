@@ -972,6 +972,32 @@ static void riscv64_fault_handler( int sig, siginfo_t *info, void *opaque )
             state->first_fault_addr = addr;
             state->first_fault_status = rec.ExceptionCode;
             state->recursion_reported = 0;
+            /* Emit the original integer context for this episode even if
+             * the earlier process-wide raw-fault log budget is exhausted. */
+            if (riscv64_transition_diag_enabled())
+            {
+                char buf[1152], *p = buf;
+                unsigned int i;
+                p = riscv64_diag_text( p, "RV64-SEH first-context pid=" );
+                p = riscv64_diag_dec( p, getpid() );
+                p = riscv64_diag_text( p, " tid=" );
+                p = riscv64_diag_dec( p, syscall( 178 ) );
+                p = riscv64_diag_text( p, " pc=" );
+                p = riscv64_diag_hex( p, pc );
+                p = riscv64_diag_text( p, " status=" );
+                p = riscv64_diag_hex( p, (unsigned int)rec.ExceptionCode );
+                p = riscv64_diag_text( p, " addr=" );
+                p = riscv64_diag_hex( p, addr );
+                for (i = 1; i < 32; ++i)
+                {
+                    p = riscv64_diag_text( p, " x" );
+                    p = riscv64_diag_dec( p, i );
+                    *p++ = '=';
+                    p = riscv64_diag_hex( p, REGn_sig( i, uc ) );
+                }
+                *p++ = '\n';
+                write( 2, buf, p - buf );
+            }
         }
         state->last_fault_pc = pc;
         state->last_fault_sp = sp;
