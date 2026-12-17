@@ -80,12 +80,17 @@ static IRegistrar *create_registrar( HMODULE inst, struct reg_info *info )
     {
         WCHAR str[MAX_PATH];
 
-        GetModuleFileNameW( inst, str, MAX_PATH );
-        IRegistrar_AddReplacement( info->registrar, moduleW, str );
-        GetEnvironmentVariableW( systemrootW, str, MAX_PATH );
-        IRegistrar_AddReplacement( info->registrar, systemrootW, str );
+        DWORD len = GetModuleFileNameW( inst, str, MAX_PATH );
+        if (!len || len >= MAX_PATH) info->result = E_FAIL;
+        else info->result = IRegistrar_AddReplacement( info->registrar, moduleW, str );
+        if (SUCCEEDED(info->result))
+        {
+            len = GetEnvironmentVariableW( systemrootW, str, MAX_PATH );
+            if (!len || len >= MAX_PATH) info->result = E_FAIL;
+            else info->result = IRegistrar_AddReplacement( info->registrar, systemrootW, str );
+        }
     }
-    return info->registrar;
+    return SUCCEEDED(info->result) ? info->registrar : NULL;
 }
 
 static BOOL CALLBACK register_resource( HMODULE module, LPCWSTR type, LPWSTR name, LONG_PTR arg )
@@ -96,16 +101,30 @@ static BOOL CALLBACK register_resource( HMODULE module, LPCWSTR type, LPWSTR nam
     char *str = LoadResource( module, rsrc );
     DWORD lenW, lenA = SizeofResource( module, rsrc );
 
-    if (!str) return FALSE;
+    if (!str || !lenA)
+    {
+        info->result = HRESULT_FROM_WIN32( ERROR_RESOURCE_DATA_NOT_FOUND );
+        return FALSE;
+    }
     if (!info->registrar && !create_registrar( module, info )) return FALSE;
-    lenW = MultiByteToWideChar( CP_UTF8, 0, str, lenA, NULL, 0 ) + 1;
-    if (!(buffer = HeapAlloc( GetProcessHeap(), 0, lenW * sizeof(WCHAR) )))
+    lenW = MultiByteToWideChar( CP_UTF8, 0, str, lenA, NULL, 0 );
+    if (!lenW)
+    {
+        info->result = HRESULT_FROM_WIN32( GetLastError() );
+        return FALSE;
+    }
+    if (!(buffer = HeapAlloc( GetProcessHeap(), 0, (lenW + 1) * sizeof(WCHAR) )))
     {
         info->result = E_OUTOFMEMORY;
         return FALSE;
     }
-    MultiByteToWideChar( CP_UTF8, 0, str, lenA, buffer, lenW );
-    buffer[lenW - 1] = 0;
+    if (!MultiByteToWideChar( CP_UTF8, 0, str, lenA, buffer, lenW ))
+    {
+        info->result = HRESULT_FROM_WIN32( GetLastError() );
+        HeapFree( GetProcessHeap(), 0, buffer );
+        return FALSE;
+    }
+    buffer[lenW] = 0;
 
     if (info->do_register)
         info->result = IRegistrar_StringRegister( info->registrar, buffer );
@@ -123,7 +142,14 @@ HRESULT __cdecl __wine_register_resources(void)
     info.registrar = NULL;
     info.do_register = TRUE;
     info.result = S_OK;
-    EnumResourceNamesW( image_base(), regtypeW, register_resource, (LONG_PTR)&info );
+    if (!EnumResourceNamesW( image_base(), regtypeW, register_resource, (LONG_PTR)&info ) &&
+        SUCCEEDED(info.result))
+    {
+        DWORD error = GetLastError();
+        /* Modules with no registration resources are permitted. */
+        if (error != ERROR_RESOURCE_TYPE_NOT_FOUND)
+            info.result = HRESULT_FROM_WIN32( error ? error : ERROR_RESOURCE_DATA_NOT_FOUND );
+    }
     if (info.registrar) IRegistrar_Release( info.registrar );
     return info.result;
 }
@@ -135,7 +161,14 @@ HRESULT __cdecl __wine_unregister_resources(void)
     info.registrar = NULL;
     info.do_register = FALSE;
     info.result = S_OK;
-    EnumResourceNamesW( image_base(), regtypeW, register_resource, (LONG_PTR)&info );
+    if (!EnumResourceNamesW( image_base(), regtypeW, register_resource, (LONG_PTR)&info ) &&
+        SUCCEEDED(info.result))
+    {
+        DWORD error = GetLastError();
+        /* Modules with no registration resources are permitted. */
+        if (error != ERROR_RESOURCE_TYPE_NOT_FOUND)
+            info.result = HRESULT_FROM_WIN32( error ? error : ERROR_RESOURCE_DATA_NOT_FOUND );
+    }
     if (info.registrar) IRegistrar_Release( info.registrar );
     return info.result;
 }
