@@ -995,3 +995,53 @@ and execution. The complete log contains memory maps and X request
 serials; correlate the Wine process IDs with module/process traces.
 Mount Manager error 2 is ERROR_FILE_NOT_FOUND, so if it persists, verify
 the service/device creation separately rather than bypassing the check.
+
+### RV64 unwind metadata and failed continuation recursion
+
+The mountmgr.txt log identified two startup processes (Wine PID/TID
+0050/0054 and 0058/005c) repeatedly reporting NtContinue status c00000bb
+(STATUS_NOT_SUPPORTED) from RtlRestoreContext, followed by breakpoint
+exceptions (80000003) and stack overflow. The MountPointManager open
+then returned Win32 error 2.
+
+Native unwind and software exception dispatch set CONTEXT_UNWOUND_TO_CALL
+(0x20000000), but the RV64 NtGetContextThread/NtSetContextThread validation
+previously excluded it. The shared validation now accepts unwind and
+exception-reporting metadata while limiting register restoration to the
+architectural CONTROL/INTEGER/FLOATING_POINT bits. Unknown register
+groups are still rejected with an explicit diagnostic. This does not
+change the ordinary syscall a0 return-value rule.
+
+A failed NtContinue in RtlRestoreContext, APC dispatch, loader startup,
+or exception-handler continuation now terminates with the failure status
+rather than deliberately triggering another breakpoint or redispatching
+the exception. Unexpected NtCallbackReturn failures use the same path.
+The original initiating exception and exact reason for the absent mount
+device still require target validation.
+
+Run these targeted tests before a full regression run:
+
+```sh
+./wine dlls/ntdll/tests/ntdll_test.exe.so exception rv64_unwound_context
+./wine dlls/ntdll/tests/ntdll_test.exe.so exception rv64_registered_unwind
+```
+
+The first checks metadata acceptance, unsupported register-group rejection,
+and actual NtContinue/NtContinueEx transfers. The registered unwind
+regression now executes twice to detect stale TEB registration records.
+
+Mount Manager driver startup traces distinguish Unix-call initialization,
+device creation, symbolic link creation, auxiliary drivers and worker
+threads. The driver's existing return-status policy is unchanged.
+
+```sh
+WINEDEBUG=-all,+timestamp,+pid,+tid,+service,+ntoskrnl,+mountmgr,+seh,+riscv64 \
+    ./wine programs/wineboot/wineboot.exe.so --update \
+    > /tmp/rv64-mountmgr-init.log 2>&1
+./wine programs/sc/sc.exe.so query MountMgr
+./wine programs/sc/sc.exe.so qc MountMgr
+./wine programs/winetest/winetest.exe.so -c -o 'Z:\tmp\winetest.log' ntdll:pipe
+```
+
+These are source-reviewed changes; they require a native build and runtime
+validation. Do not bypass winetest's MountPointManager startup check.
