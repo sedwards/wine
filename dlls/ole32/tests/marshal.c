@@ -32,6 +32,7 @@
 #include "shlguid.h"
 #include "shobjidl.h"
 #include "servprov.h"
+#include "winsvc.h"
 
 #include "wine/test.h"
 
@@ -4938,11 +4939,15 @@ static void test_rv64_service_provider(void)
     LARGE_INTEGER zero = {{0}};
     HRESULT hr;
 
+    static const CLSID expected = {0xb8da6310,0xe19b,0x11d0,{0x93,0x3c,0x00,0xa0,0xc9,0x0d,0xca,0xa9}};
+
     trace("RV64 IServiceProvider registration and marshal test\n");
     hr = CoGetPSClsid(&IID_IServiceProvider, &clsid);
     ok(hr == S_OK, "IServiceProvider proxy CLSID lookup failed %#lx\n", hr);
     if (FAILED(hr)) return;
     trace("IServiceProvider proxy CLSID %s\n", wine_dbgstr_guid(&clsid));
+    ok(IsEqualCLSID(&clsid, &expected), "unexpected IServiceProvider proxy CLSID %s\n",
+       wine_dbgstr_guid(&clsid));
 
     hr = CoGetClassObject(&clsid, CLSCTX_INPROC_SERVER, NULL, &IID_IPSFactoryBuffer, (void **)&factory);
     ok(hr == S_OK, "IServiceProvider proxy factory activation failed %#lx\n", hr);
@@ -4971,6 +4976,32 @@ static void test_rv64_service_provider(void)
     }
     IStream_Release(stream);
 }
+
+static void test_rv64_prefix_services(void)
+{
+    static const WCHAR *const names[] = { L"RpcSs", L"MountMgr" };
+    SC_HANDLE scm, service;
+    SERVICE_STATUS_PROCESS status;
+    unsigned int i;
+    DWORD needed;
+
+    scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    ok(!!scm, "OpenSCManager failed %lu\n", GetLastError());
+    if (!scm) return;
+
+    for (i = 0; i < ARRAY_SIZE(names); ++i)
+    {
+        service = OpenServiceW(scm, names[i], SERVICE_QUERY_STATUS);
+        ok(!!service, "OpenService %s failed %lu\n", wine_dbgstr_w(names[i]), GetLastError());
+        if (!service) continue;
+        if (QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, (BYTE *)&status, sizeof(status), &needed))
+            trace("%s state %lu pid %lu exit %lu\n", wine_dbgstr_w(names[i]), status.dwCurrentState,
+                  status.dwProcessId, status.dwWin32ExitCode);
+        else ok(0, "QueryServiceStatusEx %s failed %lu\n", wine_dbgstr_w(names[i]), GetLastError());
+        CloseServiceHandle(service);
+    }
+    CloseServiceHandle(scm);
+}
 #endif
 
 START_TEST(marshal)
@@ -4985,6 +5016,20 @@ START_TEST(marshal)
     pCoGetApartmentType = (void*)GetProcAddress(hOle32, "CoGetApartmentType");
 
     argc = winetest_get_mainargs( &argv );
+#if defined(__riscv) && __riscv_xlen == 64
+    if (argc > 2 && (!strcmp(argv[2], "rv64_service_provider") || !strcmp(argv[2], "rv64_prefix_registration")))
+    {
+        HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+        ok(SUCCEEDED(hr), "CoInitializeEx failed %#lx\n", hr);
+        if (SUCCEEDED(hr))
+        {
+            if (!strcmp(argv[2], "rv64_prefix_registration")) test_rv64_prefix_services();
+            test_rv64_service_provider();
+            CoUninitialize();
+        }
+        return;
+    }
+#endif
     if (argc > 2 && (!strcmp(argv[2], "-Embedding")))
     {
         CoInitializeEx(NULL, COINIT_MULTITHREADED);
