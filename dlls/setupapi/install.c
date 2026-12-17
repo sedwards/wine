@@ -782,7 +782,19 @@ static BOOL fake_dlls_callback( HINF hinf, PCWSTR field, void *arg )
         if (SetupGetStringFieldW( &context, 4, buffer, ARRAY_SIZE( buffer ), NULL ))
             p = buffer;  /* otherwise use target base name as default source */
 
-        create_fake_dll( path, p );  /* ignore errors */
+        /* Optional modules and intentionally deleted placeholders may be
+         * absent. Keep the best-effort policy, but expose essential RV64
+         * bootstrap image and registration failures. */
+        if (!create_fake_dll( path, p ) && wcscmp( p, L"-" ))
+        {
+#if defined(__riscv) && __riscv_xlen == 64
+            if (!lstrcmpiW( p, L"actxprxy.dll" ) || !lstrcmpiW( p, L"atl100.dll" ) ||
+                !lstrcmpiW( p, L"rpcss.exe" ) || !lstrcmpiW( p, L"mountmgr.sys" ))
+                ERR( "RV64 essential companion installation failed: %s\n", debugstr_w(path) );
+            else
+#endif
+                TRACE( "optional companion installation failed: %s\n", debugstr_w(path) );
+        }
 
     done:
         free( path );
@@ -1362,7 +1374,7 @@ static BOOL add_service( SC_HANDLE scm, HINF hinf, const WCHAR *name, const WCHA
     SERVICE_DESCRIPTIONW descr;
     WCHAR *display_name, *start_name, *load_order, *binary_path;
     INT service_type = 0, start_type = 0, error_control = 0;
-    DWORD size;
+    DWORD size, error = ERROR_SUCCESS;
     HKEY hkey;
 
     /* first the mandatory fields */
@@ -1414,9 +1426,15 @@ static BOOL add_service( SC_HANDLE scm, HINF hinf, const WCHAR *name, const WCHA
     }
     else
     {
-        if (GetLastError() != ERROR_SERVICE_EXISTS) goto done;
+        error = GetLastError();
+        if (error != ERROR_SERVICE_EXISTS) goto done;
         service = OpenServiceW( scm, name, SERVICE_QUERY_CONFIG|SERVICE_CHANGE_CONFIG|SERVICE_START );
-        if (!service) goto done;
+        if (!service)
+        {
+            error = GetLastError();
+            goto done;
+        }
+        error = ERROR_SUCCESS;
 
         if (flags & (SPSVCINST_NOCLOBBER_DISPLAYNAME | SPSVCINST_NOCLOBBER_STARTTYPE |
                      SPSVCINST_NOCLOBBER_ERRORCONTROL | SPSVCINST_NOCLOBBER_LOADORDERGROUP))
@@ -1447,8 +1465,9 @@ static BOOL add_service( SC_HANDLE scm, HINF hinf, const WCHAR *name, const WCHA
                debugstr_w(name), debugstr_w(display_name), service_type, start_type, error_control,
                debugstr_w(binary_path), debugstr_w(load_order), debugstr_w(start_name) );
 
-        ChangeServiceConfigW( service, service_type, start_type, error_control, binary_path,
-                              load_order, NULL, NULL, start_name, NULL, display_name );
+        if (!ChangeServiceConfigW( service, service_type, start_type, error_control, binary_path,
+                                   load_order, NULL, NULL, start_name, NULL, display_name ))
+            WARN( "service %s configuration update failed, error %lu\n", debugstr_w(name), GetLastError() );
 
         if (!(flags & SPSVCINST_NOCLOBBER_DESCRIPTION))
             ChangeServiceConfig2W( service, SERVICE_CONFIG_DESCRIPTION, &descr );
@@ -1487,12 +1506,13 @@ static BOOL add_service( SC_HANDLE scm, HINF hinf, const WCHAR *name, const WCHA
     CloseServiceHandle( service );
 
 done:
-    if (!service) ERR( "service %s installation failed, error %lu\n", debugstr_w(name), GetLastError() );
+    if (!service) ERR( "service %s installation failed, error %lu\n", debugstr_w(name), error );
     free( binary_path );
     free( display_name );
     free( start_name );
     free( load_order );
     free( descr.lpDescription );
+    if (!service) SetLastError( error );
     return service != 0;
 }
 
