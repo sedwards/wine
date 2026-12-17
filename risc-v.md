@@ -910,3 +910,40 @@ For ordinary successful NtCreateFile, the id 0055 service result and
 selected a0 should both be zero even when the original a0 is a pointer.
 Explicit NtContinue can legitimately select the saved integer-context a0.
 The changes have been source-reviewed but not built or run on the target.
+
+### Native registered exception unwind and winetest startup
+
+Winetest reported STATUS_INVALID_UNWIND_TARGET (c0000029) followed by an
+X11 BadWindow error during X_UnmapWindow. The RV64 unwind loop rejected
+establisher addresses above the target before processing native TEB
+registration records. Unlike ARM64, it also failed to stop when the target
+registration was inside the current native frame, and only advanced its
+local registration pointer rather than unlinking completed records.
+
+The corrections stop at the containing frame, leave the destination
+registration linked for winecrt0's unwind_target, pop completed registration
+records, and preserve the original exception record on unwind failures.
+Collided unwind recovery uses a temporary native TEB registration and the
+same ELF/PE virtual unwind bridge rather than PE-only metadata; restarts are
+bounded. Native user callbacks now use the shared dispatch_user_callback
+exception recovery path. These changes need target regression testing;
+they do not establish that X11 or Mount Manager caused the original exception.
+
+Run the isolated nested native registration regression first:
+
+```sh
+WINEDEBUG=-all,+riscv64,+seh ./wine dlls/ntdll/tests/ntdll_test.exe.so exception rv64_registered_unwind
+```
+
+Then run winetest with a specific subtest and console reporting:
+
+```sh
+WINE_RISCV_DIAG=1 WINEDEBUG=-all,+timestamp,+pid,+tid,+riscv64,+seh,+module,+x11drv \
+    ./wine programs/winetest/winetest.exe.so -c -o 'Z:\tmp\winetest.log' ntdll:pipe \
+    > /tmp/rv64-winetest.log 2>&1
+```
+
+The startup messages identify the visible desktop, MountPointManager,
+WoW64 registry and display probe stages. Console mode does not bypass any
+of these checks. If window destruction still fails, collect the X11 and
+unwind traces rather than suppressing BadWindow globally.
