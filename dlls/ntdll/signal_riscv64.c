@@ -564,18 +564,18 @@ void WINAPI RtlUnwindEx( PVOID end_frame, PVOID target_ip, EXCEPTION_RECORD *rec
     {
         old_sp = next.Gpr.X[2];
         old_pc = next.Pc;
-        if (++depth > 1024) RtlRaiseStatus( STATUS_BAD_STACK );
+        if (++depth > 1024) raise_status( STATUS_BAD_STACK, rec );
         if (!old_sp || (old_sp & 15) ||
             old_sp < (ULONG_PTR)NtCurrentTeb()->Tib.StackLimit ||
             old_sp >= (ULONG_PTR)NtCurrentTeb()->Tib.StackBase)
-            RtlRaiseStatus( STATUS_BAD_STACK );
+            raise_status( STATUS_BAD_STACK, rec );
 
         status = virtual_unwind( UNW_FLAG_UHANDLER, &dispatch, &next );
         if (status)
         {
             ERR( "RV64 unwind failure depth=%u status=%#lx pc=%p sp=%p target=%p\n",
                  depth, (unsigned long)status, (void *)old_pc, (void *)old_sp, target_ip );
-            RtlRaiseStatus( status );
+            raise_status( status, rec );
         }
         TRACE( "RV64 unwind frame depth=%u old_pc=%p old_sp=%p next_pc=%p next_sp=%p establisher=%p handler=%p target=%p\n",
                depth, (void *)old_pc, (void *)old_sp,
@@ -584,14 +584,17 @@ void WINAPI RtlUnwindEx( PVOID end_frame, PVOID target_ip, EXCEPTION_RECORD *rec
         sp = dispatch.EstablisherFrame;
         if (!sp) break;
         if (!riscv64_valid_seh_frame( (void *)sp ))
-            RtlRaiseStatus( STATUS_BAD_STACK );
-        if (end_frame && sp > (ULONG_PTR)end_frame)
-            RtlRaiseStatus( STATUS_INVALID_UNWIND_TARGET );
-
-        if (sp == (ULONG_PTR)end_frame) rec->ExceptionFlags |= EXCEPTION_TARGET_UNWIND;
-
+            raise_status( STATUS_BAD_STACK, rec );
         if (dispatch.LanguageHandler)
         {
+            if (end_frame && sp > (ULONG_PTR)end_frame)
+            {
+                ERR( "RV64 unwind invalid language target depth=%u frame=%p end=%p old_sp=%p next_sp=%p pc=%p handler=%p\n",
+                     depth, (void *)sp, end_frame, (void *)old_sp,
+                     (void *)(ULONG_PTR)next.Gpr.X[2], (void *)old_pc, dispatch.LanguageHandler );
+                raise_status( STATUS_INVALID_UNWIND_TARGET, rec );
+            }
+            if (sp == (ULONG_PTR)end_frame) rec->ExceptionFlags |= EXCEPTION_TARGET_UNWIND;
             disposition = dispatch.LanguageHandler( rec, (void *)sp, context, &dispatch );
             if (disposition == ExceptionCollidedUnwind)
             {
@@ -601,7 +604,7 @@ void WINAPI RtlUnwindEx( PVOID end_frame, PVOID target_ip, EXCEPTION_RECORD *rec
                 continue;
             }
             if (disposition != ExceptionContinueSearch)
-                RtlRaiseStatus( STATUS_INVALID_DISPOSITION );
+                raise_status( STATUS_INVALID_DISPOSITION, rec );
             rec->ExceptionFlags &= ~EXCEPTION_COLLIDED_UNWIND;
         }
         else
@@ -614,9 +617,17 @@ void WINAPI RtlUnwindEx( PVOID end_frame, PVOID target_ip, EXCEPTION_RECORD *rec
             {
                 EXCEPTION_REGISTRATION_RECORD *frame = teb_frame;
                 if (!riscv64_valid_seh_frame( frame ))
-                    RtlRaiseStatus( STATUS_BAD_STACK );
-                teb_frame = frame->Prev;
+                    raise_status( STATUS_BAD_STACK, rec );
+                if (frame != NtCurrentTeb()->Tib.ExceptionList)
+                {
+                    ERR( "RV64 unwind registration head mismatch frame=%p head=%p\n",
+                         frame, NtCurrentTeb()->Tib.ExceptionList );
+                    raise_status( STATUS_BAD_STACK, rec );
+                }
+                TRACE( "RV64 unwind TEB handler=%p frame=%p prev=%p limit=%p target=%p\n",
+                       frame->Handler, frame, frame->Prev, (void *)limit, end_frame );
                 disposition = ((PEXCEPTION_ROUTINE)frame->Handler)( rec, frame, context, &dispatch );
+                teb_frame = __wine_pop_frame( frame );
                 if (disposition == ExceptionCollidedUnwind)
                 {
                     next = *dispatch.ContextRecord;
@@ -624,18 +635,38 @@ void WINAPI RtlUnwindEx( PVOID end_frame, PVOID target_ip, EXCEPTION_RECORD *rec
                     break;
                 }
                 if (disposition != ExceptionContinueSearch)
-                    RtlRaiseStatus( STATUS_INVALID_DISPOSITION );
+                    raise_status( STATUS_INVALID_DISPOSITION, rec );
                 rec->ExceptionFlags &= ~EXCEPTION_COLLIDED_UNWIND;
                 if (teb_frame && teb_frame != (void *)(ULONG_PTR)-1 &&
                     (ULONG_PTR)teb_frame <= (ULONG_PTR)frame)
-                    RtlRaiseStatus( STATUS_BAD_STACK );
+                    raise_status( STATUS_BAD_STACK, rec );
             }
             if (disposition == ExceptionCollidedUnwind) continue;
+
+            /* A Winelib registration record lives inside a native frame,
+             * not necessarily at its establisher SP. Keep the context of
+             * that containing frame and leave the target record linked:
+             * winecrt0's unwind_target() pops it before its longjmp. */
+            if (end_frame && teb_frame == end_frame &&
+                (ULONG_PTR)end_frame == limit && limit < next.Gpr.X[2] &&
+                limit >= old_sp)
+            {
+                TRACE( "RV64 unwind reached TEB target=%p containing_sp=%p caller_sp=%p\n",
+                       end_frame, (void *)old_sp, (void *)(ULONG_PTR)next.Gpr.X[2] );
+                break;
+            }
+            if (end_frame && sp > (ULONG_PTR)end_frame)
+            {
+                ERR( "RV64 unwind passed target=%p frame=%p teb_frame=%p old_sp=%p next_sp=%p pc=%p\n",
+                     end_frame, (void *)sp, teb_frame, (void *)old_sp,
+                     (void *)(ULONG_PTR)next.Gpr.X[2], (void *)old_pc );
+                raise_status( STATUS_INVALID_UNWIND_TARGET, rec );
+            }
         }
         if (sp == (ULONG_PTR)end_frame) break;
         if (next.Gpr.X[2] < old_sp ||
             (next.Gpr.X[2] == old_sp && next.Pc == old_pc))
-            RtlRaiseStatus( STATUS_BAD_STACK );
+            raise_status( STATUS_BAD_STACK, rec );
         *context = next;
     }
 
