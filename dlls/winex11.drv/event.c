@@ -376,13 +376,6 @@ BOOL X11DRV_ProcessEvents( DWORD mask )
 
     for (count = 0; XCheckIfEvent( data->display, &event, filter_event, (XPointer)(UINT_PTR)mask ); count++)
     {
-        if (event.type == DestroyNotify && data->clip_window &&
-            event.xdestroywindow.window == data->clip_window)
-        {
-            TRACE( "clip DestroyNotify xid=%lx display=%p serial=%lu\n",
-                   data->clip_window, data->display, event.xdestroywindow.serial );
-            invalidate_clip_window( data, data->clip_window );
-        }
         if (XFilterEvent( &event, None ) || host_window_filter_event( &event )) continue;
         get_event_data( &event );
         call_event_handler( data->display, &event );
@@ -799,9 +792,7 @@ static BOOL X11DRV_FocusOut( HWND hwnd, XEvent *xev )
             NtUserClipCursor( NULL );
             /* NtUserClipCursor will ask the foreground window to ungrab the cursor, but
              * it might not be responsive, so unmap the clipping window ourselves too */
-            TRACE( "FocusOut unmap clip xid=%lx display=%p event_serial=%lu\n",
-                   event->window, event->display, event->serial );
-            unmap_clip_window( x11drv_thread_data(), event->window );
+            XUnmapWindow( event->display, event->window );
         }
         return TRUE;
     }

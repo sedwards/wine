@@ -447,7 +447,6 @@ static BOOL grab_clipping_window( const RECT *clip )
     Window clip_window;
     HCURSOR cursor;
     POINT pos;
-    int grab_status;
 
     /* don't clip in the desktop process */
     if (NtUserGetWindowThread( NtUserGetDesktopWindow(), NULL ) == GetCurrentThreadId()) return TRUE;
@@ -477,16 +476,8 @@ static BOOL grab_clipping_window( const RECT *clip )
 
     TRACE( "clipping to %s win %lx\n", wine_dbgstr_rect(clip), clip_window );
 
+    if (!data->clipping_cursor) XUnmapWindow( data->display, clip_window );
     pos = virtual_screen_to_root( clip->left, clip->top );
-    /* The desktop owner can disappear after init_clip_window validated
-     * the XID. Scope expected BadWindow handling to this exact resource. */
-    X11DRV_expect_error( data->display, clip_window_error, (void *)(ULONG_PTR)clip_window );
-    if (!data->clipping_cursor)
-    {
-        TRACE( "unmap clip for grab xid=%lx display=%p serial=%lu\n",
-               clip_window, data->display, NextRequest( data->display ) );
-        XUnmapWindow( data->display, clip_window );
-    }
     XMoveResizeWindow( data->display, clip_window, pos.x, pos.y,
                        max( 1, clip->right - clip->left ), max( 1, clip->bottom - clip->top ) );
     XMapWindow( data->display, clip_window );
@@ -496,17 +487,10 @@ static BOOL grab_clipping_window( const RECT *clip )
         clip->right < clip_rect.right || clip->bottom < clip_rect.bottom)
         data->warp_serial = NextRequest( data->display );
 
-    grab_status = XGrabPointer( data->display, clip_window, False,
-                                PointerMotionMask | ButtonPressMask | ButtonReleaseMask,
-                                GrabModeAsync, GrabModeAsync, clip_window, None, CurrentTime );
-    XSync( data->display, False );
-    if (X11DRV_check_error())
-    {
-        WARN( "clipping window %lx disappeared during grab\n", clip_window );
-        invalidate_clip_window( data, clip_window );
-        return FALSE;
-    }
-    if (grab_status == GrabSuccess) clipping_cursor = TRUE;
+    if (!XGrabPointer( data->display, clip_window, False,
+                       PointerMotionMask | ButtonPressMask | ButtonReleaseMask,
+                       GrabModeAsync, GrabModeAsync, clip_window, None, CurrentTime ))
+        clipping_cursor = TRUE;
 
     SERVER_START_REQ( set_cursor )
     {
@@ -534,50 +518,15 @@ static BOOL grab_clipping_window( const RECT *clip )
  *
  * Release the pointer grab on the clip window.
  */
-void invalidate_clip_window( struct x11drv_thread_data *data, Window window )
-{
-    if (data->clip_window && data->clip_window != window) return;
-    TRACE( "invalidate clip xid=%lx cached=%lx display=%p\n", window, data->clip_window, data->display );
-    if (data->clipping_cursor)
-    {
-        /* A destroyed grab window releases the server grab automatically.
-         * If the property changed while the old window was still live,
-         * explicitly release our grab before forgetting the XID. */
-        XUngrabPointer( data->display, CurrentTime );
-        clipping_cursor = FALSE;
-    }
-    data->clipping_cursor = FALSE;
-    data->clip_window = 0;
-#ifdef HAVE_X11_EXTENSIONS_XINPUT2_H
-    if (xinput2_available)
-    {
-        XIClearMask( data->root_mask, XI_ButtonPress );
-        pXISelectEvents( data->display, DefaultRootWindow( data->display ), &data->root_events, 1 );
-    }
-#endif
-}
-
-BOOL unmap_clip_window( struct x11drv_thread_data *data, Window window )
-{
-    if (!window) return FALSE;
-    X11DRV_expect_error( data->display, clip_window_error, (void *)(ULONG_PTR)window );
-    TRACE( "unmap clip xid=%lx display=%p serial=%lu\n",
-           window, data->display, NextRequest( data->display ) );
-    XUnmapWindow( data->display, window );
-    XSync( data->display, False );
-    if (!X11DRV_check_error()) return TRUE;
-    WARN( "clipping window %lx disappeared during unmap\n", window );
-    invalidate_clip_window( data, window );
-    return FALSE;
-}
-
 void ungrab_clipping_window(void)
 {
     struct x11drv_thread_data *data = x11drv_init_thread_data();
     Window clip_window = init_clip_window();
 
-    TRACE( "no longer clipping xid=%lx display=%p\n", clip_window, data->display );
-    if (clip_window) unmap_clip_window( data, clip_window );
+    if (!clip_window) return;
+
+    TRACE( "no longer clipping\n" );
+    XUnmapWindow( data->display, clip_window );
     if (clipping_cursor) XUngrabPointer( data->display, CurrentTime );
     clipping_cursor = FALSE;
     data->clipping_cursor = FALSE;

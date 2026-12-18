@@ -739,9 +739,6 @@ extern void net_supported_init( struct x11drv_thread_data *data );
 extern BOOL is_net_supported( Atom atom );
 
 extern Window init_clip_window(void);
-extern int clip_window_error( Display *display, XErrorEvent *event, void *arg );
-extern void invalidate_clip_window( struct x11drv_thread_data *data, Window window );
-extern BOOL unmap_clip_window( struct x11drv_thread_data *data, Window window );
 extern void window_set_user_time( struct x11drv_win_data *data, Time time, BOOL init );
 extern void window_clear_padding( struct x11drv_win_data *data );
 extern UINT get_window_net_wm_state( Display *display, Window window );

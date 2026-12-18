@@ -1233,44 +1233,16 @@ static void set_wm_hints( struct x11drv_win_data *data )
 /***********************************************************************
  *     init_clip_window
  */
-int clip_window_error( Display *display, XErrorEvent *event, void *arg )
-{
-    return event->error_code == BadWindow && event->resourceid == (Window)(ULONG_PTR)arg;
-}
-
 Window init_clip_window(void)
 {
     struct x11drv_thread_data *data = x11drv_init_thread_data();
-    Window window = (Window)NtUserGetProp( NtUserGetDesktopWindow(), clip_window_prop );
-    XWindowAttributes attr;
-    BOOL valid;
 
-    /* The desktop process owns this X resource. Its connection may have
-     * died or a replacement desktop may have published a new XID. */
-    if (data->clip_window && data->clip_window != window)
-        invalidate_clip_window( data, data->clip_window );
-    if (!window) return 0;
-
-    X11DRV_expect_error( data->display, clip_window_error, (void *)(ULONG_PTR)window );
-    valid = XGetWindowAttributes( data->display, window, &attr ) && attr.class == InputOnly;
-    if (valid && data->clip_window != window)
+    if (!data->clip_window &&
+        (data->clip_window = (Window)NtUserGetProp( NtUserGetDesktopWindow(), clip_window_prop )))
     {
-        XSelectInput( data->display, window, attr.your_event_mask | StructureNotifyMask );
-        XSync( data->display, False );
+        XSelectInput( data->display, data->clip_window, StructureNotifyMask );
     }
-    /* XGetWindowAttributes is already synchronous for cached IDs. */
-    if (X11DRV_check_error() || !valid)
-    {
-        WARN( "desktop clipping window %lx is stale or invalid\n", window );
-        invalidate_clip_window( data, window );
-        /* Do not remove a shared desktop property here: a replacement
-         * desktop may concurrently publish a new identifier. */
-        return 0;
-    }
-    if (data->clip_window != window)
-        TRACE( "cached desktop clipping window %lx display %p\n", window, data->display );
-    data->clip_window = window;
-    return window;
+    return data->clip_window;
 }
 
 
