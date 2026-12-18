@@ -40,20 +40,22 @@ static void test_thunk_proc(void)
         thunks[i] = AtlThunk_AllocateData();
         ok(thunks[i] != NULL, "thunk = NULL\n");
 
-        AtlThunk_InitData(thunks[i], test_proc, i);
+        if (thunks[i]) AtlThunk_InitData(thunks[i], test_proc, i);
     }
 
     for(i=0; i < ARRAY_SIZE(thunks); i++)
     {
+        if (!thunks[i]) continue;
         thunk_proc = AtlThunk_DataToCode(thunks[i]);
         ok(thunk_proc != NULL, "thunk_proc = NULL\n");
 
+        if (!thunk_proc) continue;
         res = thunk_proc((HWND)0x1234, 1, 2, 3);
         ok(res == (i | 0x1000), "res = %Iu\n", res);
     }
 
     for(i=0; i < ARRAY_SIZE(thunks); i++)
-        AtlThunk_FreeData(thunks[i]);
+        if (thunks[i]) AtlThunk_FreeData(thunks[i]);
 }
 
 START_TEST(atlthunk)
