@@ -1115,3 +1115,35 @@ start service need not be running until requested.
 These changes need a native rebuild and runtime validation. Optional
 dependency failures and the root cause of the original marshaling error
 are not yet confirmed.
+
+### Restore upstream X11 behavior
+
+The earlier X11 clipping-window lifetime workarounds were introduced
+while startup processes were terminating during recursive exception
+handling. The original BadWindow resource was never conclusively
+identified as the cursor-clipping window. Subsequent RV64 continuation
+and prefix initialization fixes allowed Mount Manager requests and
+broad winetest execution to complete.
+
+Restore mouse.c, window.c, event.c and x11drv.h to the upstream master
+versions at 2ec53b8025b1e2575fa0a7e48c5e5626eedff337. This removes
+per-call XID revalidation, extra synchronous X11 round trips, custom
+clipping error suppression, DestroyNotify invalidation and speculative
+pointer-grab state changes. The upstream XInput2 runtime availability
+check remains intact. Retain the unexpected X protocol error trace in
+x11drv_main.c and the cursor-clipping lifetime regression in user32
+tests temporarily for validation.
+
+After an incremental rebuild, run on a visible X11 desktop:
+
+```sh
+./wine dlls/user32/tests/user32_test.exe.so input test_clip_window_lifetime
+./wine programs/winecfg/winecfg.exe.so
+./wine programs/winetest/winetest.exe.so -c -o 'Z:\tmp\winetest-volume.log' kernel32:volume
+```
+
+Repeat winecfg and winetest in virtual desktop mode. If BadWindow
+recurs, capture the complete X11 and exception logs before making
+further changes. This rollback is source-verified; target runtime
+validation is still required. The preceding X11 workaround description
+records historical investigation, not the current driver implementation.
