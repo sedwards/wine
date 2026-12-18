@@ -22,7 +22,8 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(atlthunk);
 
-#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
+#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || \
+    (defined(__riscv) && __riscv_xlen == 64)
 
 struct AtlThunkData_t {
     struct thunk_pool *pool;
@@ -50,6 +51,12 @@ struct thunk_code
     DWORD ldr_x16;            /* ldr x16,proc_addr */
     DWORD br_x16;             /* br x16 */
     DWORD pad;
+#elif defined(__riscv) && __riscv_xlen == 64
+    DWORD auipc_t0;
+    DWORD ld_a0;
+    DWORD ld_t1;
+    DWORD jalr_t1;
+    DWORD pad[4];
 #endif
 };
 #pragma pack(pop)
@@ -95,9 +102,30 @@ static struct thunk_pool *alloc_thunk_pool(void)
         thunk->ldr_x0            = 0x58000000 | (((DWORD *)&thunks->data[i].arg - &thunk->ldr_x0) << 5);
         thunk->ldr_x16           = 0x58000010 | (((DWORD *)&thunks->data[i].proc - &thunk->ldr_x16) << 5);
         thunk->br_x16            = 0xd61f0200;
+#elif defined(__riscv) && __riscv_xlen == 64
+        DWORD arg_offset = (const BYTE *)&thunks->data[i].arg - (const BYTE *)thunk;
+        DWORD proc_offset = (const BYTE *)&thunks->data[i].proc - (const BYTE *)thunk;
+        /* 32-byte slots keep both loads within signed 12-bit reach
+         * of the same 4096-byte PC-relative base for every pool slot. */
+        DWORD hi = 0x1000;
+
+        thunk->auipc_t0 = hi | 0x297;
+        thunk->ld_a0 = ((arg_offset - hi) & 0xfff) << 20 | 0x2b503;
+        thunk->ld_t1 = ((proc_offset - hi) & 0xfff) << 20 | 0x2b303;
+        thunk->jalr_t1 = 0x30067;
 #endif
     }
+#if defined(__riscv) && __riscv_xlen == 64
+    if (!VirtualProtect(thunks->thunks, FIELD_OFFSET(struct thunk_pool, first_free),
+                        PAGE_EXECUTE_READ, &old_protect) ||
+        !FlushInstructionCache(GetCurrentProcess(), thunks->thunks, sizeof(thunks->thunks)))
+    {
+        VirtualFree(thunks, 0, MEM_RELEASE);
+        return NULL;
+    }
+#else
     VirtualProtect(thunks->thunks, FIELD_OFFSET(struct thunk_pool, first_free), PAGE_EXECUTE_READ, &old_protect);
+#endif
     thunks->first_free = 0;
     thunks->free_count = 0;
     return thunks;
