@@ -1661,18 +1661,8 @@ static void window_set_wm_state( struct x11drv_win_data *data, UINT new_state, B
     case MAKELONG(NormalState, WithdrawnState):
     case MAKELONG(IconicState, WithdrawnState):
         if (data->embedded) set_xembed_flags( data, 0 );
-        else if (!data->managed)
-        {
-            TRACE( "unmap whole window hwnd=%p xid=%lx display=%p serial=%lu\n",
-                   data->hwnd, data->whole_window, data->display, NextRequest( data->display ) );
-            XUnmapWindow( data->display, data->whole_window );
-        }
-        else
-        {
-            TRACE( "withdraw whole window hwnd=%p xid=%lx display=%p serial=%lu\n",
-                   data->hwnd, data->whole_window, data->display, NextRequest( data->display ) );
-            XWithdrawWindow( data->display, data->whole_window, data->vis.screen );
-        }
+        else if (!data->managed) XUnmapWindow( data->display, data->whole_window );
+        else XWithdrawWindow( data->display, data->whole_window, data->vis.screen );
         break;
     case MAKELONG(NormalState, IconicState):
         if (!data->embedded) XIconifyWindow( data->display, data->whole_window, data->vis.screen );
