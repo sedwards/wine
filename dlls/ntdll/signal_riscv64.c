@@ -586,8 +586,13 @@ static EXCEPTION_DISPOSITION call_unwind_handler( EXCEPTION_RECORD *rec, void *f
 
     registration.frame.Handler = collided_seh_handler;
     registration.dispatch = dispatch;
+    TRACE( "RV64 unwind handler enter frame=%p handler=%p head=%p pc=%p sp=%p\n",
+           frame, handler, NtCurrentTeb()->Tib.ExceptionList,
+           (void *)(ULONG_PTR)context->Pc, (void *)(ULONG_PTR)context->Gpr.X[2] );
     __wine_push_frame( &registration.frame );
     result = handler( rec, frame, context, dispatch );
+    TRACE( "RV64 unwind handler leave frame=%p disposition=%d head=%p\n",
+           frame, result, NtCurrentTeb()->Tib.ExceptionList );
     __wine_pop_frame( &registration.frame );
     return result;
 }
