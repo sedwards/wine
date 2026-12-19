@@ -1551,16 +1551,22 @@ static void test_NtAreMappedFilesTheSame(void)
     ok( file != INVALID_HANDLE_VALUE, "CreateFile error %lu\n", GetLastError() );
 
     mapping = CreateFileMappingA( file, NULL, PAGE_READONLY, 0, 4096, NULL );
-    ok( mapping != 0, "CreateFileMapping error %lu\n", GetLastError() );
-    ptr = MapViewOfFile( mapping, FILE_MAP_READ, 0, 0, 4096 );
-    ok( ptr != NULL, "MapViewOfFile FILE_MAP_READ error %lu\n", GetLastError() );
-    status = pNtAreMappedFilesTheSame( ptr, GetModuleHandleA("kernel32.dll") );
-    ok( status == STATUS_NOT_SAME_DEVICE, "NtAreMappedFilesTheSame returned %lx\n", status );
-    status = pNtAreMappedFilesTheSame( GetModuleHandleA("kernel32.dll"), ptr );
-    todo_wine
-    ok( status == STATUS_SUCCESS, "NtAreMappedFilesTheSame returned %lx\n", status );
-    UnmapViewOfFile( ptr );
-    CloseHandle( mapping );
+    ok( mapping != 0, "CreateFileMapping error %lu, file size %lu\n", GetLastError(), GetFileSize(file, NULL) );
+    if (mapping)
+    {
+        ptr = MapViewOfFile( mapping, FILE_MAP_READ, 0, 0, 4096 );
+        ok( ptr != NULL, "MapViewOfFile FILE_MAP_READ error %lu\n", GetLastError() );
+        if (ptr)
+        {
+            status = pNtAreMappedFilesTheSame( ptr, GetModuleHandleA("kernel32.dll") );
+            ok( status == STATUS_NOT_SAME_DEVICE, "NtAreMappedFilesTheSame returned %lx\n", status );
+            status = pNtAreMappedFilesTheSame( GetModuleHandleA("kernel32.dll"), ptr );
+            todo_wine
+            ok( status == STATUS_SUCCESS, "NtAreMappedFilesTheSame returned %lx\n", status );
+            UnmapViewOfFile( ptr );
+        }
+        CloseHandle( mapping );
+    }
 
     mapping = CreateFileMappingA( file, NULL, PAGE_READONLY | SEC_IMAGE, 0, 0, NULL );
     ok( mapping != 0, "CreateFileMapping error %lu\n", GetLastError() );
@@ -4299,7 +4305,7 @@ static void test_mapping( HANDLE hfile, DWORD sec_flags, BOOL readonly )
                "%ld: (%04lx) got %#Ix != expected %#lx\n", j, view[j].access, info.RegionSize, 2*si.dwPageSize);
             if (sec_flags & SEC_IMAGE)
                 ok(info.Protect == PAGE_READONLY,
-                    "%ld: (%04lx) got %#lx, expected %#lx\n", j, view[j].access, info.Protect, view[j].prot);
+                    "%ld: (%04lx) got %#lx, expected %#x\n", j, view[j].access, info.Protect, PAGE_READONLY);
             else
                 ok(info.Protect == view[j].prot ||
                    broken(view[j].prot == PAGE_EXECUTE_READ && info.Protect == PAGE_READONLY) || /* win2k */
@@ -4553,7 +4559,7 @@ static void test_shared_memory(BOOL is_child)
         sprintf(cmdline, "\"%s\" virtual sharedmem", argv[0]);
         ret = CreateProcessA(argv[0], cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
         ok(ret, "CreateProcess(%s) error %ld\n", cmdline, GetLastError());
-        wait_child_process(&pi);
+        if (ret) wait_child_process(&pi);
     }
 
     UnmapViewOfFile(p);
@@ -4591,12 +4597,14 @@ static void test_shared_memory_ro(BOOL is_child, DWORD child_access)
         sprintf(cmdline, "\"%s\" virtual sharedmemro %lx", argv[0], child_access);
         ret = CreateProcessA(argv[0], cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
         ok(ret, "CreateProcess(%s) error %ld\n", cmdline, GetLastError());
-        wait_child_process(&pi);
-
-        if(child_access & FILE_MAP_WRITE)
-            ok(*p == 0xdeadbeef, "*p = %lx, expected 0xdeadbeef\n", *p);
-        else
-            ok(!*p, "*p = %lx, expected 0\n", *p);
+        if (ret)
+        {
+            wait_child_process(&pi);
+            if (child_access & FILE_MAP_WRITE)
+                ok(*p == 0xdeadbeef, "*p = %lx, expected 0xdeadbeef\n", *p);
+            else
+                ok(!*p, "*p = %lx, expected 0\n", *p);
+        }
     }
 
     UnmapViewOfFile(p);
@@ -4857,7 +4865,12 @@ static void test_FlushProcessWriteBuffers(void)
     reorderings = 0;
     for (i = 0; i < 8; i++)  /* run multiple times to reduce flakiness */
         reorderings += store_buffer_litmus_test( compiler_barrier, compiler_barrier );
+#if defined(__riscv) && __riscv_xlen == 64
+    /* RVWMO permits reordering but does not require it to be observed. */
+    if (!reorderings) trace( "No write-read reordering observed on this RV64 processor.\n" );
+#else
     ok( reorderings, "expected write-read reordering with compiler barrier only (got %ld reorderings)\n", reorderings );
+#endif
 
     reorderings = 0;
     for (i = 0; i < 2; i++)  /* TODO: FlushProcessWriteBuffers() is slow on macOS */
