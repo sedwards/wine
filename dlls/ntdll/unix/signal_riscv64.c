@@ -928,6 +928,18 @@ static void riscv64_fault_handler( int sig, siginfo_t *info, void *opaque )
         rec.ExceptionInformation[1] = (ULONG_PTR)info->si_addr;
         break;
     case SIGILL:
+        if (info->si_code > 0 && REGn_sig( 17, uc ) == 0x57464631 &&
+            REGn_sig( 16, uc ) == 0x57464632)
+        {
+            rec.ExceptionCode = STATUS_STACK_BUFFER_OVERRUN;
+            rec.ExceptionFlags = EXCEPTION_NONCONTINUABLE;
+            rec.NumberParameters = 1;
+            rec.ExceptionInformation[0] = (unsigned int)REGn_sig( REG_A0, uc );
+            save_context( &context, uc );
+            NtRaiseException( &rec, &context, FALSE );
+            NtTerminateProcess( GetCurrentProcess(), STATUS_STACK_BUFFER_OVERRUN );
+            _exit( 1 );
+        }
         rec.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
         break;
     case SIGTRAP:
