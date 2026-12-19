@@ -1550,11 +1550,11 @@ static void test_NtAreMappedFilesTheSame(void)
     file = CreateFileA( path, GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, 0 );
     ok( file != INVALID_HANDLE_VALUE, "CreateFile error %lu\n", GetLastError() );
 
-    mapping = CreateFileMappingA( file, NULL, PAGE_READONLY, 0, 4096, NULL );
+    mapping = CreateFileMappingA( file, NULL, PAGE_READONLY, 0, 0, NULL );
     ok( mapping != 0, "CreateFileMapping error %lu, file size %lu\n", GetLastError(), GetFileSize(file, NULL) );
     if (mapping)
     {
-        ptr = MapViewOfFile( mapping, FILE_MAP_READ, 0, 0, 4096 );
+        ptr = MapViewOfFile( mapping, FILE_MAP_READ, 0, 0, 0 );
         ok( ptr != NULL, "MapViewOfFile FILE_MAP_READ error %lu\n", GetLastError() );
         if (ptr)
         {
