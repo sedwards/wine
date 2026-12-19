@@ -10061,7 +10061,8 @@ static void subtest_fastfail(unsigned int code)
     STARTUPINFOA si = { 0 };
     DEBUG_EVENT de;
     DWORD continuestatus;
-    BOOL ret;
+    BOOL ret, exited = FALSE;
+    ULONGLONG deadline;
     BOOL had_ff = FALSE, had_se = FALSE;
 
     sprintf(cmdline, "%s %s %s %u", my_argv[0], my_argv[1], "fastfail", code);
@@ -10071,10 +10072,17 @@ static void subtest_fastfail(unsigned int code)
     if (!ret)
         return;
 
+    deadline = GetTickCount64() + 15000;
     do
     {
         continuestatus = DBG_CONTINUE;
-        ok(WaitForDebugEvent(&de, INFINITE), "reading debug event\n");
+        ret = WaitForDebugEvent(&de, 1000);
+        if (!ret)
+        {
+            if (GetLastError() == ERROR_SEM_TIMEOUT) continue;
+            ok(0, "WaitForDebugEvent failed %lu\n", GetLastError());
+            break;
+        }
 
         if (de.dwDebugEventCode == EXCEPTION_DEBUG_EVENT)
         {
@@ -10102,13 +10110,24 @@ static void subtest_fastfail(unsigned int code)
             }
         }
 
-        ContinueDebugEvent(de.dwProcessId, de.dwThreadId, continuestatus);
+        exited = de.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT;
+        ret = ContinueDebugEvent(de.dwProcessId, de.dwThreadId, continuestatus);
+        ok(ret, "ContinueDebugEvent failed %lu\n", GetLastError());
+        if (!ret) break;
 
-    } while (de.dwDebugEventCode != EXIT_PROCESS_DEBUG_EVENT);
+    } while (!exited && GetTickCount64() < deadline);
 
     ok(had_ff || broken(had_se) /* Win7 */, "fast fail did not occur\n");
 
-    wait_child_process( &pi );
+    ok(exited, "fastfail debuggee did not exit\n");
+    if (!exited)
+    {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 5000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    else wait_child_process( &pi );
 
     return;
 }
@@ -14075,6 +14094,34 @@ static void test_rv64_registered_unwind(void)
     ok(__wine_get_frame() == head, "registration head %p expected %p\n",
        __wine_get_frame(), head);
 }
+static void run_rv64_unwind_child( const char *name )
+{
+    STARTUPINFOA si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    char cmdline[2 * MAX_PATH];
+    DWORD result, exit_code = 0;
+    BOOL ret;
+
+    snprintf( cmdline, sizeof(cmdline), "\"%s\" exception %s", my_argv[0], name );
+    ret = CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi );
+    ok( ret, "RV64 %s child creation failed %lu\n", name, GetLastError() );
+    if (!ret) return;
+    result = WaitForSingleObject( pi.hProcess, 30000 );
+    ok( result == WAIT_OBJECT_0, "RV64 %s child wait returned %#lx\n", name, result );
+    if (result != WAIT_OBJECT_0)
+    {
+        TerminateProcess( pi.hProcess, 1 );
+        WaitForSingleObject( pi.hProcess, 5000 );
+    }
+    else
+    {
+        ret = GetExitCodeProcess( pi.hProcess, &exit_code );
+        ok( ret && !exit_code, "RV64 %s child exit %#lx\n", name, exit_code );
+    }
+    CloseHandle( pi.hThread );
+    CloseHandle( pi.hProcess );
+}
+
 #endif
 
 START_TEST(exception)
@@ -14430,9 +14477,8 @@ START_TEST(exception)
     test_unload_trace();
 #if defined(__riscv) && __riscv_xlen == 64
 #if !defined(__WINE_PE_BUILD)
-    test_rv64_unwound_context();
-    test_rv64_registered_unwind();
-    test_rv64_registered_unwind();
+    run_rv64_unwind_child( "rv64_unwound_context" );
+    run_rv64_unwind_child( "rv64_registered_unwind" );
 #endif
     test_riscv64_backtrace();
 #endif
