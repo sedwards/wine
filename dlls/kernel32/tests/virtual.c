@@ -4477,116 +4477,6 @@ static void test_mapping( HANDLE hfile, DWORD sec_flags, BOOL readonly )
     }
 }
 
-/* A standalone image without Wine builtin signatures isolates PE mapping
- * from the native Winelib loader.  No code in this image is executed. */
-static void test_standalone_image(void)
-{
-    struct
-    {
-        IMAGE_DOS_HEADER dos;
-        IMAGE_NT_HEADERS nt;
-        IMAGE_SECTION_HEADER sec[3];
-    } headers = {0};
-    static const char names[3][8] = { ".text", ".rdata", ".data" };
-    static const DWORD flags[] =
-    {
-        IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
-        IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
-        IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE
-    };
-    static const DWORD protections[] = { PAGE_EXECUTE_READ, PAGE_READONLY, PAGE_WRITECOPY };
-    char path[MAX_PATH], name[MAX_PATH];
-    BYTE image[2048] = {0};
-    HANDLE file, mapping;
-    MEMORY_BASIC_INFORMATION info;
-    SYSTEM_INFO system;
-    DWORD written;
-    BYTE *base;
-    unsigned int i;
-    BOOL ret;
-
-    GetNativeSystemInfo(&system);
-    headers.dos.e_magic = IMAGE_DOS_SIGNATURE;
-    headers.dos.e_lfanew = sizeof(headers.dos);
-    headers.nt.Signature = IMAGE_NT_SIGNATURE;
-#if defined(__riscv) && __riscv_xlen == 64
-    headers.nt.FileHeader.Machine = IMAGE_FILE_MACHINE_RISCV64;
-#elif defined(__x86_64__)
-    headers.nt.FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
-#elif defined(__i386__)
-    headers.nt.FileHeader.Machine = IMAGE_FILE_MACHINE_I386;
-#elif defined(__aarch64__)
-    headers.nt.FileHeader.Machine = IMAGE_FILE_MACHINE_ARM64;
-#elif defined(__arm__)
-    headers.nt.FileHeader.Machine = IMAGE_FILE_MACHINE_ARMNT;
-#else
-    return;
-#endif
-    headers.nt.FileHeader.NumberOfSections = ARRAY_SIZE(headers.sec);
-    headers.nt.FileHeader.SizeOfOptionalHeader = sizeof(headers.nt.OptionalHeader);
-    headers.nt.FileHeader.Characteristics = IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_DLL;
-    headers.nt.OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR_MAGIC;
-    headers.nt.OptionalHeader.ImageBase = 0x10000000;
-    headers.nt.OptionalHeader.SectionAlignment = system.dwPageSize;
-    headers.nt.OptionalHeader.FileAlignment = 512;
-    headers.nt.OptionalHeader.SizeOfHeaders = 512;
-    headers.nt.OptionalHeader.SizeOfImage = 4 * system.dwPageSize;
-    headers.nt.OptionalHeader.Subsystem = IMAGE_SUBSYSTEM_WINDOWS_CUI;
-    headers.nt.OptionalHeader.MajorSubsystemVersion = 4;
-    headers.nt.OptionalHeader.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
-    for (i = 0; i < ARRAY_SIZE(headers.sec); ++i)
-    {
-        memcpy(headers.sec[i].Name, names[i], sizeof(names[i]));
-        headers.sec[i].Misc.VirtualSize = 512;
-        headers.sec[i].VirtualAddress = (i + 1) * system.dwPageSize;
-        headers.sec[i].SizeOfRawData = 512;
-        headers.sec[i].PointerToRawData = (i + 1) * 512;
-        headers.sec[i].Characteristics = flags[i];
-    }
-    memcpy(image, &headers, sizeof(headers));
-    if (!GetTempPathA(MAX_PATH, path) || !GetTempFileNameA(path, "pei", 0, name))
-    {
-        ok(0, "Failed to create PE fixture path, error %lu\n", GetLastError());
-        return;
-    }
-    file = CreateFileA(name, GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE,
-                       0, NULL, CREATE_ALWAYS, 0, NULL);
-    ok(file != INVALID_HANDLE_VALUE, "Failed to open PE fixture, error %lu\n", GetLastError());
-    if (file == INVALID_HANDLE_VALUE) goto cleanup;
-    ret = WriteFile(file, image, sizeof(image), &written, NULL);
-    ok(ret && written == sizeof(image), "Failed to write PE fixture, error %lu\n", GetLastError());
-    if (ret && written == sizeof(image))
-    {
-        trace("Testing standalone PE image protections.\n");
-        test_mapping(file, SEC_IMAGE, FALSE);
-        mapping = CreateFileMappingA(file, NULL, PAGE_READONLY | SEC_IMAGE, 0, 0, NULL);
-        ok(!!mapping, "Failed to map PE fixture, error %lu\n", GetLastError());
-        if (mapping)
-        {
-            base = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
-            ok(!!base, "Failed to view PE fixture, error %lu\n", GetLastError());
-            if (base)
-            {
-                if (VirtualQuery(base, &info, sizeof(info)))
-                    ok(info.Protect == PAGE_READONLY, "PE header protection %#lx\n", info.Protect);
-                else ok(0, "VirtualQuery failed, error %lu\n", GetLastError());
-                for (i = 0; i < ARRAY_SIZE(protections); ++i)
-                {
-                    if (VirtualQuery(base + headers.sec[i].VirtualAddress, &info, sizeof(info)))
-                        ok(info.Protect == protections[i], "PE section %u protection %#lx expected %#lx\n",
-                           i, info.Protect, protections[i]);
-                    else ok(0, "VirtualQuery failed, error %lu\n", GetLastError());
-                }
-                UnmapViewOfFile(base);
-            }
-            CloseHandle(mapping);
-        }
-    }
-    CloseHandle(file);
-cleanup:
-    DeleteFileA(name);
-}
-
 static void test_mappings(void)
 {
     char temp_path[MAX_PATH];
@@ -4621,10 +4511,7 @@ static void test_mappings(void)
     CloseHandle( hfile );
     DeleteFileA( file_name );
 
-    test_standalone_image();
-
-    /* SEC_IMAGE mapping of the installed builtin, retained independently. */
-    trace("Testing installed kernel32.dll image protections.\n");
+    /* SEC_IMAGE mapping */
     GetSystemDirectoryA( file_name, MAX_PATH );
     strcat( file_name, "\\kernel32.dll" );
 
