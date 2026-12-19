@@ -195,6 +195,7 @@ static void udisks_new_device( const char *udi )
     const char *label = NULL;
     GUID guid, *guid_ptr = NULL;
     int removable = FALSE;
+    BOOL have_drive_info = FALSE;
     enum device_type drive_type = DEVICE_UNKNOWN;
 
     request = p_dbus_message_new_method_call( "org.freedesktop.UDisks", udi,
@@ -226,7 +227,10 @@ static void udisks_new_device( const char *udi )
             if (!strcmp( name, "DeviceFile" ))
                 p_dbus_message_iter_get_basic( &variant, &device );
             else if (!strcmp( name, "DeviceIsRemovable" ))
+            {
                 p_dbus_message_iter_get_basic( &variant, &removable );
+                have_drive_info = TRUE;
+            }
             else if (!strcmp( name, "IdType" ))
                 p_dbus_message_iter_get_basic( &variant, &type );
             else if (!strcmp( name, "IdLabel" ))
@@ -253,19 +257,17 @@ static void udisks_new_device( const char *udi )
            debugstr_a(udi), debugstr_a(device), debugstr_a(mount_point),
            debugstr_guid(guid_ptr), debugstr_a(type), debugstr_a(label), removable );
 
-    if (type)
+    /* A filesystem signature does not identify the physical drive type.
+     * Only fall back to it when no drive information was available. */
+    if (!have_drive_info && drive_type == DEVICE_UNKNOWN && type)
     {
-        if (!strcmp( type, "iso9660" ))
-        {
-            removable = TRUE;
-            drive_type = DEVICE_CDROM;
-        }
-        else if (!strcmp( type, "udf" ))
-        {
-            removable = TRUE;
-            drive_type = DEVICE_DVD;
-        }
+        if (!strcmp( type, "iso9660" )) drive_type = DEVICE_CDROM;
+        else if (!strcmp( type, "udf" )) drive_type = DEVICE_DVD;
     }
+    if (drive_type == DEVICE_CDROM || drive_type == DEVICE_DVD) removable = TRUE;
+
+    TRACE( "device %s classified as %u, removable %u, drive info %u\n",
+           debugstr_a(device), drive_type, removable, have_drive_info );
 
     if (device)
     {
@@ -336,11 +338,12 @@ static const char *udisks2_string_from_array( DBusMessageIter *iter )
 }
 
 /* find the drive entry in the dictionary and get its parameters */
-static void udisks2_get_drive_info( const char *drive_name, DBusMessageIter *dict,
+static BOOL udisks2_get_drive_info( const char *drive_name, DBusMessageIter *dict,
                                     enum device_type *drive_type, int *removable, const char **serial )
 {
     DBusMessageIter iter, drive, variant;
     const char *name;
+    BOOL found = FALSE;
 
     p_dbus_message_iter_recurse( dict, &iter );
     while ((name = udisks_next_dict_entry( &iter, &drive )))
@@ -349,6 +352,7 @@ static void udisks2_get_drive_info( const char *drive_name, DBusMessageIter *dic
         while ((name = udisks_next_dict_entry( &drive, &iter )))
         {
             if (strcmp( name, "org.freedesktop.UDisks2.Drive" )) continue;
+            found = TRUE;
             while ((name = udisks_next_dict_entry( &iter, &variant )))
             {
                 if (!strcmp( name, "Removable" ))
@@ -360,6 +364,7 @@ static void udisks2_get_drive_info( const char *drive_name, DBusMessageIter *dic
             }
         }
     }
+    return found;
 }
 
 static void udisks2_add_device( const char *udi, DBusMessageIter *dict, DBusMessageIter *block )
@@ -374,6 +379,7 @@ static void udisks2_add_device( const char *udi, DBusMessageIter *dict, DBusMess
     GUID guid, *guid_ptr = NULL;
     const char *iface, *name;
     int removable = FALSE;
+    BOOL have_drive_info = FALSE;
     enum device_type drive_type = DEVICE_UNKNOWN;
 
     while ((iface = udisks_next_dict_entry( block, &iter )))
@@ -406,7 +412,7 @@ static void udisks2_add_device( const char *udi, DBusMessageIter *dict, DBusMess
                 else if (!strcmp( name, "Drive" ))
                 {
                     p_dbus_message_iter_get_basic( &variant, &drive );
-                    udisks2_get_drive_info( drive, dict, &drive_type, &removable, &id );
+                    have_drive_info = udisks2_get_drive_info( drive, dict, &drive_type, &removable, &id );
                 }
                 else if (!strcmp( name, "IdUUID" ))
                 {
@@ -425,19 +431,17 @@ static void udisks2_add_device( const char *udi, DBusMessageIter *dict, DBusMess
            debugstr_a(udi), debugstr_a(device), debugstr_a(mount_point),
            debugstr_guid(guid_ptr), debugstr_a(type), debugstr_a(label), removable );
 
-    if (type)
+    /* A filesystem signature does not identify the physical drive type.
+     * Only fall back to it when no drive information was available. */
+    if (!have_drive_info && drive_type == DEVICE_UNKNOWN && type)
     {
-        if (!strcmp( type, "iso9660" ))
-        {
-            removable = TRUE;
-            drive_type = DEVICE_CDROM;
-        }
-        else if (!strcmp( type, "udf" ))
-        {
-            removable = TRUE;
-            drive_type = DEVICE_DVD;
-        }
+        if (!strcmp( type, "iso9660" )) drive_type = DEVICE_CDROM;
+        else if (!strcmp( type, "udf" )) drive_type = DEVICE_DVD;
     }
+    if (drive_type == DEVICE_CDROM || drive_type == DEVICE_DVD) removable = TRUE;
+
+    TRACE( "device %s classified as %u, removable %u, drive info %u\n",
+           debugstr_a(device), drive_type, removable, have_drive_info );
     if (device)
     {
         if (removable) queue_device_op( ADD_DOS_DEVICE, udi, device, mount_point, drive_type, guid_ptr, id, label, NULL );
