@@ -3411,10 +3411,10 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
         }
 #endif
 #if defined(__riscv) && __riscv_xlen == 64
-        /* Explicit image section mappings represent the PE file itself,
-         * regardless of requested access.  The loader uses its separate
-         * builtin mapping path for executable ELF modules. */
-        if (pe_mapping->image.wine_fakedll)
+        /* A read-only explicit section mapping must represent the file
+         * itself, not acquire another reference to an executable ELF
+         * builtin. The loader's executable mapping path remains intact. */
+        if (pe_mapping->image.wine_fakedll && protect == PAGE_READONLY)
         {
             res = virtual_map_image( handle, addr_ptr, size_ptr, limit_low, limit_high,
                                      alloc_type, pe_mapping, machine, FALSE, offset.QuadPart );
