@@ -5756,6 +5756,10 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
         info->State = (vprot & VPROT_COMMITTED) ? MEM_COMMIT : MEM_RESERVE;
         info->Protect = (vprot & VPROT_COMMITTED) ? get_win32_prot( vprot, view->protect ) : 0;
         info->AllocationProtect = get_win32_prot( view->protect, view->protect );
+        if ((view->protect & SEC_IMAGE) && base == view->base)
+            TRACE( "image header query %p view flags %#x page flags %#x committed flags %#x protection %#x allocation %#x\n",
+                   base, (unsigned int)view->protect, (unsigned int)get_page_vprot( base ),
+                   (unsigned int)vprot, (unsigned int)info->Protect, (unsigned int)info->AllocationProtect );
         if (view->protect & SEC_IMAGE) info->Type = MEM_IMAGE;
         else if (view->protect & (SEC_FILE | SEC_RESERVE | SEC_COMMIT)) info->Type = MEM_MAPPED;
         else info->Type = MEM_PRIVATE;
