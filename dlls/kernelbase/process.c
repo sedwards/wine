@@ -576,6 +576,21 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR 
 
     if (app_name)
     {
+#if defined(__riscv) && __riscv_xlen == 64
+        /* Explicit application names bypass find_exe_file().  Preserve
+         * existing PE files and only try the adjacent Winelib companion
+         * when the requested executable is missing. */
+        size_t len = wcslen( app_name );
+        if (len >= 4 && len + 4 <= ARRAY_SIZE(name) &&
+            !wcsicmp( app_name + len - 4, L".exe" ) &&
+            GetFileAttributesW( app_name ) == INVALID_FILE_ATTRIBUTES &&
+            (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND))
+        {
+            memcpy( name, app_name, len * sizeof(WCHAR) );
+            memcpy( name + len, L".so", sizeof(L".so") );
+            if (GetFileAttributesW( name ) != INVALID_FILE_ATTRIBUTES) app_name = name;
+        }
+#endif
         if (!cmd_line || !cmd_line[0]) /* no command-line, create one */
         {
             if (!(tidy_cmdline = RtlAllocateHeap( GetProcessHeap(), 0, (lstrlenW(app_name)+3) * sizeof(WCHAR) )))
