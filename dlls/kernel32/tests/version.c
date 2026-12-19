@@ -1009,18 +1009,17 @@ static void test_pe_os_version(void)
         "{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}",
     };
     LONG hdr_offset, offset_major, offset_minor;
-    char str[MAX_PATH], tmp_exe_name[9];
+    char str[MAX_PATH], tmp_exe_name[9], executable_path[MAX_PATH];
+    IMAGE_DOS_HEADER dos;
+    IMAGE_NT_HEADERS nt;
     RTL_OSVERSIONINFOEXW rtlinfo;
     STARTUPINFOA si = { 0 };
     PROCESS_INFORMATION pi;
     DWORD result, code;
     unsigned int i, j;
     HANDLE file;
-    char **argv;
     DWORD size;
     BOOL ret;
-
-    winetest_get_mainargs( &argv );
 
     if (!pRtlGetVersion)
     {
@@ -1036,11 +1035,52 @@ static void test_pe_os_version(void)
         return;
     }
 
-    file = CreateFileA(argv[0], GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    ok(file != INVALID_HANDLE_VALUE, "CreateFile failed, GetLastError() %lu.\n", GetLastError());
-    SetFilePointer(file, 0x3c, NULL, FILE_BEGIN);
-    ReadFile(file, &hdr_offset, sizeof(hdr_offset), &size, NULL);
+    size = GetModuleFileNameA(NULL, executable_path, ARRAY_SIZE(executable_path));
+    ok(size && size < ARRAY_SIZE(executable_path), "GetModuleFileName failed, size %lu.\n", size);
+    if (!size || size >= ARRAY_SIZE(executable_path)) return;
+
+    file = CreateFileA(executable_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (file == INVALID_HANDLE_VALUE)
+    {
+        /* Native Winelib modules may have a synthetic Windows module path. */
+        char **argv;
+        winetest_get_mainargs(&argv);
+        file = CreateFileA(argv[0], GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        if (file != INVALID_HANDLE_VALUE)
+        {
+            if (strlen(argv[0]) >= sizeof(executable_path))
+            {
+                CloseHandle(file);
+                skip("Executable path is too long.\n");
+                return;
+            }
+            strcpy(executable_path, argv[0]);
+        }
+    }
+    if (file == INVALID_HANDLE_VALUE)
+    {
+        skip("Cannot open executable image for PE header tests, error %lu.\n", GetLastError());
+        return;
+    }
+
+    ret = ReadFile(file, &dos, sizeof(dos), &size, NULL);
+    if (!ret || size != sizeof(dos) || dos.e_magic != IMAGE_DOS_SIGNATURE)
+    {
+        CloseHandle(file);
+        skip("Executable is not a readable PE image.\n");
+        return;
+    }
+    hdr_offset = dos.e_lfanew;
+    ret = hdr_offset >= sizeof(dos) && SetFilePointer(file, hdr_offset, NULL, FILE_BEGIN) == hdr_offset
+            && ReadFile(file, &nt, sizeof(nt), &size, NULL);
     CloseHandle(file);
+    ok(ret && size == sizeof(nt) && nt.Signature == IMAGE_NT_SIGNATURE
+            && nt.OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR_MAGIC
+            && nt.FileHeader.SizeOfOptionalHeader >= sizeof(nt.OptionalHeader),
+            "Invalid PE headers.\n");
+    if (!ret || size != sizeof(nt) || nt.Signature != IMAGE_NT_SIGNATURE
+            || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR_MAGIC
+            || nt.FileHeader.SizeOfOptionalHeader < sizeof(nt.OptionalHeader)) return;
 
     offset_major = hdr_offset + FIELD_OFFSET(IMAGE_NT_HEADERS, OptionalHeader)
             + FIELD_OFFSET(IMAGE_OPTIONAL_HEADER, MajorOperatingSystemVersion);
@@ -1052,24 +1092,32 @@ static void test_pe_os_version(void)
     for (i = 0; i < ARRAY_SIZE(test_pe_os_version_tests); ++i)
     {
         sprintf(tmp_exe_name, "tmp%u.exe", i);
-        ret = CopyFileA(argv[0], tmp_exe_name, FALSE);
+        ret = CopyFileA(executable_path, tmp_exe_name, FALSE);
         ok(ret, "Got unexpected ret %#x, GetLastError() %lu.\n", ret, GetLastError());
+
+        if (!ret) continue;
 
         file = CreateFileA(tmp_exe_name, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
         ok(file != INVALID_HANDLE_VALUE, "CreateFile failed, GetLastError() %lu.\n", GetLastError());
 
-        SetFilePointer(file, offset_major, NULL, FILE_BEGIN);
-        WriteFile(file, &test_pe_os_version_tests[i].pe_version_major,
-                sizeof(test_pe_os_version_tests[i].pe_version_major), &size, NULL);
-        SetFilePointer(file, offset_minor, NULL, FILE_BEGIN);
-        WriteFile(file, &test_pe_os_version_tests[i].pe_version_minor,
-                sizeof(test_pe_os_version_tests[i].pe_version_minor), &size, NULL);
-
+        if (file == INVALID_HANDLE_VALUE) goto cleanup;
+        ret = SetFilePointer(file, offset_major, NULL, FILE_BEGIN) == offset_major
+                && WriteFile(file, &test_pe_os_version_tests[i].pe_version_major,
+                sizeof(test_pe_os_version_tests[i].pe_version_major), &size, NULL)
+                && size == sizeof(test_pe_os_version_tests[i].pe_version_major)
+                && SetFilePointer(file, offset_minor, NULL, FILE_BEGIN) == offset_minor
+                && WriteFile(file, &test_pe_os_version_tests[i].pe_version_minor,
+                sizeof(test_pe_os_version_tests[i].pe_version_minor), &size, NULL)
+                && size == sizeof(test_pe_os_version_tests[i].pe_version_minor);
+        ok(ret, "Failed to update PE version fields, error %lu.\n", GetLastError());
         CloseHandle(file);
+        if (!ret) goto cleanup;
 
         sprintf(str, "%s.manifest", tmp_exe_name);
         file = CreateFileA(str, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         ok(file != INVALID_HANDLE_VALUE, "CreateFile failed, GetLastError() %lu.\n", GetLastError());
+
+        if (file == INVALID_HANDLE_VALUE) goto cleanup;
 
         WriteFile(file, manifest_header, strlen(manifest_header), &size, NULL);
         for (j = 0; j < ARRAY_SIZE(version_guids); ++j)
@@ -1088,16 +1136,18 @@ static void test_pe_os_version(void)
 
         ret = CreateProcessA(NULL, str, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
         ok(ret, "Got unexpected ret %#x, GetLastError() %lu.\n", ret, GetLastError());
+        if (!ret) goto cleanup;
         CloseHandle(pi.hThread);
         result = WaitForSingleObject(pi.hProcess, 10000);
         ok(result == WAIT_OBJECT_0, "Got unexpected result %#lx.\n", result);
 
         ret = GetExitCodeProcess(pi.hProcess, &code);
         ok(ret, "Got unexpected ret %#x, GetLastError() %lu.\n", ret, GetLastError());
-        ok(!code, "Test %u failed.\n", i);
+        if (ret) ok(!code, "Test %u failed.\n", i);
 
         CloseHandle(pi.hProcess);
 
+cleanup:
         DeleteFileA(tmp_exe_name);
         sprintf(str, "%s.manifest", tmp_exe_name);
         DeleteFileA(str);
