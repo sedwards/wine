@@ -4213,10 +4213,12 @@ static void test_mapping( HANDLE hfile, DWORD sec_flags, BOOL readonly )
             else
                 hmap = CreateFileMappingW(hfile, NULL, PAGE_READONLY | sec_flags, 0, si.dwPageSize, NULL);
             ok(hmap != 0, "CreateFileMapping(PAGE_READWRITE) error %ld\n", GetLastError());
+            if (!hmap) continue;
             SetLastError(0xdeadbeef);
             ret = DuplicateHandle(GetCurrentProcess(), hmap, GetCurrentProcess(), &hmap2, 0, FALSE, 0);
             ok(ret, "DuplicateHandle error %ld\n", GetLastError());
             CloseHandle(hmap);
+            if (!ret) continue;
             hmap = hmap2;
         }
         if (page_prot[i] == PAGE_EXECUTE)
@@ -4250,6 +4252,7 @@ static void test_mapping( HANDLE hfile, DWORD sec_flags, BOOL readonly )
         }
 
         ok(hmap != 0, "%ld: CreateFileMapping(%04lx) error %ld\n", i, page_prot[i], GetLastError());
+        if (!hmap) continue;
 
         for (j = 0; j < ARRAY_SIZE(view); j++)
         {
@@ -4296,10 +4299,16 @@ static void test_mapping( HANDLE hfile, DWORD sec_flags, BOOL readonly )
             }
 
             ok(base != NULL, "%ld: MapViewOfFile(%04lx/%04lx) failed %ld\n", j, page_prot[i], view[j].access, GetLastError());
+            if (!base) continue;
 
             SetLastError(0xdeadbeef);
             ret = VirtualQuery(base, &info, sizeof(info));
             ok(ret, "%ld: VirtualQuery failed %ld\n", j, GetLastError());
+            if (!ret)
+            {
+                UnmapViewOfFile(base);
+                continue;
+            }
             ok(info.BaseAddress == base, "%ld: (%04lx) got %p, expected %p\n", j, view[j].access, info.BaseAddress, base);
             ok(info.RegionSize == 2*si.dwPageSize || (info.RegionSize == si.dwPageSize && (sec_flags & SEC_IMAGE)),
                "%ld: (%04lx) got %#Ix != expected %#lx\n", j, view[j].access, info.RegionSize, 2*si.dwPageSize);
