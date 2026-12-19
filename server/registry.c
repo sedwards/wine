@@ -1925,6 +1925,21 @@ void init_registry(void)
     free( current_user_path );
     load_init_registry_from_file( "user.reg", hkcu );
 
+#if defined(__riscv) && __riscv_xlen == 64
+    /* Registry views are independent of supported executable machines.
+     * Native RV64 prefixes still expose the shared x86 registry view. */
+    if (prefix_type == PREFIX_64BIT)
+    {
+        const struct unicode_str name = { classes_i386, sizeof(classes_i386) };
+
+        if ((key = create_key_recursive( hklm, name, current_time )))
+        {
+            key->flags |= KEY_WOWSHARE;
+            release_object( key );
+        }
+    }
+#endif
+
     /* set the shared flag on Software\Classes\Wow6432Node for all platforms */
     for (i = 1; i < supported_machines_count; i++)
     {
