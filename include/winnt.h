@@ -9343,10 +9343,12 @@ static FORCEINLINE DECLSPEC_NORETURN void __fastfail(unsigned int code)
     register ULONG_PTR val __asm__("r0") = code;
     for (;;) __asm__ __volatile__( "udf #0xfb" :: "r" (val) : "memory" );
 #elif defined(__riscv) && (__riscv_xlen == 64)
-    /* No Windows-defined RISC-V fail-fast instruction exists yet.  Trap
-     * without returning, retaining the failure code in the a0 register. */
+    /* Wine RV64 fail-fast convention: illegal instruction with two
+     * signature registers, and the failure code in a0. */
     register ULONG_PTR val __asm__("a0") = code;
-    for (;;) __asm__ __volatile__( ".4byte 0x00100073" :: "r" (val) : "memory" );
+    register ULONG_PTR tag __asm__("a7") = 0x57464631;
+    register ULONG_PTR check __asm__("a6") = 0x57464632;
+    for (;;) __asm__ __volatile__( ".2byte 0" :: "r" (val), "r" (tag), "r" (check) : "memory" );
 #endif
 }
 
