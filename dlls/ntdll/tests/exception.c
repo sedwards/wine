@@ -10468,6 +10468,8 @@ static void test_user_apc(void)
         context.R0 = 0xabacab;
 #elif defined(__aarch64__)
         context.X0 = 0xabacab;
+#elif defined(__riscv) && __riscv_xlen == 64
+    context.Gpr.X[10] = 0xabacab;
 #endif
 
         c[0] = context;
@@ -13332,9 +13334,17 @@ static BOOL riscv64_install_hook( struct riscv64_dispatcher_hook *hook,
     LONGLONG distance;
 
     memset( hook, 0, sizeof(*hook) );
-    if (!entry) return FALSE;
+    if (!entry)
+    {
+        trace( "RV64 dispatcher export unavailable\n" );
+        return FALSE;
+    }
     hook->trampoline = riscv64_alloc_near( entry );
-    if (!hook->trampoline) return FALSE;
+    if (!hook->trampoline)
+    {
+        trace( "RV64 dispatcher %p: near allocation failed %lu\n", entry, GetLastError() );
+        return FALSE;
+    }
     hook->entry = entry;
     memcpy( hook->trampoline, trampoline_code, sizeof(trampoline_code) );
     memcpy( hook->trampoline + sizeof(trampoline_code), &func, sizeof(func) );
@@ -13344,7 +13354,10 @@ static BOOL riscv64_install_hook( struct riscv64_dispatcher_hook *hook,
     if (distance < -(1 << 20) || distance >= (1 << 20) || (distance & 1))
         return FALSE;
     if (!VirtualProtect( entry, sizeof(patch), PAGE_EXECUTE_READWRITE, &hook->protection ))
+    {
+        trace( "RV64 dispatcher %p: VirtualProtect failed %lu\n", entry, GetLastError() );
         return FALSE;
+    }
 
     memcpy( &hook->original, entry, sizeof(hook->original) );
     patch = riscv64_jal( distance );
@@ -13813,9 +13826,32 @@ static void test_debugger( DWORD cont_status, BOOL with_WaitForDebugEventEx )
             }
             else if (code == EXCEPTION_BREAKPOINT && !handshake)
             {
-                /* Process startup breakpoint, also used by other Wine tests. */
-                trace( "RISC-V debuggee startup breakpoint %p\n",
-                       event.u.Exception.ExceptionRecord.ExceptionAddress );
+                WORD opcode = 0;
+                HANDLE thread = OpenThread( THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, event.dwThreadId );
+                ULONG_PTR address = (ULONG_PTR)event.u.Exception.ExceptionRecord.ExceptionAddress;
+
+                memset( &context, 0, sizeof(context) );
+                context.ContextFlags = CONTEXT_CONTROL;
+                status = thread ? pNtGetContextThread( thread, &context ) : STATUS_INVALID_HANDLE;
+                if (!status && context.Pc == address)
+                {
+                    bytes = 0;
+                    if (ReadProcessMemory( pi.hProcess, (void *)address, &opcode, sizeof(opcode), &bytes )
+                        && bytes == sizeof(opcode))
+                    {
+                        if (opcode == 0x9002) context.Pc += 2;
+                        else if (opcode == 0x0073 &&
+                                 ReadProcessMemory( pi.hProcess, (void *)address, &instruction,
+                                                    sizeof(instruction), &bytes ) &&
+                                 bytes == sizeof(instruction) && instruction == 0x00100073)
+                            context.Pc += 4;
+                    }
+                    if (context.Pc != address) status = pNtSetContextThread( thread, &context );
+                    else status = STATUS_ILLEGAL_INSTRUCTION;
+                }
+                ok( !status, "startup breakpoint continuation failed %#lx at %p\n", status, (void *)address );
+                if (thread) CloseHandle( thread );
+                if (status) continuation = DBG_EXCEPTION_NOT_HANDLED;
             }
             else
             {
