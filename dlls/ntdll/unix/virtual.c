@@ -2903,6 +2903,10 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
 
     TRACE_(module)( "mapping PE file %s at %p-%p\n", debugstr_us(nt_name), ptr, ptr + total_size );
 
+    TRACE( "PE image %s alignment %#x flags %#x header %#x\n",
+           debugstr_us(nt_name), (unsigned int)image_info->alignment,
+           (unsigned int)image_info->image_flags, (unsigned int)image_info->header_size );
+
     /* map the header */
 
     fstat( fd, &st );
@@ -3414,6 +3418,9 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
         /* A read-only explicit section mapping must represent the file
          * itself, not acquire another reference to an executable ELF
          * builtin. The loader's executable mapping path remains intact. */
+        TRACE( "RV64 image mapping fake %u builtin %u protection %#x machine %#x\n",
+               (unsigned int)pe_mapping->image.wine_fakedll, (unsigned int)pe_mapping->image.wine_builtin,
+               (unsigned int)protect, machine );
         if (pe_mapping->image.wine_fakedll && protect == PAGE_READONLY)
         {
             res = virtual_map_image( handle, addr_ptr, size_ptr, limit_low, limit_high,
@@ -3765,6 +3772,9 @@ NTSTATUS virtual_create_builtin_view( void *module, const UNICODE_STRING *nt_nam
             if (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE) flags |= VPROT_WRITE;
             set_page_vprot( (char *)base + sec[i].VirtualAddress, sec[i].Misc.VirtualSize, flags );
         }
+
+        TRACE( "builtin %s header %p protection %#x\n", debugstr_us(nt_name), base,
+               (unsigned int)get_win32_prot( get_page_vprot( base ), view->protect ) );
 
         SERVER_START_REQ( map_builtin_view )
         {
