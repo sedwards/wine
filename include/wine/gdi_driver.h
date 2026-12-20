@@ -359,6 +359,9 @@ struct gdi_monitor
     BOOL hdr_enabled;
 };
 
+/* Internal add_source flag: the backend owns the virtual display mode. */
+#define WINE_DISPLAY_DEVICE_FIXED_VIRTUAL 0x80000000u
+
 struct gdi_device_manager
 {
     void (*add_gpu)( const char *name, const struct pci_id *pci_id, const GUID *vulkan_uuid, void *param );

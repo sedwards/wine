@@ -1056,6 +1056,7 @@ struct device_manager_ctx
     struct list vulkan_gpus;
     struct list opengl_gpus;
     BOOL has_primary;
+    BOOL fixed_virtual_source;
     /* for the virtual desktop settings */
     BOOL is_primary;
     DEVMODEW primary;
@@ -1898,9 +1899,13 @@ static void add_source( const char *name, UINT state_flags, UINT dpi, void *para
     assert( !list_empty( &gpus ) );
     gpu = LIST_ENTRY( list_tail( &gpus ), struct gpu, entry );
 
-    /* in virtual desktop mode, report all physical sources as detached */
+    /* A remote backend may already supply its own complete virtual
+     * display. Do not detach it or synthesize a second monitor. */
+    ctx->fixed_virtual_source = !!(state_flags & WINE_DISPLAY_DEVICE_FIXED_VIRTUAL);
+    state_flags &= ~WINE_DISPLAY_DEVICE_FIXED_VIRTUAL;
     is_primary = !!(state_flags & DISPLAY_DEVICE_PRIMARY_DEVICE);
-    if (is_virtual_desktop()) state_flags &= ~(DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE);
+    if (is_virtual_desktop() && !ctx->fixed_virtual_source)
+        state_flags &= ~(DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE);
 
     if (!(source = calloc( 1, sizeof(*source) ))) return;
     source->refcount = 1;
@@ -2229,7 +2234,7 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
     detached.dmPelsHeight = 0;
     if (!(source->state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) current = &detached;
 
-    if (modes_count > 1 || current == &detached)
+    if (ctx->fixed_virtual_source || modes_count > 1 || current == &detached)
     {
         reg_delete_value( source->key, physicalW );
         virtual_modes = NULL;
@@ -2249,7 +2254,7 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
         }
     }
 
-    if (current == &detached || !read_source_mode( source->key, ENUM_REGISTRY_SETTINGS, &dummy ))
+    if (ctx->fixed_virtual_source || current == &detached || !read_source_mode( source->key, ENUM_REGISTRY_SETTINGS, &dummy ))
         write_source_mode( source->key, ENUM_REGISTRY_SETTINGS, current );
     write_source_mode( source->key, ENUM_CURRENT_SETTINGS, current );
 
@@ -2860,7 +2865,7 @@ static UINT update_display_devices( struct device_manager_ctx *ctx )
 
     if (!(status = user_driver->pUpdateDisplayDevices( &device_manager, ctx )))
     {
-        if (ctx->source_count && is_virtual_desktop()) return add_virtual_source( ctx );
+        if (ctx->source_count && !ctx->fixed_virtual_source && is_virtual_desktop()) return add_virtual_source( ctx );
         return status;
     }
 

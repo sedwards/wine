@@ -17,6 +17,7 @@
 #endif
 
 #include "config.h"
+#include <stdlib.h>
 #include "ntstatus.h"
 #include "rdpdrv.h"
 
@@ -25,6 +26,17 @@ WINE_DEFAULT_DEBUG_CHANNEL(rdpdrv);
 static pthread_mutex_t display_mutex = PTHREAD_MUTEX_INITIALIZER;
 static UINT display_width = 1024, display_height = 768;
 static BOOL desktop_creator;
+
+static UINT rdp_refresh_rate(void)
+{
+    const char *value = getenv("WINE_RDP_FPS");
+    char *end;
+    unsigned long fps;
+
+    if (value && *value && (fps = strtoul(value, &end, 10)) >= 15 && fps <= 240 && !*end)
+        return fps;
+    return 60;
+}
 
 BOOL rdp_create_desktop(const WCHAR *name, UINT width, UINT height)
 {
@@ -83,14 +95,14 @@ UINT rdp_update_display_devices(const struct gdi_device_manager *manager, void *
     mode.dmFields = DM_DISPLAYORIENTATION | DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT |
                     DM_DISPLAYFLAGS | DM_DISPLAYFREQUENCY | DM_POSITION;
     mode.dmBitsPerPel = 32;
-    mode.dmDisplayFrequency = 60;
+    mode.dmDisplayFrequency = rdp_refresh_rate();
     monitor.rc_monitor.right = mode.dmPelsWidth;
     monitor.rc_monitor.bottom = mode.dmPelsHeight;
     monitor.rc_work = monitor.rc_monitor;
 
     manager->add_gpu(NULL, &pci_id, NULL, param);
-    manager->add_source("RDP", DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE,
-                        96, param);
+    manager->add_source("RDP", DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE |
+                        DISPLAY_DEVICE_REMOTE | WINE_DISPLAY_DEVICE_FIXED_VIRTUAL, 96, param);
     manager->add_monitor(&monitor, param);
     manager->add_modes(&mode, 1, &mode, param);
     return STATUS_SUCCESS;
