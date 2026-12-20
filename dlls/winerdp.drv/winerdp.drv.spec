@@ -2,3 +2,4 @@
 @ stdcall RdpDesktopTick()
 @ stdcall RdpDesktopStop()
 @ stdcall RdpDesktopBackground(ptr long long)
+@ stdcall RdpDesktopControl(long)

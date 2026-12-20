@@ -11,6 +11,7 @@ SOURCES = \
 	display.c \
 	dllmain.c \
 	framebuffer.c \
+	rdp_input.c \
 	ipc.c \
 	rdp_transport.c \
 	rdpdrv_main.c \

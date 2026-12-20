@@ -40,7 +40,7 @@ static NTSTATUS rdpdrv_unix_probe(void *args)
     if (!rdp_transport_probe()) return STATUS_NO_MEMORY;
 
     __wine_set_user_driver(&rdpdrv_funcs, WINE_GDI_DRIVER_VERSION);
-    TRACE("RDP software surface driver registered; transport remains disabled\n");
+    TRACE("RDP software surface driver registered\n");
     return STATUS_SUCCESS;
 }
 
@@ -51,6 +51,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     rdp_desktop_tick,
     rdp_desktop_stop,
     rdp_desktop_background,
+    rdp_desktop_control,
 };
 
 C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == rdpdrv_unix_func_count);
@@ -64,6 +65,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     rdp_desktop_tick,
     rdp_desktop_stop,
     rdp_desktop_background,
+    rdp_desktop_control,
 };
 
 C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == rdpdrv_unix_func_count);

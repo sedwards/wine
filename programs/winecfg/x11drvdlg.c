@@ -86,6 +86,7 @@ static void update_gui_for_desktop_mode(HWND dialog)
         enable(IDC_DESKTOP_HEIGHT);
         enable(IDC_DESKTOP_SIZE);
         enable(IDC_DESKTOP_BY);
+        enable(IDC_ENABLE_RDP_DESKTOP);
     }
     else
     {
@@ -94,8 +95,14 @@ static void update_gui_for_desktop_mode(HWND dialog)
 	disable(IDC_DESKTOP_HEIGHT);
 	disable(IDC_DESKTOP_SIZE);
 	disable(IDC_DESKTOP_BY);
+        disable(IDC_ENABLE_RDP_DESKTOP);
     }
 
+    buf = get_reg_key(config_key, L"Explorer\\DesktopDrivers", desktop_name, NULL);
+    CheckDlgButton(dialog, IDC_ENABLE_RDP_DESKTOP,
+                   IsDlgButtonChecked(dialog, IDC_ENABLE_DESKTOP) == BST_CHECKED &&
+                   buf && !wcsicmp(buf, L"rdp") ? BST_CHECKED : BST_UNCHECKED);
+    free(buf);
     updating_ui = FALSE;
 }
 
@@ -128,7 +135,10 @@ static void init_dialog(HWND dialog)
     if ((enable_desktop = can_enable_desktop()))
         update_gui_for_desktop_mode(dialog);
     else
+    {
         disable(IDC_ENABLE_DESKTOP);
+        disable(IDC_ENABLE_RDP_DESKTOP);
+    }
 
     updating_ui = TRUE;
 
@@ -194,9 +204,19 @@ static void on_enable_desktop_clicked(HWND dialog) {
         set_from_desktop_edits(dialog);
     } else {
         set_reg_key(config_key, keypath(L"Explorer"), L"Desktop", NULL);
+        set_reg_key(config_key, L"Explorer\\DesktopDrivers", current_app ? current_app : L"Default", NULL);
     }
     
     update_gui_for_desktop_mode(dialog);
+}
+
+static void on_enable_rdp_clicked(HWND dialog)
+{
+    const WCHAR *desktop_name = current_app ? current_app : L"Default";
+
+    if (IsDlgButtonChecked(dialog, IDC_ENABLE_DESKTOP) != BST_CHECKED) return;
+    set_reg_key(config_key, L"Explorer\\DesktopDrivers", desktop_name,
+                IsDlgButtonChecked(dialog, IDC_ENABLE_RDP_DESKTOP) == BST_CHECKED ? L"rdp" : NULL);
 }
 
 static void on_enable_managed_clicked(HWND dialog) {
@@ -379,6 +399,7 @@ GraphDlgProc(HWND hDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)
 		    SendMessageW(GetParent(hDlg), PSM_CHANGED, 0, 0);
 		    switch(LOWORD(wParam)) {
 			case IDC_ENABLE_DESKTOP: on_enable_desktop_clicked(hDlg); break;
+                        case IDC_ENABLE_RDP_DESKTOP: on_enable_rdp_clicked(hDlg); break;
                         case IDC_ENABLE_MANAGED: on_enable_managed_clicked(hDlg); break;
                         case IDC_ENABLE_DECORATED: on_enable_decorated_clicked(hDlg); break;
 			case IDC_FULLSCREEN_GRAB:  on_fullscreen_grab_clicked(hDlg); break;

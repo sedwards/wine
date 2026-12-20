@@ -143,7 +143,8 @@ static BOOL queue_input(rdpInput *input, uint16_t kind, uint16_t flags, uint16_t
     struct rdp_input_event event = {kind, flags, code, x, y};
     BOOL ret = TRUE;
 
-    if (!ctx->active || !peer->authenticated) return FALSE;
+    /* Synchronization PDUs may precede activation; never inject those. */
+    if (!ctx->active || !peer->authenticated) return TRUE;
     pthread_mutex_lock(&t->mutex);
     if (t->count == INPUT_LIMIT || t->stopping)
     {
@@ -431,7 +432,6 @@ done:
     t->reset = 1;
     pthread_mutex_unlock(&t->mutex);
     shutdown(interrupt_fd, SHUT_RDWR);
-    close(interrupt_fd);
     if (peer)
     {
         if (context_created)
@@ -445,12 +445,14 @@ done:
          * fd; shutdown above ensures no connection remains open. */
         else
         {
-            struct stat st;
-            if (!fstat(fd, &st) && S_ISSOCK(st.st_mode)) close(fd);
+            struct stat st, original;
+            if (!fstat(fd, &st) && !fstat(interrupt_fd, &original) &&
+                st.st_dev == original.st_dev && st.st_ino == original.st_ino) close(fd);
         }
 #endif
         freerdp_peer_free(peer);
     }
+    close(interrupt_fd);
     rdp_fb_destroy(&snapshot);
     rdp_fb_destroy(&sent);
 }
@@ -525,6 +527,10 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(value);
+    {
+        int reuse = 1;
+        setsockopt(t->listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    }
     if (bind(t->listen_fd, (struct sockaddr *)&addr, sizeof(addr)) ||
         listen(t->listen_fd, 1)) goto failed_wsa;
     t->alive = 1;

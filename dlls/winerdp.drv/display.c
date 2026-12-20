@@ -24,6 +24,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(rdpdrv);
 
 static pthread_mutex_t display_mutex = PTHREAD_MUTEX_INITIALIZER;
 static UINT display_width = 1024, display_height = 768;
+static BOOL desktop_creator;
 
 BOOL rdp_create_desktop(const WCHAR *name, UINT width, UINT height)
 {
@@ -36,6 +37,7 @@ BOOL rdp_create_desktop(const WCHAR *name, UINT width, UINT height)
     pthread_mutex_lock(&display_mutex);
     display_width = width;
     display_height = height;
+    desktop_creator = TRUE;
     pthread_mutex_unlock(&display_mutex);
     TRACE("RDP desktop %s %ux%u\n", debugstr_w(name), width, height);
     return TRUE;
@@ -46,17 +48,30 @@ UINT rdp_update_display_devices(const struct gdi_device_manager *manager, void *
     struct pci_id pci_id = {0};
     struct gdi_monitor monitor = {0};
     DEVMODEW mode = {.dmSize = sizeof(mode)};
+    BOOL creator;
 
     pthread_mutex_lock(&display_mutex);
     mode.dmPelsWidth = display_width;
     mode.dmPelsHeight = display_height;
+    creator = desktop_creator;
     pthread_mutex_unlock(&display_mutex);
 
     /* Explorer publishes its fixed mode before starting child processes.
      * The creating process already knows the dimensions from CreateDesktop. */
+    if (!creator)
     {
-        HWND desktop = NtUserGetDesktopWindow();
-        DWORD size = desktop ? HandleToULong(NtUserGetProp(desktop, L"__wine_rdp_size")) : 0;
+        HWND desktop = NULL;
+        DWORD size;
+
+        /* Do not call GetDesktopWindow here: it can start Explorer while
+         * win32u holds its display initialization lock. */
+        SERVER_START_REQ(get_desktop_window)
+        {
+            req->force = FALSE;
+            if (!wine_server_call(req)) desktop = wine_server_ptr_handle(reply->top_window);
+        }
+        SERVER_END_REQ;
+        size = desktop ? HandleToULong(NtUserGetProp(desktop, L"__wine_rdp_size")) : 0;
         if (rdp_fb_size(LOWORD(size), HIWORD(size)))
         {
             mode.dmPelsWidth = LOWORD(size);

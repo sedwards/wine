@@ -39,7 +39,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void *reserved)
         return FALSE;
     }
 
-    /* Explicitly selected experimental software backend; no listener yet. */
+    /* Only the Explorer owner starts a listener; never start one in DllMain. */
     return TRUE;
 }
 
@@ -67,4 +67,11 @@ BOOL WINAPI RdpDesktopBackground(const void *bits, UINT width, UINT height)
 {
     struct rdp_background_params params = {(UINT_PTR)bits, width, height};
     return !WINE_UNIX_CALL(rdpdrv_unix_func_desktop_background, &params);
+}
+
+UINT WINAPI RdpDesktopControl(UINT operation)
+{
+    struct rdp_desktop_control_params params = {operation, 0};
+    if (WINE_UNIX_CALL(rdpdrv_unix_func_desktop_control, &params)) return 0;
+    return params.result;
 }

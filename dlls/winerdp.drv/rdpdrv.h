@@ -18,6 +18,7 @@
 #include "wine/gdi_driver.h"
 #include "framebuffer.h"
 #include "ipc.h"
+#include "rdp_transport.h"
 
 BOOL rdp_create_desktop(const WCHAR *name, UINT width, UINT height);
 UINT rdp_update_display_devices(const struct gdi_device_manager *manager, void *param);
@@ -34,6 +35,9 @@ NTSTATUS rdp_desktop_start(void *args);
 NTSTATUS rdp_desktop_tick(void *args);
 NTSTATUS rdp_desktop_stop(void *args);
 NTSTATUS rdp_desktop_background(void *args);
+NTSTATUS rdp_desktop_control(void *args);
+void rdp_dispatch_input(const struct rdp_input_event *event, UINT width, UINT height);
+void rdp_release_input(void);
 BOOL rdp_get_session_path(char path[RDP_IPC_PATH_MAX]);
 const struct rdp_framebuffer *rdp_desktop_get_frame(void);
 

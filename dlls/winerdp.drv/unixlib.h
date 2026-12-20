@@ -34,6 +34,11 @@ struct rdp_background_params
     UINT width, height;
 };
 
+struct rdp_desktop_control_params
+{
+    UINT operation, result;
+};
+
 enum rdpdrv_unix_func
 {
     rdpdrv_unix_func_probe,
@@ -41,6 +46,7 @@ enum rdpdrv_unix_func
     rdpdrv_unix_func_desktop_tick,
     rdpdrv_unix_func_desktop_stop,
     rdpdrv_unix_func_desktop_background,
+    rdpdrv_unix_func_desktop_control,
     rdpdrv_unix_func_count,
 };
 

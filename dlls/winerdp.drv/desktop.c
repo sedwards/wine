@@ -28,12 +28,14 @@
 #include "ntstatus.h"
 #include "unixlib.h"
 #include "compositor.h"
+#include "wine/rdp_driver.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(rdpdrv);
 
 /* Only the Explorer desktop thread calls the owner entry points. */
 static struct rdp_compositor compositor;
 static BOOL running;
+static struct rdp_transport *transport;
 
 /* Explicit debug opt-in. Create only a new private file, never overwrite.
  * A sequence of numbered files makes it possible to inspect actual frames. */
@@ -93,6 +95,13 @@ NTSTATUS rdp_desktop_start(void *args)
         return STATUS_INVALID_PARAMETER;
     if (!rdp_compositor_start(&compositor, ULongToHandle(params->hwnd), params->width, params->height))
         return STATUS_UNSUCCESSFUL;
+    if (rdp_transport_requested() && !(transport = rdp_transport_start(params->width, params->height)))
+    {
+        ERR("RDP listener configuration/start failed; check certificate, key, SAM, user and port\n");
+        rdp_compositor_stop(&compositor);
+        return STATUS_UNSUCCESSFUL;
+    }
+    if (transport) TRACE("NLA RDP listener on 127.0.0.1:%u\n", rdp_transport_port(transport));
     strcpy(params->path, compositor.ipc.path);
     running = TRUE;
     TRACE("desktop compositor ready %ux%u\n", params->width, params->height);
@@ -101,8 +110,15 @@ NTSTATUS rdp_desktop_start(void *args)
 
 NTSTATUS rdp_desktop_tick(void *args)
 {
+    struct rdp_input_event event;
+    unsigned int i;
+
     if (!running) return STATUS_UNSUCCESSFUL;
+    for (i = 0; i < 512 && rdp_transport_next_input(transport, &event); ++i)
+        rdp_dispatch_input(&event, compositor.frame.width, compositor.frame.height);
     if (rdp_compositor_tick(&compositor)) dump_frame(&compositor.frame);
+    /* Retry publication even on unchanged ticks if the worker held the lock. */
+    rdp_transport_publish(transport, &compositor.frame);
     return STATUS_SUCCESS;
 }
 
@@ -120,8 +136,53 @@ NTSTATUS rdp_desktop_background(void *args)
 
 NTSTATUS rdp_desktop_stop(void *args)
 {
-    if (running) rdp_compositor_stop(&compositor);
+    rdp_transport_stop(transport);
+    transport = NULL;
+    if (running)
+    {
+        rdp_release_input();
+        rdp_compositor_stop(&compositor);
+    }
     running = FALSE;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS rdp_desktop_control(void *args)
+{
+    struct rdp_desktop_control_params *params = args;
+
+    params->result = 0;
+    if (!running) return STATUS_UNSUCCESSFUL;
+    switch (params->operation)
+    {
+    case WINE_RDP_CTL_STATUS:
+        params->result = rdp_transport_port(transport);
+        break;
+    case WINE_RDP_CTL_START:
+        if (!rdp_transport_port(transport))
+        {
+            rdp_transport_stop(transport);
+            transport = NULL;
+            rdp_release_input();
+            transport = rdp_transport_start(compositor.frame.width, compositor.frame.height);
+            if (!transport) return STATUS_UNSUCCESSFUL;
+        }
+        rdp_transport_publish(transport, &compositor.frame);
+        params->result = rdp_transport_port(transport);
+        break;
+    case WINE_RDP_CTL_STOP:
+        rdp_transport_stop(transport);
+        transport = NULL;
+        rdp_release_input();
+        params->result = 1;
+        break;
+    case WINE_RDP_CTL_DISCONNECT:
+        rdp_transport_disconnect(transport);
+        params->result = !!transport;
+        break;
+    default:
+        return STATUS_INVALID_PARAMETER;
+    }
     return STATUS_SUCCESS;
 }
 

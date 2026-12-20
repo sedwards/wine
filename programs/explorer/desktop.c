@@ -32,6 +32,7 @@
 #include "exdisp.h"
 
 #include "wine/debug.h"
+#include "wine/rdp_driver.h"
 #include "explorer_private.h"
 #include "resource.h"
 
@@ -789,6 +790,7 @@ static DWORD WINAPI display_settings_restorer_thread( void *param )
 
 static WNDPROC desktop_orig_wndproc;
 static BOOL rdp_background_dirty;
+static UINT (WINAPI *rdp_desktop_control)(UINT);
 static void update_rdp_background(void);
 
 /* window procedure for the desktop window */
@@ -806,6 +808,11 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
             return 0;
         }
         break;
+
+    case WINE_RDP_CONTROL_MESSAGE:
+        if (rdp_desktop_control && wp <= WINE_RDP_CTL_DISCONNECT && !lp)
+            return rdp_desktop_control( wp );
+        return 0;
 
     case WM_CLOSE:
         PostQuitMessage(0);
@@ -1250,6 +1257,7 @@ static void stop_rdp_desktop( HWND hwnd )
     if (rdp_timer) KillTimer( hwnd, rdp_timer );
     RemovePropW( hwnd, L"__wine_rdp_size" );
     rdp_desktop_background = NULL;
+    rdp_desktop_control = NULL;
     rdp_timer = 0;
     if (rdp_session_atom)
     {
@@ -1271,7 +1279,9 @@ static BOOL start_rdp_desktop( HMODULE module, HWND hwnd, UINT width, UINT heigh
     rdp_desktop_tick = (void *)GetProcAddress( module, "RdpDesktopTick" );
     rdp_desktop_stop = (void *)GetProcAddress( module, "RdpDesktopStop" );
     rdp_desktop_background = (void *)GetProcAddress( module, "RdpDesktopBackground" );
-    if (!start || !rdp_desktop_tick || !rdp_desktop_stop || !rdp_desktop_background) return FALSE;
+    rdp_desktop_control = (void *)GetProcAddress( module, "RdpDesktopControl" );
+    if (!start || !rdp_desktop_tick || !rdp_desktop_stop || !rdp_desktop_background ||
+        !rdp_desktop_control) return FALSE;
     if (!start( hwnd, width, height, path )) return FALSE;
     if (!(rdp_session_atom = GlobalAddAtomW( path )) ||
         !SetPropW( hwnd, rdp_session_prop, ULongToHandle( rdp_session_atom )) ||
@@ -1338,6 +1348,17 @@ void manage_desktop( WCHAR *arg )
     enable_launchers = get_default_enable_launchers();
     show_systray = get_default_show_systray( name );
     no_tray_items = get_no_tray_items_display();
+
+    /* Explicit command-line driver wins. The RDP preference belongs to
+     * this named virtual desktop, not to the global graphics-driver list. */
+    if (!driver && name && width && height)
+    {
+        WCHAR value[16];
+        DWORD size = sizeof(value);
+        if (!RegGetValueW( HKEY_CURRENT_USER, L"Software\\Wine\\Explorer\\DesktopDrivers",
+                           name, RRF_RT_REG_SZ, NULL, value, &size ) && !wcsicmp( value, L"rdp" ))
+            driver = L"rdp";
+    }
 
     UuidCreate( &guid );
     TRACE( "display guid %s\n", debugstr_guid(&guid) );
