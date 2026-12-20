@@ -2467,6 +2467,7 @@ enum message_type
 @END
 #define SEND_HWMSG_INJECTED    0x01  /* message is injected from application */
 #define SEND_HWMSG_RAWINPUT    0x02  /* don't generate WM_INPUT x / y updates */
+#define SEND_HWMSG_DESKTOP     0x04  /* desktop owner supplies native input for its desktop */
 
 
 /* Get a message from the current queue */

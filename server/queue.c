@@ -3228,9 +3228,41 @@ DECL_HANDLER(send_hardware_message)
     struct msg_queue *sender = req->flags & SEND_HWMSG_INJECTED ? get_current_queue() : NULL;
     bool rawinput = !!(req->flags & SEND_HWMSG_RAWINPUT);
     desktop_shm_t *desktop_shm;
+    user_handle_t win = req->win;
     int wait = 0;
 
-    if (!(desktop = get_hardware_input_desktop( req->win ))) return;
+    if (req->flags & SEND_HWMSG_DESKTOP)
+    {
+        struct thread *owner;
+        /* Only the desktop window's owning thread may select this route.
+         * Do not let an arbitrary application redirect native input. */
+        if (origin != IMO_HARDWARE || !win ||
+            (req->input.type != INPUT_MOUSE && req->input.type != INPUT_KEYBOARD) ||
+            !(owner = get_window_thread( win )))
+        {
+            set_error( STATUS_ACCESS_DENIED );
+            return;
+        }
+        if (owner != current)
+        {
+            release_object( owner );
+            set_error( STATUS_ACCESS_DENIED );
+            return;
+        }
+        release_object( owner );
+        if (!(desktop = get_thread_desktop( current, 0 ))) return;
+        if (!desktop->top_window || get_user_object( win, NTUSER_OBJ_WINDOW ) != desktop->top_window)
+        {
+            release_object( desktop );
+            set_error( STATUS_ACCESS_DENIED );
+            return;
+        }
+        /* Select the desktop explicitly, but leave routing to the usual
+         * focus, mouse capture and hit-testing code instead of targeting
+         * Explorer's desktop window for every event. */
+        win = 0;
+    }
+    else if (!(desktop = get_hardware_input_desktop( win ))) return;
     if ((origin == IMO_INJECTED && desktop != current->queue->input->desktop) ||
         !set_input_desktop( desktop->winstation, desktop ))
     {
@@ -3246,13 +3278,13 @@ DECL_HANDLER(send_hardware_message)
     switch (req->input.type)
     {
     case INPUT_MOUSE:
-        wait = queue_mouse_message( desktop, req->win, &req->input, origin, sender, rawinput );
+        wait = queue_mouse_message( desktop, win, &req->input, origin, sender, rawinput );
         break;
     case INPUT_KEYBOARD:
-        wait = queue_keyboard_message( desktop, req->win, &req->input, origin, sender, 0 );
+        wait = queue_keyboard_message( desktop, win, &req->input, origin, sender, 0 );
         break;
     case INPUT_HARDWARE:
-        queue_custom_hardware_message( desktop, req->win, origin, &req->input );
+        queue_custom_hardware_message( desktop, win, origin, &req->input );
         break;
     default:
         set_error( STATUS_INVALID_PARAMETER );

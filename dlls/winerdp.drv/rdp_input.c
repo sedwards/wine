@@ -20,6 +20,7 @@
 
 #include <string.h>
 
+#include "ntstatus.h"
 #include "rdpdrv.h"
 #include "rdp_transport.h"
 
@@ -46,8 +47,16 @@ static unsigned int buttons;
 
 static BOOL inject(INPUT *input)
 {
-    if (NtUserSendInput(1, input, sizeof(*input)) == 1) return TRUE;
-    WARN("Wine rejected RDP input event type %u\n", input->type);
+    HWND desktop = NtUserGetDesktopWindow();
+    NTSTATUS status;
+
+    /* The Unix user-driver entry point returns an NTSTATUS despite the
+     * legacy BOOL inline wrapper. Force immediate mouse delivery. */
+    if (input->type == INPUT_MOUSE) input->mi.dwFlags |= MOUSEEVENTF_MOVE_NOCOALESCE;
+    status = NtUserSendHardwareInput(desktop, SEND_HWMSG_DESKTOP, input, 0);
+    if (status == STATUS_SUCCESS) return TRUE;
+    WARN("Wine rejected RDP input event type %u, desktop %p, status %#lx\n",
+         input->type, desktop, status);
     return FALSE;
 }
 
@@ -136,9 +145,11 @@ static void rdp_mouse_event(const struct rdp_input_event *event, UINT width, UIN
     if (!width || !height) return;
     x = min(event->x, width - 1);
     y = min(event->y, height - 1);
-    input.mi.dx = ((uint64_t)x * 65536 + width - 1) / width;
-    input.mi.dy = ((uint64_t)y * 65536 + height - 1) / height;
-    input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    /* Native driver input uses raw desktop pixels, not the normalized
+     * coordinates expected by the application's SendInput API. */
+    input.mi.dx = x;
+    input.mi.dy = y;
+    input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
     if (!inject(&input)) return;
     if (event->kind == RDP_INPUT_EXT_MOUSE)
     {
