@@ -165,6 +165,10 @@ struct swapchain
     VkFence capture_fence;
     void *capture_bits;
     BOOL capture_unsafe;
+    BOOL capture_async, capture_pending, capture_disabled;
+    /* Present waits on a semaphore associated with the acquired image,
+     * not the staging slot. Reacquisition makes reuse safe. */
+    VkSemaphore capture_present[64];
 };
 
 static struct swapchain *swapchain_from_handle( VkSwapchainKHR handle )
@@ -1978,6 +1982,7 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
         create_info_host.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         swapchain->readback = !pthread_mutex_init( &swapchain->capture_mutex, NULL );
         swapchain->readback_extent = create_info_host.imageExtent;
+        swapchain->capture_async = getenv( "WINE_RDP_ASYNC_VK" ) && !strcmp( getenv( "WINE_RDP_ASYNC_VK" ), "1" );
     }
 
     if ((res = device->p_vkCreateSwapchainKHR( device->host.device, &create_info_host, NULL, &host_swapchain )))
@@ -2026,6 +2031,20 @@ static void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR
 
     if (swapchain->readback)
     {
+        /* Application teardown must already synchronize swapchain use.
+         * Our extra transfer and present waits must also be retired. */
+        if (swapchain->capture_async)
+        {
+            VkResult idle = device->p_vkDeviceWaitIdle( device->host.device );
+            if (idle && idle != VK_ERROR_DEVICE_LOST) swapchain->capture_unsafe = TRUE;
+            else
+            {
+                swapchain->capture_unsafe = FALSE;
+                for (unsigned int i = 0; i < ARRAY_SIZE(swapchain->capture_present); ++i)
+                    if (swapchain->capture_present[i])
+                        device->p_vkDestroySemaphore( device->host.device, swapchain->capture_present[i], NULL );
+            }
+        }
         destroy_capture_resources( device, swapchain );
         pthread_mutex_destroy( &swapchain->capture_mutex );
     }
@@ -2095,7 +2114,7 @@ static VkResult win32u_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchai
  * those waits. Unsupported configurations retain ordinary presentation.
  * This synchronous fallback intentionally does not promise gaming FPS. */
 static VkResult capture_swapchain_frame( struct vulkan_queue *queue, struct swapchain *swapchain,
-                                        VkPresentInfoKHR *present_info )
+                                        VkPresentInfoKHR *present_info, VkSemaphore *capture_wait )
 {
     struct vulkan_device *device = queue->device;
     struct vulkan_physical_device *physical = device->physical_device;
@@ -2114,6 +2133,7 @@ static VkResult capture_swapchain_frame( struct vulkan_queue *queue, struct swap
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkSemaphoreCreateInfo semaphore_info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     VkImageMemoryBarrier image_barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
@@ -2135,8 +2155,9 @@ static VkResult capture_swapchain_frame( struct vulkan_queue *queue, struct swap
     void *bits = NULL;
     uint32_t count = ARRAY_SIZE(images), family_count = 0, i;
     VkResult res = VK_SUCCESS, submit_result;
+    BOOL async = FALSE;
 
-    if (!swapchain->readback || present_info->pNext || present_info->swapchainCount != 1 ||
+    if (!swapchain->readback || swapchain->capture_disabled || present_info->pNext || present_info->swapchainCount != 1 ||
         present_info->waitSemaphoreCount > ARRAY_SIZE(stages) || queue->info.flags ||
         !extent.width || !extent.height || extent.width > 8192 || extent.height > 8192 ||
         extent.height > 64u * 1024 * 1024 / 4 / extent.width) return VK_SUCCESS;
@@ -2150,6 +2171,26 @@ static VkResult capture_swapchain_frame( struct vulkan_queue *queue, struct swap
     {
         pthread_mutex_unlock( &swapchain->capture_mutex );
         return VK_ERROR_DEVICE_LOST;
+    }
+    if (swapchain->capture_pending)
+    {
+        res = device->p_vkGetFenceStatus( host, swapchain->capture_fence );
+        if (res == VK_NOT_READY)
+        {
+            /* Keep rendering and present this image normally. Do not
+             * block or overwrite the staging buffer still in use. */
+            pthread_mutex_unlock( &swapchain->capture_mutex );
+            return VK_SUCCESS;
+        }
+        if (res)
+        {
+            swapchain->capture_unsafe = TRUE;
+            pthread_mutex_unlock( &swapchain->capture_mutex );
+            return res;
+        }
+        client_surface_readback( swapchain->surface->client, swapchain->capture_bits,
+                                 extent.width, extent.height, FALSE );
+        swapchain->capture_pending = FALSE;
     }
     if (swapchain->capture_pool)
     {
@@ -2196,6 +2237,19 @@ static VkResult capture_swapchain_frame( struct vulkan_queue *queue, struct swap
 record:
     if (device->p_vkGetSwapchainImagesKHR( host, swapchain->obj.host.swapchain, &count, images ) ||
         present_info->pImageIndices[0] >= count || device->p_vkBeginCommandBuffer( command, &begin )) goto done;
+    /* First successful capture is synchronous. Later presents can use
+     * a per-image semaphore and a single nonblocking staging slot. */
+    if (swapchain->capture_async && swapchain->capture_pool)
+    {
+        VkSemaphore *sem = &swapchain->capture_present[present_info->pImageIndices[0]];
+        if (*sem || !device->p_vkCreateSemaphore( host, &semaphore_info, NULL, sem ))
+        {
+            *capture_wait = *sem;
+            submit.signalSemaphoreCount = 1;
+            submit.pSignalSemaphores = capture_wait;
+            async = TRUE;
+        }
+    }
 
     image_barrier.image = images[present_info->pImageIndices[0]];
     image_barrier.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
@@ -2229,9 +2283,17 @@ record:
         res = submit_result;
         goto done;
     }
-    /* From here the original wait semaphores have been consumed. */
-    present_info->waitSemaphoreCount = 0;
-    present_info->pWaitSemaphores = NULL;
+    /* From here the original wait semaphores have been consumed.
+     * Asynchronous present instead waits on the transfer submission.
+     * The caller's local capture_wait remains valid through vkQueuePresent. */
+    present_info->waitSemaphoreCount = async ? 1 : 0;
+    present_info->pWaitSemaphores = async ? capture_wait : NULL;
+    if (async)
+    {
+        swapchain->capture_pending = TRUE;
+        pthread_mutex_unlock( &swapchain->capture_mutex );
+        return VK_SUCCESS;
+    }
     res = device->p_vkWaitForFences( host, 1, &fence, VK_TRUE, UINT64_MAX );
     if (!res)
     {
@@ -2281,6 +2343,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
     VkSwapchainKHR swapchains_buffer[16], *swapchains = swapchains_buffer;
     struct vulkan_device *device = queue->device;
     const VkSwapchainKHR *client_swapchains;
+    VkSemaphore capture_wait = VK_NULL_HANDLE;
     VkResult res;
 
     TRACE( "queue %p, present_info %p\n", queue, present_info );
@@ -2314,7 +2377,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
 
     res = VK_SUCCESS;
     if (present_info->swapchainCount == 1)
-        res = capture_swapchain_frame( queue, swapchain_from_handle( client_swapchains[0] ), present_info );
+        res = capture_swapchain_frame( queue, swapchain_from_handle( client_swapchains[0] ), present_info, &capture_wait );
     if (!res) res = device->p_vkQueuePresentKHR( queue->host.queue, present_info );
     else if (present_info->pResults) present_info->pResults[0] = res;
 
@@ -2325,6 +2388,10 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
         struct surface *surface = swapchain->surface;
         RECT client_rect;
 
+        /* Failed host present may not have consumed our signal. Do not
+         * recycle any asynchronous present semaphore on this swapchain. */
+        if (capture_wait && swapchain_res < VK_SUCCESS)
+            swapchain->capture_disabled = TRUE;
         client_surface_present( surface->client );
 
         if (swapchain_res < VK_SUCCESS) continue;
