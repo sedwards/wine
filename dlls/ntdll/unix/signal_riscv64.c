@@ -2704,7 +2704,7 @@ static NTSTATUS riscv64_dwarf_virtual_unwind( CONTEXT *context, DISPATCHER_CONTE
     const struct dwarf_cie *cie;
     const unsigned char *ptr, *augmentation, *end;
     struct frame_info info;
-    struct frame_state saved_states[MAX_SAVED_STATES];
+    struct frame_state *saved_states;
     CONTEXT next = *context;
     ULONG_PTR length, code_end, old_pc = context->Pc, old_sp = context->Gpr.X[2];
     ULONG_PTR control_pc = old_pc - !!(context->ContextFlags & CONTEXT_UNWOUND_TO_CALL);
@@ -2712,7 +2712,6 @@ static NTSTATUS riscv64_dwarf_virtual_unwind( CONTEXT *context, DISPATCHER_CONTE
     int has_z = 0, signal_frame = 0;
 
     memset( &info, 0, sizeof(info) );
-    info.state_stack = saved_states;
     info.signal_frame = !(context->ContextFlags & CONTEXT_UNWOUND_TO_CALL);
     info.ip = (ULONG_PTR)bases->func;
     cie = (const struct dwarf_cie *)((const char *)&fde->cie_offset - fde->cie_offset);
@@ -2757,12 +2756,20 @@ static NTSTATUS riscv64_dwarf_virtual_unwind( CONTEXT *context, DISPATCHER_CONTE
     }
     if (end) ptr = end;
     end = (const unsigned char *)(&cie->length + 1) + cie->length;
+    /* Keep the large DWARF remember-state stack off the exception stack. */
+    if (!(saved_states = malloc( MAX_SAVED_STATES * sizeof(*saved_states) )))
+        return STATUS_NO_MEMORY;
+    info.state_stack = saved_states;
     execute_cfa_instructions( ptr, end, control_pc, &info, bases );
 
     ptr = (const unsigned char *)(fde + 1);
     info.ip = dwarf_get_ptr( &ptr, info.fde_encoding, bases );
     code_end = info.ip + dwarf_get_ptr( &ptr, info.fde_encoding & 0x0f, bases );
-    if (control_pc < info.ip || control_pc >= code_end) return STATUS_INVALID_DISPOSITION;
+    if (control_pc < info.ip || control_pc >= code_end)
+    {
+        free( saved_states );
+        return STATUS_INVALID_DISPOSITION;
+    }
     end = NULL;
     if (has_z)
     {
@@ -2784,6 +2791,7 @@ static NTSTATUS riscv64_dwarf_virtual_unwind( CONTEXT *context, DISPATCHER_CONTE
     TRACE( "RV64 DWARF FDE=[%p,%p) control=%p ra_rule=%u sp_rule=%u saved_ra=%p\n",
            (void *)(ULONG_PTR)info.ip, (void *)code_end, (void *)control_pc,
            info.state.rules[1], info.state.rules[2], (void *)(ULONG_PTR)context->Gpr.X[1] );
+    free( saved_states );
     apply_frame_state( &next, &info.state, bases );
     TRACE( "RV64 DWARF RESULT old_pc=%p old_sp=%p old_ra=%p new_ra=%p new_sp=%p ra_rule=%u\n",
            (void *)old_pc, (void *)old_sp, (void *)(ULONG_PTR)context->Gpr.X[1],
