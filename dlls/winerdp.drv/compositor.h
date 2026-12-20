@@ -18,6 +18,14 @@
 #include "rdpdrv.h"
 #include "shared_surface.h"
 
+struct rdp_scene_entry
+{
+    struct rdp_surface_message message;
+    struct rdp_shared_header header;
+    struct rdp_rect bounds;
+    unsigned int order;
+};
+
 struct rdp_compositor
 {
     HWND desktop;
@@ -25,6 +33,9 @@ struct rdp_compositor
     struct rdp_framebuffer frame, scratch, background;
     struct rdp_shared_surface surfaces[RDP_IPC_MAX_SURFACES];
     size_t mapped_bytes;
+    struct rdp_scene_entry scene[RDP_IPC_MAX_SURFACES];
+    uint64_t background_serial;
+    BOOL scene_valid;
 };
 
 int rdp_compositor_start(struct rdp_compositor *comp, HWND desktop, UINT width, UINT height);

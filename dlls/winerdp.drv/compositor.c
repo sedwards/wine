@@ -164,33 +164,81 @@ void rdp_compositor_stop(struct rdp_compositor *comp)
     comp->desktop = NULL;
 }
 
-/* Calculate exact changed bounds, including newly exposed pixels.
- * The desktop thread is the only reader/writer of these two images. */
-static int commit_frame(struct rdp_compositor *comp)
+static BOOL rect_empty(struct rdp_rect r)
+{
+    return r.left >= r.right || r.top >= r.bottom;
+}
+
+static void union_damage(struct rdp_rect *dst, struct rdp_rect r)
+{
+    if (rect_empty(r)) return;
+    if (rect_empty(*dst)) *dst = r;
+    else
+    {
+        dst->left = min(dst->left, r.left);
+        dst->top = min(dst->top, r.top);
+        dst->right = max(dst->right, r.right);
+        dst->bottom = max(dst->bottom, r.bottom);
+    }
+}
+
+static struct rdp_rect surface_bounds(const struct rdp_compositor *comp,
+                                      const struct rdp_shared_surface *surface,
+                                      const struct rdp_shared_header *header)
+{
+    struct rdp_rect r = {0};
+    int64_t right, bottom;
+
+    if (!header->visible || !header->initialized || header->destroyed) return r;
+    right = min((int64_t)header->rect.right, (int64_t)header->rect.left + surface->fb.width);
+    bottom = min((int64_t)header->rect.bottom, (int64_t)header->rect.top + surface->fb.height);
+    r.left = max(0, header->rect.left);
+    r.top = max(0, header->rect.top);
+    r.right = min(right, comp->frame.width);
+    r.bottom = min(bottom, comp->frame.height);
+    return r;
+}
+
+static BOOL same_header(const struct rdp_shared_header *a, const struct rdp_shared_header *b)
+{
+    return a->serial == b->serial && a->visible == b->visible &&
+           a->initialized == b->initialized && a->destroyed == b->destroyed &&
+           !memcmp(&a->rect, &b->rect, sizeof(a->rect));
+}
+
+static BOOL same_scene(const struct rdp_scene_entry *a, const struct rdp_scene_entry *b)
+{
+    return a->order == b->order && a->message.hwnd == b->message.hwnd &&
+           a->message.pid == b->message.pid && a->message.generation == b->message.generation &&
+           same_header(&a->header, &b->header);
+}
+
+/* Only the candidate region is initialized in scratch. Commit it by
+ * copying changed rows rather than swapping an incomplete image. */
+static int commit_frame(struct rdp_compositor *comp, struct rdp_rect region)
 {
     struct rdp_framebuffer *frame = &comp->frame, *scratch = &comp->scratch;
     struct rdp_rect changed = {frame->width, frame->height, 0, 0};
-    unsigned int x, y;
-    uint8_t *a, *b, *tmp;
+    int x, y;
+    uint8_t *a, *b;
+    size_t bytes = (region.right - region.left) * 4;
 
-    for (y = 0; y < frame->height; ++y)
+    for (y = region.top; y < region.bottom; ++y)
     {
         a = frame->pixels + y * frame->stride;
         b = scratch->pixels + y * scratch->stride;
-        if (!memcmp(a, b, frame->stride)) continue;
-        if (changed.top > (int)y) changed.top = y;
+        if (!memcmp(a + region.left * 4, b + region.left * 4, bytes)) continue;
+        changed.top = min(changed.top, y);
         changed.bottom = y + 1;
-        for (x = 0; x < frame->width; ++x)
+        for (x = region.left; x < region.right; ++x)
         {
             if (!memcmp(a + x * 4, b + x * 4, 4)) continue;
-            if (changed.left > (int)x) changed.left = x;
-            if (changed.right < (int)x + 1) changed.right = x + 1;
+            changed.left = min(changed.left, x);
+            changed.right = max(changed.right, x + 1);
         }
+        memcpy(a + region.left * 4, b + region.left * 4, bytes);
     }
-    if (changed.left >= changed.right) return 0;
-    tmp = frame->pixels;
-    frame->pixels = scratch->pixels;
-    scratch->pixels = tmp;
+    if (rect_empty(changed)) return 0;
     frame->damage = changed;
     ++frame->serial;
     TRACE("desktop frame %llu damage %d,%d-%d,%d\n", (unsigned long long)frame->serial,
@@ -200,42 +248,90 @@ static int commit_frame(struct rdp_compositor *comp)
 
 int rdp_compositor_tick(struct rdp_compositor *comp)
 {
+    struct rdp_scene_entry next[RDP_IPC_MAX_SURFACES] = {0};
+    unsigned int order[RDP_IPC_MAX_SURFACES], used = 0, i, slot;
     HWND windows[RDP_MAX_WINDOWS], hwnd;
     struct rdp_shared_surface *surface;
-    struct rdp_shared_header *header;
-    struct rdp_rect src;
+    struct rdp_rect region = {0}, clip, src;
     ULONG count;
     LONG style;
-    int64_t width, height;
+    int y;
+    size_t offset, bytes;
 
     prune_surfaces(comp);
     receive_surfaces(comp);
-    memcpy(comp->scratch.pixels, comp->background.pixels, comp->background.size);
-
-    /* Ask wineserver for the top-level sibling list, in top-to-bottom order.
-     * Its last slot is HWND_BOTTOM; composite in reverse order. */
     if (NtUserBuildHwndList(0, NULL, FALSE, TRUE, 0, RDP_MAX_WINDOWS, windows, &count) ||
         !count || count > RDP_MAX_WINDOWS) return 0;
+
+    /* Capture metadata in z-order without holding locks across Wine calls.
+     * Order is relative to visible registered surfaces, not unrelated HWNDs. */
     while (--count)
     {
         hwnd = windows[count - 1];
         if (!(surface = find_surface(comp, hwnd))) continue;
         style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
         if (!(style & WS_VISIBLE) || (style & WS_MINIMIZE)) continue;
-        /* Never call Wine while holding a shared surface lock. If a
-         * writer is busy, retain the previous complete desktop frame. */
+        slot = surface - comp->surfaces;
+        if (next[slot].order) continue;
         if (!rdp_shared_lock(surface, 0)) return 0;
-        header = surface->header;
-        width = (int64_t)header->rect.right - header->rect.left;
-        height = (int64_t)header->rect.bottom - header->rect.top;
-        if (header->visible && header->initialized && !header->destroyed && width > 0 && height > 0)
+        next[slot].message = surface->message;
+        next[slot].header = *surface->header;
+        next[slot].bounds = surface_bounds(comp, surface, surface->header);
+        rdp_shared_unlock(surface);
+        if (rect_empty(next[slot].bounds)) continue;
+        order[used++] = slot;
+        next[slot].order = used;
+    }
+
+    if (!comp->scene_valid || comp->background_serial != comp->background.serial)
+    {
+        region.right = comp->frame.width;
+        region.bottom = comp->frame.height;
+    }
+    else
+        for (i = 0; i < RDP_IPC_MAX_SURFACES; ++i)
         {
-            src.left = src.top = 0;
-            src.right = min(width, surface->fb.width);
-            src.bottom = min(height, surface->fb.height);
-            rdp_fb_blit(&comp->scratch, &surface->fb, src, header->rect.left, header->rect.top);
+            if (same_scene(&comp->scene[i], &next[i])) continue;
+            union_damage(&region, comp->scene[i].bounds);
+            union_damage(&region, next[i].bounds);
         }
+    if (rect_empty(region)) return 0;
+
+    bytes = (region.right - region.left) * 4;
+    for (y = region.top; y < region.bottom; ++y)
+    {
+        offset = (size_t)y * comp->frame.stride + region.left * 4;
+        memcpy(comp->scratch.pixels + offset, comp->background.pixels + offset, bytes);
+    }
+
+    /* Recompose every intersecting layer, not only the changed surface.
+     * Recheck its header under lock: if a producer changed since the
+     * snapshot, discard scratch and retry rather than commit stale damage. */
+    for (i = 0; i < used; ++i)
+    {
+        slot = order[i];
+        surface = &comp->surfaces[slot];
+        clip = next[slot].bounds;
+        clip.left = max(clip.left, region.left);
+        clip.top = max(clip.top, region.top);
+        clip.right = min(clip.right, region.right);
+        clip.bottom = min(clip.bottom, region.bottom);
+        if (rect_empty(clip)) continue;
+        if (!rdp_shared_lock(surface, 0)) return 0;
+        if (!same_header(surface->header, &next[slot].header))
+        {
+            rdp_shared_unlock(surface);
+            return 0;
+        }
+        src.left = clip.left - surface->header->rect.left;
+        src.top = clip.top - surface->header->rect.top;
+        src.right = clip.right - surface->header->rect.left;
+        src.bottom = clip.bottom - surface->header->rect.top;
+        rdp_fb_blit(&comp->scratch, &surface->fb, src, clip.left, clip.top);
         rdp_shared_unlock(surface);
     }
-    return commit_frame(comp);
+    memcpy(comp->scene, next, sizeof(next));
+    comp->background_serial = comp->background.serial;
+    comp->scene_valid = TRUE;
+    return commit_frame(comp, region);
 }
