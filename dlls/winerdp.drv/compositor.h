@@ -22,7 +22,7 @@ struct rdp_compositor
 {
     HWND desktop;
     struct rdp_ipc ipc;
-    struct rdp_framebuffer frame, scratch;
+    struct rdp_framebuffer frame, scratch, background;
     struct rdp_shared_surface surfaces[RDP_IPC_MAX_SURFACES];
     size_t mapped_bytes;
 };

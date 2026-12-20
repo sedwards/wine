@@ -788,6 +788,8 @@ static DWORD WINAPI display_settings_restorer_thread( void *param )
 }
 
 static WNDPROC desktop_orig_wndproc;
+static BOOL rdp_background_dirty;
+static void update_rdp_background(void);
 
 /* window procedure for the desktop window */
 static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPARAM lp )
@@ -822,6 +824,7 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
     case WM_SETTINGCHANGE:
         if (wp == SPI_SETDESKWALLPAPER)
             SystemParametersInfoW( SPI_SETDESKWALLPAPER, 0, NULL, FALSE );
+        rdp_background_dirty = TRUE;
         return 0;
 
     case WM_PARENTNOTIFY:
@@ -846,6 +849,7 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
                 draw_launchers( ps.hdc, ps.rcPaint );
             }
             EndPaint( hwnd, &ps );
+            rdp_background_dirty = TRUE;
         }
         return 0;
     }
@@ -1197,18 +1201,55 @@ static void set_shell_window( HWND hwnd )
 /* RDP is optional; keep its owner lifecycle outside the driver loader lock. */
 static void (WINAPI *rdp_desktop_tick)(void);
 static void (WINAPI *rdp_desktop_stop)(void);
+static BOOL (WINAPI *rdp_desktop_background)(const void *, UINT, UINT);
+static UINT rdp_width, rdp_height;
 static ATOM rdp_session_atom;
 static UINT_PTR rdp_timer;
 static const WCHAR rdp_session_prop[] = L"__wine_rdp_session";
 
+/* Render only Explorer's background into a DIB, not the screen DC:
+ * otherwise existing window pixels would be drawn twice. */
+static void update_rdp_background(void)
+{
+    BITMAPINFO info = {0};
+    RECT rect = {0, 0, rdp_width, rdp_height};
+    HBITMAP bitmap, old;
+    void *bits;
+    HDC dc;
+
+    if (!rdp_desktop_background || !rdp_background_dirty) return;
+    if (!(dc = CreateCompatibleDC( NULL ))) return;
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = rdp_width;
+    info.bmiHeader.biHeight = -(LONG)rdp_height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    if ((bitmap = CreateDIBSection( dc, &info, DIB_RGB_COLORS, &bits, NULL, 0 )))
+    {
+        old = SelectObject( dc, bitmap );
+        FillRect( dc, &rect, GetSysColorBrush( COLOR_DESKTOP ));
+        PaintDesktop( dc );
+        draw_launchers( dc, rect );
+        GdiFlush();
+        if (rdp_desktop_background( bits, rdp_width, rdp_height )) rdp_background_dirty = FALSE;
+        SelectObject( dc, old );
+        DeleteObject( bitmap );
+    }
+    DeleteDC( dc );
+}
+
 static void CALLBACK rdp_desktop_timer( HWND hwnd, UINT msg, UINT_PTR id, DWORD time )
 {
+    update_rdp_background();
     if (rdp_desktop_tick) rdp_desktop_tick();
 }
 
 static void stop_rdp_desktop( HWND hwnd )
 {
     if (rdp_timer) KillTimer( hwnd, rdp_timer );
+    RemovePropW( hwnd, L"__wine_rdp_size" );
+    rdp_desktop_background = NULL;
     rdp_timer = 0;
     if (rdp_session_atom)
     {
@@ -1229,15 +1270,20 @@ static BOOL start_rdp_desktop( HMODULE module, HWND hwnd, UINT width, UINT heigh
     start = (void *)GetProcAddress( module, "RdpDesktopStart" );
     rdp_desktop_tick = (void *)GetProcAddress( module, "RdpDesktopTick" );
     rdp_desktop_stop = (void *)GetProcAddress( module, "RdpDesktopStop" );
-    if (!start || !rdp_desktop_tick || !rdp_desktop_stop) return FALSE;
+    rdp_desktop_background = (void *)GetProcAddress( module, "RdpDesktopBackground" );
+    if (!start || !rdp_desktop_tick || !rdp_desktop_stop || !rdp_desktop_background) return FALSE;
     if (!start( hwnd, width, height, path )) return FALSE;
     if (!(rdp_session_atom = GlobalAddAtomW( path )) ||
         !SetPropW( hwnd, rdp_session_prop, ULongToHandle( rdp_session_atom )) ||
+        !SetPropW( hwnd, L"__wine_rdp_size", ULongToHandle( MAKELONG(width, height) )) ||
         !(rdp_timer = SetTimer( hwnd, 0x524450, 50, rdp_desktop_timer )))
     {
         stop_rdp_desktop( hwnd );
         return FALSE;
     }
+    rdp_width = width;
+    rdp_height = height;
+    rdp_background_dirty = TRUE;
     return TRUE;
 }
 
@@ -1248,7 +1294,7 @@ void manage_desktop( WCHAR *arg )
     GUID guid;
     MSG msg;
     HWND hwnd;
-    unsigned int width, height;
+    unsigned int width = 0, height = 0;
     WCHAR *cmdline = NULL, *driver = NULL;
     WCHAR *p = arg;
     const WCHAR *name = NULL;
@@ -1353,6 +1399,7 @@ void manage_desktop( WCHAR *arg )
 
         initialize_systray( using_root, enable_shell, show_systray, no_tray_items );
         if (!using_root && enable_launchers) initialize_launchers( hwnd );
+        if (rdp) update_rdp_background();
 
         if ((shell32 = LoadLibraryW( L"shell32.dll" )) &&
             (pShellDDEInit = (void *)GetProcAddress( shell32, (LPCSTR)188)))

@@ -27,12 +27,20 @@ struct rdp_desktop_start_params
     char path[RDP_IPC_PATH_MAX];
 };
 
+/* Pointer carried as a 64-bit integer for the identical WoW64 layout. */
+struct rdp_background_params
+{
+    UINT64 bits;
+    UINT width, height;
+};
+
 enum rdpdrv_unix_func
 {
     rdpdrv_unix_func_probe,
     rdpdrv_unix_func_desktop_start,
     rdpdrv_unix_func_desktop_tick,
     rdpdrv_unix_func_desktop_stop,
+    rdpdrv_unix_func_desktop_background,
     rdpdrv_unix_func_count,
 };
 

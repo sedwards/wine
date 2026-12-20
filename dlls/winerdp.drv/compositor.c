@@ -132,13 +132,15 @@ int rdp_compositor_start(struct rdp_compositor *comp, HWND desktop, UINT width, 
     comp->ipc.fd = -1;
     for (i = 0; i < RDP_IPC_MAX_SURFACES; ++i) rdp_shared_init(&comp->surfaces[i]);
     if (!rdp_fb_init(&comp->frame, width, height) ||
-        !rdp_fb_init(&comp->scratch, width, height) || !rdp_ipc_start(&comp->ipc))
+        !rdp_fb_init(&comp->scratch, width, height) ||
+        !rdp_fb_init(&comp->background, width, height) || !rdp_ipc_start(&comp->ipc))
     {
         rdp_compositor_stop(comp);
         return 0;
     }
     comp->desktop = desktop;
     rdp_fb_clear(&comp->frame, 0, 0, 0);
+    rdp_fb_clear(&comp->background, 0, 0, 0);
     return 1;
 }
 
@@ -148,6 +150,7 @@ void rdp_compositor_stop(struct rdp_compositor *comp)
 
     rdp_ipc_stop(&comp->ipc);
     for (i = 0; i < RDP_IPC_MAX_SURFACES; ++i) remove_surface(comp, &comp->surfaces[i]);
+    rdp_fb_destroy(&comp->background);
     rdp_fb_destroy(&comp->scratch);
     rdp_fb_destroy(&comp->frame);
     comp->desktop = NULL;
@@ -199,7 +202,7 @@ int rdp_compositor_tick(struct rdp_compositor *comp)
 
     prune_surfaces(comp);
     receive_surfaces(comp);
-    rdp_fb_clear(&comp->scratch, 0, 0, 0);
+    memcpy(comp->scratch.pixels, comp->background.pixels, comp->background.size);
 
     /* Ask wineserver for the top-level sibling list, in top-to-bottom order.
      * Its last slot is HWND_BOTTOM; composite in reverse order. */

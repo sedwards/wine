@@ -62,3 +62,9 @@ void WINAPI RdpDesktopStop(void)
 {
     WINE_UNIX_CALL(rdpdrv_unix_func_desktop_stop, NULL);
 }
+
+BOOL WINAPI RdpDesktopBackground(const void *bits, UINT width, UINT height)
+{
+    struct rdp_background_params params = {(UINT_PTR)bits, width, height};
+    return !WINE_UNIX_CALL(rdpdrv_unix_func_desktop_background, &params);
+}

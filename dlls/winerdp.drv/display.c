@@ -52,6 +52,18 @@ UINT rdp_update_display_devices(const struct gdi_device_manager *manager, void *
     mode.dmPelsHeight = display_height;
     pthread_mutex_unlock(&display_mutex);
 
+    /* Explorer publishes its fixed mode before starting child processes.
+     * The creating process already knows the dimensions from CreateDesktop. */
+    {
+        HWND desktop = NtUserGetDesktopWindow();
+        DWORD size = desktop ? HandleToULong(NtUserGetProp(desktop, L"__wine_rdp_size")) : 0;
+        if (rdp_fb_size(LOWORD(size), HIWORD(size)))
+        {
+            mode.dmPelsWidth = LOWORD(size);
+            mode.dmPelsHeight = HIWORD(size);
+        }
+    }
+
     mode.dmFields = DM_DISPLAYORIENTATION | DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT |
                     DM_DISPLAYFLAGS | DM_DISPLAYFREQUENCY | DM_POSITION;
     mode.dmBitsPerPel = 32;

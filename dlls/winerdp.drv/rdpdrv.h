@@ -33,6 +33,7 @@ void rdp_compose_process_frame(struct rdp_framebuffer *target);
 NTSTATUS rdp_desktop_start(void *args);
 NTSTATUS rdp_desktop_tick(void *args);
 NTSTATUS rdp_desktop_stop(void *args);
+NTSTATUS rdp_desktop_background(void *args);
 BOOL rdp_get_session_path(char path[RDP_IPC_PATH_MAX]);
 const struct rdp_framebuffer *rdp_desktop_get_frame(void);
 

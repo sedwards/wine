@@ -106,6 +106,18 @@ NTSTATUS rdp_desktop_tick(void *args)
     return STATUS_SUCCESS;
 }
 
+NTSTATUS rdp_desktop_background(void *args)
+{
+    const struct rdp_background_params *params = args;
+    struct rdp_framebuffer *fb = &compositor.background;
+    struct rdp_rect full = {0, 0, fb->width, fb->height};
+
+    if (!running || !params->bits || params->width != fb->width || params->height != fb->height)
+        return STATUS_INVALID_PARAMETER;
+    return rdp_fb_update(fb, full, (const void *)(UINT_PTR)params->bits, fb->size, fb->stride,
+                         0, NULL, 0, 0, 0, 0, 255) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
 NTSTATUS rdp_desktop_stop(void *args)
 {
     if (running) rdp_compositor_stop(&compositor);
