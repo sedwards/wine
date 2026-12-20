@@ -35,6 +35,8 @@
 #include "ntdll_misc.h"
 #include "wine/exception.h"
 
+WINE_DEFAULT_DEBUG_CHANNEL(process);
+
 
 /******************************************************************************
  *  RtlGetCurrentPeb  [NTDLL.@]
