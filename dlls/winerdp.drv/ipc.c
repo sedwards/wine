@@ -162,7 +162,14 @@ int rdp_ipc_receive(struct rdp_ipc *ipc, struct rdp_surface_message *message, in
     msg.msg_control = control.bytes;
     msg.msg_controllen = sizeof(control.bytes);
     ret = recvmsg(ipc->fd, &msg, MSG_DONTWAIT);
-    if (ret < 0) return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
+    if (ret < 0)
+    {
+        if (errno == EAGAIN) return 0;
+#if EWOULDBLOCK != EAGAIN
+        if (errno == EWOULDBLOCK) return 0;
+#endif
+        return -1;
+    }
 
     for (cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg))
     {

@@ -45,6 +45,7 @@ BOOL rdp_create_desktop(const WCHAR *name, UINT width, UINT height)
 
 UINT rdp_update_display_devices(const struct gdi_device_manager *manager, void *param)
 {
+    static const WCHAR size_prop[] = {'_','_','w','i','n','e','_','r','d','p','_','s','i','z','e',0};
     struct pci_id pci_id = {0};
     struct gdi_monitor monitor = {0};
     DEVMODEW mode = {.dmSize = sizeof(mode)};
@@ -71,7 +72,7 @@ UINT rdp_update_display_devices(const struct gdi_device_manager *manager, void *
             if (!wine_server_call(req)) desktop = wine_server_ptr_handle(reply->top_window);
         }
         SERVER_END_REQ;
-        size = desktop ? HandleToULong(NtUserGetProp(desktop, L"__wine_rdp_size")) : 0;
+        size = desktop ? HandleToULong(NtUserGetProp(desktop, size_prop)) : 0;
         if (rdp_fb_size(LOWORD(size), HIWORD(size)))
         {
             mode.dmPelsWidth = LOWORD(size);

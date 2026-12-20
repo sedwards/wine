@@ -47,7 +47,7 @@ static unsigned int buttons;
 static BOOL inject(INPUT *input)
 {
     if (NtUserSendInput(1, input, sizeof(*input)) == 1) return TRUE;
-    WARN("Wine rejected RDP input event type %lu\n", input->type);
+    WARN("Wine rejected RDP input event type %u\n", input->type);
     return FALSE;
 }
 
@@ -113,7 +113,7 @@ void rdp_release_input(void)
         if (buttons & (1u << i)) mouse_button(i, FALSE);
 }
 
-static void mouse_event(const struct rdp_input_event *event, UINT width, UINT height)
+static void rdp_mouse_event(const struct rdp_input_event *event, UINT width, UINT height)
 {
     INPUT input = {0};
     UINT x, y;
@@ -189,7 +189,7 @@ void rdp_dispatch_input(const struct rdp_input_event *event, UINT width, UINT he
         break;
     case RDP_INPUT_MOUSE:
     case RDP_INPUT_EXT_MOUSE:
-        mouse_event(event, width, height);
+        rdp_mouse_event(event, width, height);
         break;
     case RDP_INPUT_SYNC:
         synchronize_keys(event->flags);

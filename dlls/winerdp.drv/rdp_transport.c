@@ -32,7 +32,14 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Do not include Wine Win32 headers here. */
+/* Do not include Wine Win32 headers here. FreeRDP/WinPR headers use
+ * mixed declarations and retain deprecated compatibility declarations.
+ * Suppress those diagnostics only while parsing the external headers. */
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
 #include <freerdp/freerdp.h>
 #include <freerdp/listener.h>
 #include <freerdp/version.h>
@@ -43,6 +50,9 @@
 #if FREERDP_VERSION_MAJOR >= 3
 #include <freerdp/crypto/certificate.h>
 #include <freerdp/crypto/privatekey.h>
+#endif
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
 #endif
 
 #include "rdp_transport.h"

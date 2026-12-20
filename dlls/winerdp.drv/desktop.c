@@ -190,7 +190,7 @@ NTSTATUS rdp_desktop_control(void *args)
  * Called outside the scene mutex and never from DllMain. */
 BOOL rdp_get_session_path(char path[RDP_IPC_PATH_MAX])
 {
-    static const WCHAR prop[] = L"__wine_rdp_session";
+    static const WCHAR prop[] = {'_','_','w','i','n','e','_','r','d','p','_','s','e','s','s','i','o','n',0};
     union { ATOM_BASIC_INFORMATION align; char bytes[512]; } buffer;
     ATOM_BASIC_INFORMATION *info = (void *)buffer.bytes;
     unsigned int i, len;
