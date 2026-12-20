@@ -64,6 +64,9 @@
 
 #define INPUT_LIMIT 512
 #define TILE_LIMIT 128
+#define TILE_BATCH 3
+#define BITMAP_PDU_LIMIT 24576
+#define SEND_BUDGET_NS 4000000
 
 struct rdp_transport
 {
@@ -454,18 +457,61 @@ static BOOL setup_peer(freerdp_peer *peer, struct rdp_transport *t)
     return peer->Initialize(peer);
 }
 
+static BOOL submit_tiles(freerdp_peer *peer, struct rdp_framebuffer *snapshot,
+                         struct rdp_framebuffer *sent, BITMAP_DATA *bitmaps, unsigned int count)
+{
+    struct peer_context *ctx = (struct peer_context *)peer->context;
+    BITMAP_UPDATE update = {0};
+    unsigned int i, row, x, y, w, h;
+    size_t offset;
+
+    update.number = count;
+    update.rectangles = bitmaps;
+    update.skipCompression = TRUE;
+    if (!peer->context->update->BitmapUpdate(peer->context, &update))
+    {
+        fprintf(stderr, "winerdp: BitmapUpdate failed (%u rectangles)\n", count);
+        return FALSE;
+    }
+    for (i = 0; i < count; ++i)
+    {
+        BITMAP_DATA *bitmap = &bitmaps[i];
+        x = bitmap->destLeft;
+        y = bitmap->destTop;
+        w = bitmap->width;
+        h = bitmap->height;
+        ++ctx->stats_tiles;
+        ctx->stats_bytes += bitmap->bitmapLength;
+        if (ctx->refreshing && !ctx->refresh_tiles++)
+            fprintf(stderr, "winerdp: first bitmap tile submitted (%u bytes)\n", bitmap->bitmapLength);
+        for (row = 0; row < h; ++row)
+        {
+            offset = (size_t)(y + row) * snapshot->stride + x * 4;
+            memcpy(sent->pixels + offset, snapshot->pixels + offset, w * 4);
+        }
+    }
+    return TRUE;
+}
+
 static BOOL send_tiles(freerdp_peer *peer, struct rdp_framebuffer *snapshot,
                        struct rdp_framebuffer *sent)
 {
     struct peer_context *ctx = (struct peer_context *)peer->context;
     struct rdp_transport *t = peer->ContextExtra;
-    unsigned int x, y, w, h, row, count = 0, scanned = 0, index;
+    unsigned int x, y, w, h, count = 0, scanned = 0, index, batch = 0;
     unsigned int columns = (snapshot->width + RDP_TILE_WIDTH - 1) / RDP_TILE_WIDTH;
     unsigned int total = columns * ((snapshot->height + RDP_TILE_HEIGHT - 1) / RDP_TILE_HEIGHT);
-    uint8_t tile[RDP_TILE_WIDTH * RDP_TILE_HEIGHT * 4];
-    BITMAP_DATA bitmap = {0};
-    BITMAP_UPDATE update = {0};
-    size_t offset;
+    uint8_t tiles[TILE_BATCH][RDP_TILE_WIDTH * RDP_TILE_HEIGHT * 4];
+    BITMAP_DATA bitmaps[TILE_BATCH] = {0}, *bitmap;
+    unsigned int limit = freerdp_settings_get_uint32(peer->context->settings, FreeRDP_MultifragMaxRequestSize);
+    unsigned int bytes = 4, tile_bytes;
+    uint64_t start = monotonic_ns();
+
+    /* Never rely on fragmentation for clients that did not advertise
+     * adequate reassembly space. A single tile is always below 16 KiB. */
+    if (!limit) limit = sizeof(tiles[0]) + 22;
+    if (limit > BITMAP_PDU_LIMIT) limit = BITMAP_PDU_LIMIT;
+    if (limit < sizeof(tiles[0]) + 22) limit = sizeof(tiles[0]) + 22;
 
     if (!ctx->active || ctx->suppress || !peer->authenticated) return TRUE;
     if (peer->IsWriteBlocked(peer))
@@ -489,8 +535,6 @@ static BOOL send_tiles(freerdp_peer *peer, struct rdp_framebuffer *snapshot,
     if (!ctx->pending && !ctx->refresh) return TRUE;
     if (ctx->refresh)
     {
-        /* Published desktop pixels are opaque, so zero alpha makes every
-         * tile differ on activation and explicit refresh. */
         memset(sent->pixels, 0, sent->size);
         ctx->refresh = 0;
         ctx->refreshing = ctx->pending = 1;
@@ -498,53 +542,47 @@ static BOOL send_tiles(freerdp_peer *peer, struct rdp_framebuffer *snapshot,
         fprintf(stderr, "winerdp: starting bitmap refresh, framebuffer serial %llu, size %ux%u\n",
                 (unsigned long long)snapshot->serial, snapshot->width, snapshot->height);
     }
-    update.number = 1;
-    update.rectangles = &bitmap;
-    update.skipCompression = TRUE;
-    bitmap.bitsPerPixel = 32;
-    bitmap.bitmapDataStream = tile;
 
-    /* Resume after the previous tile, so a moving window at the top
-     * cannot starve the bottom of the desktop. */
     while (scanned++ < total)
     {
-            index = ctx->next_tile;
-            x = index % columns * RDP_TILE_WIDTH;
-            y = index / columns * RDP_TILE_HEIGHT;
-            w = snapshot->width - x < RDP_TILE_WIDTH ? snapshot->width - x : RDP_TILE_WIDTH;
-            h = snapshot->height - y < RDP_TILE_HEIGHT ? snapshot->height - y : RDP_TILE_HEIGHT;
-            if (!rdp_bitmap_tile_changed(snapshot, sent, x, y, w, h))
-            {
-                ctx->next_tile = (index + 1) % total;
-                continue;
-            }
-            if (count == TILE_LIMIT || peer->IsWriteBlocked(peer)) return TRUE;
-            if (is_stopping(t)) return FALSE;
-            bitmap.bitmapLength = rdp_bitmap_pack_tile(snapshot, x, y, w, h, tile, sizeof(tile));
-            if (!bitmap.bitmapLength) return FALSE;
-            bitmap.destLeft = x;
-            bitmap.destTop = y;
-            bitmap.destRight = x + w - 1;
-            bitmap.destBottom = y + h - 1;
-            bitmap.width = w;
-            bitmap.height = h;
-            if (!peer->context->update->BitmapUpdate(peer->context, &update))
-            {
-                fprintf(stderr, "winerdp: BitmapUpdate failed at %u,%u size %ux%u\n", x, y, w, h);
-                return FALSE;
-            }
-            ++count;
-            ++ctx->stats_tiles;
-            ctx->stats_bytes += bitmap.bitmapLength;
-            if (ctx->refreshing && !ctx->refresh_tiles++)
-                fprintf(stderr, "winerdp: first bitmap tile submitted (%u bytes)\n", bitmap.bitmapLength);
-            for (row = 0; row < h; ++row)
-            {
-                offset = (size_t)(y + row) * snapshot->stride + x * 4;
-                memcpy(sent->pixels + offset, snapshot->pixels + offset, w * 4);
-            }
+        index = ctx->next_tile;
+        x = index % columns * RDP_TILE_WIDTH;
+        y = index / columns * RDP_TILE_HEIGHT;
+        w = snapshot->width - x < RDP_TILE_WIDTH ? snapshot->width - x : RDP_TILE_WIDTH;
+        h = snapshot->height - y < RDP_TILE_HEIGHT ? snapshot->height - y : RDP_TILE_HEIGHT;
+        if (!rdp_bitmap_tile_changed(snapshot, sent, x, y, w, h))
+        {
             ctx->next_tile = (index + 1) % total;
+            continue;
+        }
+        tile_bytes = w * h * 4 + 18;
+        if (batch && (batch == TILE_BATCH || bytes + tile_bytes > limit))
+        {
+            if (!submit_tiles(peer, snapshot, sent, bitmaps, batch)) return FALSE;
+            count += batch;
+            batch = 0;
+            bytes = 4;
+        }
+        if (!batch && (count >= TILE_LIMIT || peer->IsWriteBlocked(peer) ||
+                       (count && monotonic_ns() - start >= SEND_BUDGET_NS))) return TRUE;
+        if (is_stopping(t)) return FALSE;
+        bitmap = &bitmaps[batch];
+        memset(bitmap, 0, sizeof(*bitmap));
+        bitmap->bitsPerPixel = 32;
+        bitmap->bitmapDataStream = tiles[batch];
+        bitmap->bitmapLength = rdp_bitmap_pack_tile(snapshot, x, y, w, h, tiles[batch], sizeof(tiles[batch]));
+        if (!bitmap->bitmapLength) return FALSE;
+        bitmap->destLeft = x;
+        bitmap->destTop = y;
+        bitmap->destRight = x + w - 1;
+        bitmap->destBottom = y + h - 1;
+        bitmap->width = w;
+        bitmap->height = h;
+        bytes += tile_bytes;
+        ++batch;
+        ctx->next_tile = (index + 1) % total;
     }
+    if (batch && !submit_tiles(peer, snapshot, sent, bitmaps, batch)) return FALSE;
     ctx->pending = 0;
     if (ctx->refreshing)
     {
