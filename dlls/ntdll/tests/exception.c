@@ -13657,7 +13657,10 @@ static void *WINAPI riscv64_callback_layout_hook( struct riscv64_callback_layout
     if (pRtlPcToFileHeader && win32u && stack->pc)
     {
         pRtlPcToFileHeader( (void *)(ULONG_PTR)stack->pc, &module );
-        ok( module == win32u, "callback PC module %p, expected win32u %p\n", module, win32u );
+        char name[MAX_PATH] = {0};
+        if (module) GetModuleFileNameA( module, name, sizeof(name) );
+        ok( module == win32u, "callback PC %p module %p (%s), expected win32u %p, RA %p\n",
+            (void *)(ULONG_PTR)stack->pc, module, name, win32u, (void *)(ULONG_PTR)stack->ra );
     }
 
     riscv64_unhook( &riscv64_callback_hook );
