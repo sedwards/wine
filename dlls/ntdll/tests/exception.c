@@ -10054,6 +10054,33 @@ static void test_ripevent(DWORD numexc)
     pRtlRemoveVectoredExceptionHandler(vectored_handler);
 }
 
+#if defined(__riscv) && __riscv_xlen == 64
+static NTSTATUS riscv64_continue_startup_breakpoint( HANDLE process, const DEBUG_EVENT *event )
+{
+    CONTEXT context = { CONTEXT_CONTROL };
+    HANDLE thread;
+    DWORD opcode = 0;
+    SIZE_T bytes;
+    NTSTATUS status;
+    ULONG_PTR address = (ULONG_PTR)event->u.Exception.ExceptionRecord.ExceptionAddress;
+
+    thread = OpenThread( THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, event->dwThreadId );
+    if (!thread) return STATUS_INVALID_HANDLE;
+    status = pNtGetContextThread( thread, &context );
+    if (!status && context.Pc == address)
+    {
+        if (ReadProcessMemory( process, (void *)address, &opcode, 2, &bytes ) && bytes == 2 &&
+            opcode == 0x9002) context.Pc += 2;
+        else if (ReadProcessMemory( process, (void *)address, &opcode, 4, &bytes ) && bytes == 4 &&
+                 opcode == 0x00100073) context.Pc += 4;
+        else status = STATUS_ILLEGAL_INSTRUCTION;
+        if (!status) status = pNtSetContextThread( thread, &context );
+    }
+    CloseHandle( thread );
+    return status;
+}
+#endif
+
 static void subtest_fastfail(unsigned int code)
 {
     char cmdline[MAX_PATH];
@@ -10064,6 +10091,9 @@ static void subtest_fastfail(unsigned int code)
     BOOL ret, exited = FALSE;
     ULONGLONG deadline;
     BOOL had_ff = FALSE, had_se = FALSE;
+#if defined(__riscv) && __riscv_xlen == 64
+    BOOL startup_breakpoint = FALSE;
+#endif
 
     sprintf(cmdline, "%s %s %s %u", my_argv[0], my_argv[1], "fastfail", code);
     si.cb = sizeof(si);
@@ -10099,6 +10129,17 @@ static void subtest_fastfail(unsigned int code)
                 had_ff = TRUE;
             }
 
+#if defined(__riscv) && __riscv_xlen == 64
+            if (!startup_breakpoint && de.u.Exception.dwFirstChance &&
+                de.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_BREAKPOINT)
+            {
+                NTSTATUS status = riscv64_continue_startup_breakpoint( pi.hProcess, &de );
+                startup_breakpoint = TRUE;
+                ok( !status, "fastfail startup breakpoint continuation failed %#lx\n", status );
+                if (status) continuestatus = DBG_EXCEPTION_NOT_HANDLED;
+            }
+            else
+#endif
             if (de.u.Exception.dwFirstChance)
             {
                 continuestatus = DBG_EXCEPTION_NOT_HANDLED;
@@ -13847,35 +13888,19 @@ static void test_debugger( DWORD cont_status, BOOL with_WaitForDebugEventEx )
             }
             else if (code == EXCEPTION_BREAKPOINT && !handshake)
             {
-                WORD opcode = 0;
-                HANDLE thread = OpenThread( THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, event.dwThreadId );
-                ULONG_PTR address = (ULONG_PTR)event.u.Exception.ExceptionRecord.ExceptionAddress;
-
-                memset( &context, 0, sizeof(context) );
-                context.ContextFlags = CONTEXT_CONTROL;
-                status = thread ? pNtGetContextThread( thread, &context ) : STATUS_INVALID_HANDLE;
-                if (!status && context.Pc == address)
-                {
-                    bytes = 0;
-                    if (ReadProcessMemory( pi.hProcess, (void *)address, &opcode, sizeof(opcode), &bytes )
-                        && bytes == sizeof(opcode))
-                    {
-                        if (opcode == 0x9002) context.Pc += 2;
-                        else if (opcode == 0x0073 &&
-                                 ReadProcessMemory( pi.hProcess, (void *)address, &instruction,
-                                                    sizeof(instruction), &bytes ) &&
-                                 bytes == sizeof(instruction) && instruction == 0x00100073)
-                            context.Pc += 4;
-                    }
-                    if (context.Pc != address) status = pNtSetContextThread( thread, &context );
-                    else status = STATUS_ILLEGAL_INSTRUCTION;
-                }
-                ok( !status, "startup breakpoint continuation failed %#lx at %p\n", status, (void *)address );
-                if (thread) CloseHandle( thread );
+                status = riscv64_continue_startup_breakpoint( pi.hProcess, &event );
+                ok( !status, "startup breakpoint continuation failed %#lx at %p\n", status,
+                    event.u.Exception.ExceptionRecord.ExceptionAddress );
                 if (status) continuation = DBG_EXCEPTION_NOT_HANDLED;
             }
             else
             {
+                instruction = 0;
+                bytes = 0;
+                ReadProcessMemory( pi.hProcess, event.u.Exception.ExceptionRecord.ExceptionAddress,
+                                   &instruction, sizeof(instruction), &bytes );
+                trace( "RV64 unexpected event tid=%lu marker=%d hit=%d continuation=%#lx opcode=%#lx bytes=%Iu\n",
+                       event.dwThreadId, handshake, hit_breakpoint, cont_status, instruction, bytes );
                 ok( 0, "unexpected debuggee exception %#lx, first-chance %lu, address %p\n",
                     code, event.u.Exception.dwFirstChance,
                     event.u.Exception.ExceptionRecord.ExceptionAddress );
