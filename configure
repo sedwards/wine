@@ -703,6 +703,7 @@ PCAP_LIBS
 PCAP_CFLAGS
 OPENCL_CFLAGS
 FREERDP_LIBS
+RDP_ONLY_DEFS
 FREERDP_CFLAGS
 FREERDPGFX_LIBS
 FREERDPGFX_CFLAGS
@@ -4839,6 +4840,7 @@ fi
 
 
 
+RDP_ONLY_DEFS=""
 if test "x$enable_rdp_only" = xyes
 then
     if test "x$with_freerdp" = xno -o "x$enable_winerdp_drv" = xno
@@ -4852,7 +4854,7 @@ then
     enable_winewayland_drv=no
     enable_winemac_drv=no
     enable_wineandroid_drv=no
-    printf "%s\n" "#define WINE_RDP_ONLY 1" >>confdefs.h
+    RDP_ONLY_DEFS="-DWINE_RDP_ONLY"
 fi
 
   # Make sure we can run config.sub.
@@ -24937,6 +24939,7 @@ FREERDPGFX_CFLAGS = $FREERDPGFX_CFLAGS
 FREERDPGFX_LIBS = $FREERDPGFX_LIBS
 FREERDP_CFLAGS = $FREERDP_CFLAGS
 FREERDP_LIBS = $FREERDP_LIBS
+RDP_ONLY_DEFS = $RDP_ONLY_DEFS
 OPENCL_CFLAGS = $OPENCL_CFLAGS
 PCAP_CFLAGS = $PCAP_CFLAGS
 PCAP_LIBS = $PCAP_LIBS

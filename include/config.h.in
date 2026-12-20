@@ -69,9 +69,6 @@
 /* Define if FreeRDP audio output APIs are available */
 #undef HAVE_FREERDP_AUDIO
 
-/* Define for a dedicated headless RDP server build */
-#undef WINE_RDP_ONLY
-
 /* Define to 1 if you have the 'fstatfs' function. */
 #undef HAVE_FSTATFS
 

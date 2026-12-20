@@ -95,6 +95,7 @@ AC_ARG_WITH(wine64,    AS_HELP_STRING([--with-wine64=DIR],[use the 64-bit Wine i
 AC_ARG_VAR(CODESIGN_IDENTITY,[Code signing identity to use on ARM64 macOS])
 AC_ARG_VAR(PROVISIONING_PROFILE,[Path to a provisioning profile to use on ARM64 macOS])
 
+AC_SUBST(RDP_ONLY_DEFS,[""])
 if test "x$enable_rdp_only" = xyes
 then
     if test "x$with_freerdp" = xno -o "x$enable_winerdp_drv" = xno
@@ -108,7 +109,7 @@ then
     enable_winewayland_drv=no
     enable_winemac_drv=no
     enable_wineandroid_drv=no
-    AC_DEFINE(WINE_RDP_ONLY,1,[Define for a dedicated headless RDP server build])
+    RDP_ONLY_DEFS="-DWINE_RDP_ONLY"
 fi
 
 AC_CANONICAL_HOST
