@@ -1603,6 +1603,46 @@ then
                 [AC_MSG_RESULT([no])])])
     fi
 fi
+dnl Optional graphics pipeline: preserve the classic FreeRDP 2/3 build.
+if test -n "$FREERDP_LIBS" && test "x$FREERDP_LIBS" = "x$FREERDP3_LIBS"
+then
+    WINE_PACKAGE_FLAGS(FREERDPGFX,[freerdp-server3 freerdp3 winpr3],,,,
+        [AC_MSG_CHECKING([whether the FreeRDP 3 graphics pipeline APIs link])
+         AC_LINK_IFELSE([AC_LANG_PROGRAM([[
+#include <freerdp/freerdp.h>
+#include <freerdp/version.h>
+#include <freerdp/channels/channels.h>
+#include <freerdp/channels/wtsvc.h>
+#include <freerdp/server/rdpgfx.h>
+#include <freerdp/codec/h264.h>
+#include <winpr/wtsapi.h>
+#if FREERDP_VERSION_MAJOR != 3 || FREERDP_VERSION_MINOR < 11
+#error RDPGFX requires FreeRDP 3.11 or newer
+#endif
+]], [[
+             RdpgfxServerContext *gfx = rdpgfx_server_context_new(0);
+             H264_CONTEXT *encoder = h264_context_new(TRUE);
+             WTSRegisterWtsApiFunctionTable(FreeRDP_InitWtsApi());
+             WTSVirtualChannelManagerCheckFileDescriptor(0);
+             if (gfx)
+             {
+                 rdpgfx_server_set_own_thread(gfx, FALSE);
+                 rdpgfx_server_get_event_handle(gfx);
+                 rdpgfx_server_handle_messages(gfx);
+                 rdpgfx_server_context_free(gfx);
+             }
+             if (encoder)
+             {
+                 h264_context_set_option(encoder, H264_CONTEXT_OPTION_HW_ACCEL, FALSE);
+                 h264_context_free(encoder);
+             }
+         ]])],
+            [AC_MSG_RESULT([yes])
+             AC_DEFINE(HAVE_FREERDP_GFX,1,[Define if FreeRDP graphics pipeline APIs are available])
+             FREERDP_CFLAGS="$FREERDP_CFLAGS $FREERDPGFX_CFLAGS"
+             FREERDP_LIBS="$FREERDPGFX_LIBS $FREERDP_LIBS"],
+            [AC_MSG_RESULT([no])])])
+fi
 AC_SUBST(FREERDP_CFLAGS)
 AC_SUBST(FREERDP_LIBS)
 WINE_NOTICE_WITH(freerdp, [test -z "$FREERDP_LIBS"],

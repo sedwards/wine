@@ -44,6 +44,14 @@
 #include <freerdp/listener.h>
 #include <freerdp/version.h>
 #include <freerdp/peer.h>
+#ifdef HAVE_FREERDP_GFX
+#include <freerdp/channels/channels.h>
+#include <freerdp/channels/wtsvc.h>
+#include <freerdp/server/rdpgfx.h>
+#include <freerdp/codec/color.h>
+#include <freerdp/codec/h264.h>
+#include <winpr/wtsapi.h>
+#endif
 #include <winpr/sam.h>
 #if FREERDP_VERSION_MAJOR == 3 && FREERDP_VERSION_MINOR >= 33
 #include <winpr/ntlm.h>
@@ -79,6 +87,10 @@ struct rdp_transport
     uint32_t width, height;
     time_t handshake_start;
     int active, stats_enabled;
+#ifdef HAVE_FREERDP_GFX
+    int gfx_requested, avc_requested, hw_requested;
+    unsigned int fps, bitrate;
+#endif
     char *cert, *key, *sam, *user;
     struct rdp_framebuffer latest;
     struct rdp_input_event events[INPUT_LIMIT];
@@ -91,6 +103,14 @@ struct peer_context
     unsigned int next_tile;
     unsigned int refresh_tiles;
     uint64_t stats_since, stats_tiles, stats_bytes, stats_blocked;
+#ifdef HAVE_FREERDP_GFX
+    HANDLE vcm;
+    RdpgfxServerContext *gfx;
+    H264_CONTEXT *encoder;
+    int gfx_open, gfx_ready, gfx_disabled, gfx_inflight, gfx_have_frame;
+    UINT32 gfx_frame;
+    uint64_t gfx_serial, gfx_started, gfx_sent_at;
+#endif
 #ifdef RDP_NTLM_IDENTITY_CALLBACK
     int account_key_supplied;
 #endif
@@ -392,11 +412,255 @@ static BOOL suppress_output(rdpContext *context, BYTE allow, const RECTANGLE_16 
     return TRUE;
 }
 
+#ifdef HAVE_FREERDP_GFX
+#define GFX_MAX_FRAME_BYTES (16u * 1024 * 1024)
+
+static UINT gfx_ack(RdpgfxServerContext *gfx, const RDPGFX_FRAME_ACKNOWLEDGE_PDU *ack)
+{
+    struct peer_context *ctx = gfx->custom;
+
+    if (ctx->gfx_inflight && ack->frameId == ctx->gfx_frame)
+        ctx->gfx_inflight = 0;
+    /* Keep a single outstanding frame. If a client suspends ACKs,
+     * the timeout disconnects rather than accumulating stale frames. */
+    return CHANNEL_RC_OK;
+}
+
+static UINT gfx_caps(RdpgfxServerContext *gfx, const RDPGFX_CAPS_ADVERTISE_PDU *advertise)
+{
+    struct peer_context *ctx = gfx->custom;
+    struct rdp_transport *t = ctx->context.peer->ContextExtra;
+    RDPGFX_CAPSET caps = {0};
+    RDPGFX_CAPS_CONFIRM_PDU confirm = {&caps};
+    RDPGFX_RESET_GRAPHICS_PDU reset = {0};
+    RDPGFX_CREATE_SURFACE_PDU create = {0};
+    RDPGFX_MAP_SURFACE_TO_OUTPUT_PDU map = {0};
+    MONITOR_DEF monitor = {0};
+    unsigned int i;
+    BOOL avc = FALSE;
+    UINT rc;
+
+    if (ctx->gfx_ready) return ERROR_INVALID_DATA;
+    for (i = 0; i < advertise->capsSetCount; ++i)
+    {
+        const RDPGFX_CAPSET *candidate = &advertise->capsSets[i];
+        BOOL supported_avc = FALSE;
+
+        switch (candidate->version)
+        {
+        case RDPGFX_CAPVERSION_8: break;
+        case RDPGFX_CAPVERSION_81:
+            supported_avc = !!(candidate->flags & RDPGFX_CAPS_FLAG_AVC420_ENABLED);
+            break;
+        case RDPGFX_CAPVERSION_10:
+        case RDPGFX_CAPVERSION_101:
+        case RDPGFX_CAPVERSION_102:
+        case RDPGFX_CAPVERSION_103:
+        case RDPGFX_CAPVERSION_104:
+        case RDPGFX_CAPVERSION_105:
+        case RDPGFX_CAPVERSION_106:
+        case RDPGFX_CAPVERSION_107:
+            supported_avc = !(candidate->flags & RDPGFX_CAPS_FLAG_AVC_DISABLED);
+            break;
+        default: continue;
+        }
+        if (candidate->version > caps.version)
+        {
+            caps = *candidate;
+            avc = supported_avc;
+        }
+    }
+    if (!caps.version) return ERROR_NOT_SUPPORTED;
+    if (avc && t->avc_requested)
+    {
+        ctx->encoder = h264_context_new(TRUE);
+        if (ctx->encoder &&
+            (!h264_context_set_option(ctx->encoder, H264_CONTEXT_OPTION_HW_ACCEL, t->hw_requested) ||
+             !h264_context_set_option(ctx->encoder, H264_CONTEXT_OPTION_RATECONTROL, H264_RATECONTROL_VBR) ||
+             !h264_context_set_option(ctx->encoder, H264_CONTEXT_OPTION_BITRATE, t->bitrate) ||
+             !h264_context_set_option(ctx->encoder, H264_CONTEXT_OPTION_FRAMERATE, t->fps) ||
+             !h264_context_reset(ctx->encoder, t->width, t->height)))
+        {
+            h264_context_free(ctx->encoder);
+            ctx->encoder = NULL;
+        }
+    }
+    if (!ctx->encoder)
+    {
+        if (caps.version == RDPGFX_CAPVERSION_81) caps.flags &= ~RDPGFX_CAPS_FLAG_AVC420_ENABLED;
+        else if (caps.version >= RDPGFX_CAPVERSION_10) caps.flags |= RDPGFX_CAPS_FLAG_AVC_DISABLED;
+    }
+    if ((rc = gfx->CapsConfirm(gfx, &confirm))) return rc;
+    monitor.right = t->width - 1;
+    monitor.bottom = t->height - 1;
+    monitor.flags = 1; /* primary */
+    reset.width = t->width;
+    reset.height = t->height;
+    reset.monitorCount = 1;
+    reset.monitorDefArray = &monitor;
+    create.surfaceId = map.surfaceId = 1;
+    create.width = t->width;
+    create.height = t->height;
+    create.pixelFormat = GFX_PIXEL_FORMAT_XRGB_8888;
+    if ((rc = gfx->ResetGraphics(gfx, &reset)) ||
+        (rc = gfx->CreateSurface(gfx, &create)) ||
+        (rc = gfx->MapSurfaceToOutput(gfx, &map))) return rc;
+    ctx->gfx_ready = 1;
+    fprintf(stderr, "winerdp: RDPGFX surface ready, codec %s\n", ctx->encoder ? "AVC420" : "uncompressed");
+    return CHANNEL_RC_OK;
+}
+
+static void gfx_destroy(struct peer_context *ctx)
+{
+    if (ctx->encoder) h264_context_free(ctx->encoder);
+    if (ctx->gfx) rdpgfx_server_context_free(ctx->gfx);
+    if (ctx->vcm && ctx->vcm != INVALID_HANDLE_VALUE) WTSCloseServer(ctx->vcm);
+    ctx->encoder = NULL;
+    ctx->gfx = NULL;
+    ctx->vcm = NULL;
+}
+
+/* Return 1 to use gfx, 0 for classic bitmap fallback, -1 on error.
+ * Keep all DVC and graphics operations on the existing peer worker. */
+static int gfx_prepare(freerdp_peer *peer)
+{
+    struct peer_context *ctx = (struct peer_context *)peer->context;
+    HANDLE event;
+    BYTE state;
+
+    if (!ctx->gfx || ctx->gfx_disabled || !ctx->active) return 0;
+    if (!ctx->gfx_started) ctx->gfx_started = monotonic_ns();
+    if (!freerdp_settings_get_bool(peer->context->settings, FreeRDP_SupportGraphicsPipeline) ||
+        !WTSVirtualChannelManagerIsChannelJoined(ctx->vcm, "drdynvc"))
+    {
+        ctx->gfx_disabled = 1;
+        return 0;
+    }
+    if (!WTSVirtualChannelManagerCheckFileDescriptor(ctx->vcm)) return -1;
+    state = WTSVirtualChannelManagerGetDrdynvcState(ctx->vcm);
+    if (!ctx->gfx_open && state == DRDYNVC_STATE_READY)
+    {
+        if (!ctx->gfx->Open(ctx->gfx))
+        {
+            ctx->gfx_disabled = 1;
+            return 0;
+        }
+        ctx->gfx_open = 1;
+    }
+    if (ctx->gfx_open && (event = rdpgfx_server_get_event_handle(ctx->gfx)) &&
+        WaitForSingleObject(event, 0) == WAIT_OBJECT_0 &&
+        rdpgfx_server_handle_messages(ctx->gfx) != CHANNEL_RC_OK) return -1;
+    if (!ctx->gfx_ready && (state == DRDYNVC_STATE_FAILED ||
+        monotonic_ns() - ctx->gfx_started > 5000000000ULL))
+    {
+        /* Once the graphics channel opened, reconnect in classic mode
+         * on failure rather than switch an ambiguously mapped client. */
+        if (ctx->gfx_open) return -1;
+        ctx->gfx_disabled = 1;
+        return 0;
+    }
+    return 1;
+}
+
+static BOOL gfx_send(freerdp_peer *peer, struct rdp_framebuffer *snapshot)
+{
+    struct peer_context *ctx = (struct peer_context *)peer->context;
+    struct rdp_transport *t = peer->ContextExtra;
+    RDPGFX_SURFACE_COMMAND cmd = {0};
+    RDPGFX_START_FRAME_PDU start = {0};
+    RDPGFX_END_FRAME_PDU end = {0};
+    RDPGFX_AVC420_BITMAP_STREAM avc = {0};
+    RECTANGLE_16 rect = {0, 0, snapshot->width, snapshot->height};
+    UINT rc;
+    INT32 encoded;
+    uint64_t now = monotonic_ns();
+
+    if (!ctx->gfx_ready || !peer->authenticated || ctx->suppress) return TRUE;
+    if (ctx->gfx_inflight)
+        return now - ctx->gfx_sent_at < 5000000000ULL;
+    if (peer->IsWriteBlocked(peer)) return peer->DrainOutputBuffer(peer) >= 0;
+    pthread_mutex_lock(&t->mutex);
+    if (ctx->gfx_have_frame && ctx->gfx_serial == t->latest.serial && !ctx->refresh)
+    {
+        pthread_mutex_unlock(&t->mutex);
+        return TRUE;
+    }
+    memcpy(snapshot->pixels, t->latest.pixels, snapshot->size);
+    snapshot->serial = t->latest.serial;
+    pthread_mutex_unlock(&t->mutex);
+    cmd.surfaceId = 1;
+    cmd.format = PIXEL_FORMAT_BGRX32;
+    cmd.width = cmd.right = snapshot->width;
+    cmd.height = cmd.bottom = snapshot->height;
+    cmd.codecId = RDPGFX_CODECID_UNCOMPRESSED;
+    cmd.length = snapshot->size;
+    cmd.data = snapshot->pixels;
+    if (ctx->encoder)
+    {
+        /* Reset on a requested refresh to regenerate a decoder entry
+         * point; never reuse encoded data after a failed submission. */
+        if (ctx->refresh && ctx->gfx_have_frame &&
+            !h264_context_reset(ctx->encoder, snapshot->width, snapshot->height)) return FALSE;
+        encoded = avc420_compress(ctx->encoder, snapshot->pixels, PIXEL_FORMAT_BGRX32,
+                                 snapshot->stride, snapshot->width, snapshot->height, &rect,
+                                 &avc.data, &avc.length, &avc.meta);
+        if (encoded <= 0)
+        {
+            free_h264_metablock(&avc.meta);
+            return encoded == 0;
+        }
+        cmd.codecId = RDPGFX_CODECID_AVC420;
+        cmd.extra = &avc;
+        cmd.data = NULL;
+        cmd.length = 0;
+    }
+    start.frameId = end.frameId = ++ctx->gfx_frame;
+    start.timestamp = (UINT32)((now / 1000000) % 86400000);
+    rc = ctx->gfx->SurfaceFrameCommand(ctx->gfx, &cmd, &start, &end);
+    free_h264_metablock(&avc.meta);
+    if (rc) return FALSE;
+    ctx->stats_bytes += ctx->encoder ? avc.length : snapshot->size;
+    if (!ctx->gfx_have_frame)
+        fprintf(stderr, "winerdp: first RDPGFX frame submitted (hardware encoder %u)\n",
+                ctx->encoder ? h264_context_get_option(ctx->encoder, H264_CONTEXT_OPTION_HW_ACCEL) : 0);
+    ctx->gfx_have_frame = ctx->gfx_inflight = 1;
+    ctx->gfx_serial = snapshot->serial;
+    ctx->gfx_sent_at = now;
+    ctx->refresh = 0;
+    return WTSVirtualChannelManagerCheckFileDescriptor(ctx->vcm);
+}
+#endif
+
 static BOOL setup_peer(freerdp_peer *peer, struct rdp_transport *t)
 {
     rdpSettings *settings = peer->context->settings;
     rdpInput *input = peer->context->input;
     rdpUpdate *update = peer->context->update;
+    BOOL enable_gfx = FALSE;
+#ifdef HAVE_FREERDP_GFX
+    struct peer_context *ctx = (struct peer_context *)peer->context;
+
+    if (t->gfx_requested)
+    {
+        ctx->vcm = WTSOpenServerA((LPSTR)peer->context);
+        if (ctx->vcm && ctx->vcm != INVALID_HANDLE_VALUE &&
+            (ctx->gfx = rdpgfx_server_context_new(ctx->vcm)) &&
+            rdpgfx_server_set_own_thread(ctx->gfx, FALSE))
+        {
+            ctx->gfx->rdpcontext = peer->context;
+            ctx->gfx->custom = ctx;
+            ctx->gfx->CapsAdvertise = gfx_caps;
+            ctx->gfx->FrameAcknowledge = gfx_ack;
+            enable_gfx = TRUE;
+        }
+        else
+        {
+            gfx_destroy(ctx);
+            peer->ReceiveChannelData = NULL;
+            fprintf(stderr, "winerdp: RDPGFX setup failed, using classic bitmaps\n");
+        }
+    }
+#endif
 #if FREERDP_VERSION_MAJOR >= 3
     rdpPrivateKey *key;
     rdpCertificate *cert;
@@ -433,7 +697,7 @@ static BOOL setup_peer(freerdp_peer *peer, struct rdp_transport *t)
         !freerdp_settings_set_uint32(settings, FreeRDP_DesktopHeight, t->height) ||
         !freerdp_settings_set_uint32(settings, FreeRDP_ColorDepth, 32) ||
         !freerdp_settings_set_bool(settings, FreeRDP_FastPathOutput, TRUE) ||
-        !freerdp_settings_set_bool(settings, FreeRDP_SupportGraphicsPipeline, FALSE) ||
+        !freerdp_settings_set_bool(settings, FreeRDP_SupportGraphicsPipeline, enable_gfx) ||
         !freerdp_settings_set_bool(settings, FreeRDP_RemoteFxCodec, FALSE) ||
         !freerdp_settings_set_bool(settings, FreeRDP_NSCodec, FALSE) ||
         !freerdp_settings_set_bool(settings, FreeRDP_RefreshRect, TRUE) ||
@@ -598,8 +862,12 @@ static void serve_peer(struct rdp_transport *t, int fd)
     freerdp_peer *peer = NULL;
     struct rdp_framebuffer snapshot = {0}, sent = {0};
     struct timeval timeout = {10, 0};
-    HANDLE handles[33];
-    DWORD count, result;
+    HANDLE handles[35];
+    DWORD count, result, network_count;
+#ifdef HAVE_FREERDP_GFX
+    int gfx_mode;
+    HANDLE event;
+#endif
     struct peer_context *ctx;
     BOOL context_created = FALSE;
     int interrupt_fd;
@@ -626,13 +894,21 @@ static void serve_peer(struct rdp_transport *t, int fd)
     {
         count = peer->GetEventHandles(peer, handles, 32);
         if (!count || count > 32) break;
-        handles[count] = t->frame_event;
+        network_count = count;
+        handles[count++] = t->frame_event;
+#ifdef HAVE_FREERDP_GFX
+        if (ctx->gfx && !ctx->gfx_disabled)
+        {
+            if ((event = WTSVirtualChannelManagerGetEventHandle(ctx->vcm))) handles[count++] = event;
+            if ((event = rdpgfx_server_get_event_handle(ctx->gfx))) handles[count++] = event;
+        }
+#endif
         /* Pending bitmap work gets a short continuation rather than a
          * 50 ms delay. The auto-reset event coalesces frame publications. */
-        result = WaitForMultipleObjects(count + 1, handles, FALSE,
+        result = WaitForMultipleObjects(count, handles, FALSE,
                                        ctx->pending && !ctx->suppress ? 1 : 50);
         if (result == WAIT_FAILED) break;
-        if (result < WAIT_OBJECT_0 + count || peer->HasMoreToRead(peer))
+        if (result < WAIT_OBJECT_0 + network_count || peer->HasMoreToRead(peer))
             if (!peer->CheckFileDescriptor(peer))
             {
                 fprintf(stderr, "winerdp: peer protocol processing ended (authenticated %d, active %d)\n",
@@ -641,6 +917,15 @@ static void serve_peer(struct rdp_transport *t, int fd)
             }
         if (!((struct peer_context *)peer->context)->active && time(NULL) - t->handshake_start > 30)
             break;
+#ifdef HAVE_FREERDP_GFX
+        gfx_mode = gfx_prepare(peer);
+        if (gfx_mode < 0) { fprintf(stderr, "winerdp: RDPGFX negotiation failed\n"); break; }
+        if (gfx_mode)
+        {
+            if (!gfx_send(peer, &snapshot)) { fprintf(stderr, "winerdp: RDPGFX frame failed or ACK timed out\n"); break; }
+        }
+        else
+#endif
         if (!send_tiles(peer, &snapshot, &sent)) break;
         if (t->stats_enabled) report_transport_stats((struct peer_context *)peer->context);
     }
@@ -658,6 +943,9 @@ done:
     {
         if (context_created)
         {
+#ifdef HAVE_FREERDP_GFX
+            gfx_destroy((struct peer_context *)peer->context);
+#endif
             peer->Disconnect(peer);
             freerdp_peer_context_free(peer);
         }
@@ -776,6 +1064,31 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
     t->width = width;
     t->height = height;
     t->port = value;
+#ifdef HAVE_FREERDP_GFX
+    {
+        const char *gfx = getenv("WINE_RDP_GFX");
+        const char *fps = getenv("WINE_RDP_FPS");
+        const char *bitrate = getenv("WINE_RDP_BITRATE");
+        unsigned long parsed;
+
+        t->gfx_requested = gfx && (!strcmp(gfx, "raw") || !strcmp(gfx, "avc420") || !strcmp(gfx, "hw"));
+        t->avc_requested = gfx && strcmp(gfx, "raw");
+        t->hw_requested = gfx && !strcmp(gfx, "hw");
+        t->fps = 60;
+        t->bitrate = 10000000;
+        if (fps && (parsed = strtoul(fps, &end, 10)) >= 15 && parsed <= 240 && !*end) t->fps = parsed;
+        if (bitrate && (parsed = strtoul(bitrate, &end, 10)) >= 1000000 && parsed <= 100000000 && !*end)
+            t->bitrate = parsed;
+        if (t->gfx_requested && (rdp_fb_size(width, height) > GFX_MAX_FRAME_BYTES ||
+                                 !WTSRegisterWtsApiFunctionTable(FreeRDP_InitWtsApi())))
+        {
+            fprintf(stderr, "winerdp: RDPGFX unavailable at this resolution or WTS setup failed; using classic bitmaps\n");
+            t->gfx_requested = 0;
+        }
+    }
+#else
+    if (getenv("WINE_RDP_GFX")) fprintf(stderr, "winerdp: built without optional RDPGFX support\n");
+#endif
     t->stats_enabled = getenv("WINE_RDP_STATS") && !strcmp(getenv("WINE_RDP_STATS"), "1");
     if ((error = pthread_mutex_init(&t->mutex, NULL)))
     {
