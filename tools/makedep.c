@@ -5080,7 +5080,15 @@ static void load_sources( struct makefile *make )
     list_init( &make->includes );
 
     value = get_expanded_make_var_array( make, "SOURCES" );
-    STRARRAY_FOR_EACH( file, &value ) add_src_file( make, file );
+    STRARRAY_FOR_EACH( file, &value )
+    {
+        /* Native RV64 does not support WoW64 guest execution. Exclude the
+         * suite before generating objects, test targets and the test list. */
+        if (!strcmp( archs.str[0], "riscv64" ) && make->obj_dir &&
+            !strcmp( make->obj_dir, "dlls/ntdll/tests" ) && !strcmp( file, "wow64.c" ))
+            continue;
+        add_src_file( make, file );
+    }
 
     add_generated_sources( make );
 
