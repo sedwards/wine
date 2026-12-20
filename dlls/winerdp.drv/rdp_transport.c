@@ -93,7 +93,7 @@ struct rdp_transport
     int active, stats_enabled;
 #ifdef HAVE_FREERDP_GFX
     int gfx_requested, avc_requested, hw_requested;
-    unsigned int fps, bitrate;
+    unsigned int fps, bitrate, gfx_max_inflight;
 #endif
     char *cert, *key, *sam, *user;
 #ifdef HAVE_FREERDP_AUDIO
@@ -118,7 +118,9 @@ struct peer_context
     H264_CONTEXT *encoder;
     int gfx_open, gfx_ready, gfx_disabled, gfx_inflight, gfx_have_frame;
     UINT32 gfx_frame;
-    uint64_t gfx_serial, gfx_started, gfx_sent_at;
+    uint64_t gfx_serial, gfx_started, gfx_rtt_ns;
+    struct { UINT32 id; uint64_t sent_at; } gfx_pending[4];
+    unsigned int gfx_head, gfx_window;
 #ifdef HAVE_FREERDP_AUDIO
     RdpsndServerContext *sound;
     int audio_tried, audio_ready;
@@ -438,13 +440,35 @@ static UINT gfx_ack(RdpgfxServerContext *gfx, const RDPGFX_FRAME_ACKNOWLEDGE_PDU
 {
     struct peer_context *ctx = gfx->custom;
 
-    if (ctx->gfx_inflight && ack->frameId == ctx->gfx_frame)
+    struct rdp_transport *t = ctx->context.peer->ContextExtra;
+    unsigned int i, slot, desired;
+    uint64_t now = monotonic_ns(), rtt;
+
+    for (i = 0; i < ctx->gfx_inflight; ++i)
     {
-        ctx->gfx_inflight = 0;
-        ++ctx->stats_acks;
+        slot = (ctx->gfx_head + i) % 4;
+        if (ctx->gfx_pending[slot].id != ack->frameId) continue;
+        rtt = now - ctx->gfx_pending[slot].sent_at;
+        ctx->gfx_rtt_ns = ctx->gfx_rtt_ns ? (7 * ctx->gfx_rtt_ns + rtt) / 8 : rtt;
+        ctx->gfx_head = (slot + 1) % 4;
+        ctx->gfx_inflight -= i + 1;
+        ctx->stats_acks += i + 1;
+
+        /* Pipeline just enough frames to cover measured ACK latency.
+         * A reported decoder backlog reduces the window. Zero means
+         * queue depth unavailable, not a guarantee of an empty queue. */
+        desired = 1 + (ctx->gfx_rtt_ns * t->fps / 1000000000ULL);
+        if (desired > t->gfx_max_inflight) desired = t->gfx_max_inflight;
+        if (ack->queueDepth == SUSPEND_FRAME_ACKNOWLEDGEMENT)
+            ctx->gfx_window = 1; /* retain fail-closed ACK timeout */
+        else if (ack->queueDepth > 262144)
+        {
+            if (ctx->gfx_window > 1) --ctx->gfx_window;
+        }
+        else if (desired > ctx->gfx_window) ++ctx->gfx_window;
+        else ctx->gfx_window = desired;
+        break;
     }
-    /* Keep a single outstanding frame. If a client suspends ACKs,
-     * the timeout disconnects rather than accumulating stale frames. */
     return CHANNEL_RC_OK;
 }
 
@@ -528,7 +552,9 @@ static UINT gfx_caps(RdpgfxServerContext *gfx, const RDPGFX_CAPS_ADVERTISE_PDU *
         (rc = gfx->CreateSurface(gfx, &create)) ||
         (rc = gfx->MapSurfaceToOutput(gfx, &map))) return rc;
     ctx->gfx_ready = 1;
-    fprintf(stderr, "winerdp: RDPGFX surface ready, codec %s\n", ctx->encoder ? "AVC420" : "uncompressed");
+    ctx->gfx_window = 1;
+    fprintf(stderr, "winerdp: RDPGFX surface ready, codec %s, max in-flight %u\n",
+            ctx->encoder ? "AVC420" : "uncompressed", t->gfx_max_inflight);
     return CHANNEL_RC_OK;
 }
 
@@ -786,11 +812,13 @@ static BOOL gfx_send(freerdp_peer *peer, struct rdp_framebuffer *snapshot)
     RECTANGLE_16 rect = {0, 0, snapshot->width, snapshot->height};
     UINT rc;
     INT32 encoded;
+    unsigned int slot;
     uint64_t now = monotonic_ns();
 
     if (!ctx->gfx_ready || !peer->authenticated || ctx->suppress) return TRUE;
-    if (ctx->gfx_inflight)
-        return now - ctx->gfx_sent_at < 5000000000ULL;
+    if (ctx->gfx_inflight && now - ctx->gfx_pending[ctx->gfx_head].sent_at >= 5000000000ULL)
+        return FALSE;
+    if (ctx->gfx_inflight >= ctx->gfx_window || (ctx->refresh && ctx->gfx_inflight)) return TRUE;
     if (peer->IsWriteBlocked(peer)) return peer->DrainOutputBuffer(peer) >= 0;
     pthread_mutex_lock(&t->mutex);
     if (ctx->gfx_have_frame && ctx->gfx_serial == t->latest.serial && !ctx->refresh)
@@ -841,9 +869,12 @@ static BOOL gfx_send(freerdp_peer *peer, struct rdp_framebuffer *snapshot)
     if (!ctx->gfx_have_frame)
         fprintf(stderr, "winerdp: first RDPGFX frame submitted (hardware encoder %u)\n",
                 ctx->encoder ? h264_context_get_option(ctx->encoder, H264_CONTEXT_OPTION_HW_ACCEL) : 0);
-    ctx->gfx_have_frame = ctx->gfx_inflight = 1;
+    ctx->gfx_have_frame = 1;
     ctx->gfx_serial = snapshot->serial;
-    ctx->gfx_sent_at = now;
+    slot = (ctx->gfx_head + ctx->gfx_inflight) % 4;
+    ctx->gfx_pending[slot].id = ctx->gfx_frame;
+    ctx->gfx_pending[slot].sent_at = monotonic_ns();
+    ++ctx->gfx_inflight;
     ctx->refresh = 0;
     return WTSVirtualChannelManagerCheckFileDescriptor(ctx->vcm);
 }
@@ -1329,6 +1360,7 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
         const char *gfx = getenv("WINE_RDP_GFX");
         const char *fps = getenv("WINE_RDP_FPS");
         const char *bitrate = getenv("WINE_RDP_BITRATE");
+        const char *inflight = getenv("WINE_RDP_GFX_INFLIGHT");
         unsigned long parsed;
 
         t->gfx_requested = gfx && (!strcmp(gfx, "raw") || !strcmp(gfx, "avc420") || !strcmp(gfx, "hw"));
@@ -1336,6 +1368,9 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
         t->hw_requested = gfx && !strcmp(gfx, "hw");
         t->fps = 60;
         t->bitrate = 10000000;
+        t->gfx_max_inflight = 1;
+        if (inflight && (parsed = strtoul(inflight, &end, 10)) >= 1 && parsed <= 4 && !*end)
+            t->gfx_max_inflight = parsed;
         if (fps && (parsed = strtoul(fps, &end, 10)) >= 15 && parsed <= 240 && !*end) t->fps = parsed;
         if (bitrate && (parsed = strtoul(bitrate, &end, 10)) >= 1000000 && parsed <= 100000000 && !*end)
             t->bitrate = parsed;
