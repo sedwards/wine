@@ -45,6 +45,10 @@
 #include <freerdp/version.h>
 #include <freerdp/peer.h>
 #include <winpr/sam.h>
+#if FREERDP_VERSION_MAJOR == 3 && FREERDP_VERSION_MINOR >= 33
+#include <winpr/ntlm.h>
+#define RDP_NTLM_IDENTITY_CALLBACK 1
+#endif
 #include <winpr/synch.h>
 #include <winpr/winsock.h>
 #if FREERDP_VERSION_MAJOR >= 3
@@ -79,6 +83,9 @@ struct peer_context
 {
     rdpContext context;
     int active, suppress, refresh;
+#ifdef RDP_NTLM_IDENTITY_CALLBACK
+    int account_key_supplied;
+#endif
 };
 
 int rdp_transport_probe(void)
@@ -122,11 +129,17 @@ static int valid_tls_credentials(const char *cert, const char *key)
 #endif
 }
 
-static int valid_account(struct rdp_transport *t)
+static int valid_nt_hash(const BYTE *hash)
 {
     static const BYTE empty_hash[16] = {0x31,0xd6,0xcf,0xe0,0xd1,0x6a,0xe9,0x31,
                                          0xb7,0x3c,0x59,0xd7,0xe0,0xc0,0x89,0xc0};
     static const BYTE zero_hash[16];
+
+    return memcmp(hash, empty_hash, 16) && memcmp(hash, zero_hash, 16);
+}
+
+static int valid_account(struct rdp_transport *t)
+{
     WINPR_SAM_ENTRY *entry;
     WINPR_SAM *sam;
     size_t len = strlen(t->user), i;
@@ -147,7 +160,7 @@ static int valid_account(struct rdp_transport *t)
     /* WinPR compares UserLength against the parsed field length, which
      * excludes the terminating NUL in both FreeRDP 2 and 3. */
     entry = SamLookupUserA(sam, t->user, (UINT32)len, NULL, 0);
-    ret = entry && memcmp(entry->NtHash, empty_hash, 16) && memcmp(entry->NtHash, zero_hash, 16);
+    ret = entry && valid_nt_hash(entry->NtHash);
     if (!entry) fprintf(stderr, "winerdp: WinPR SAM lookup did not find the configured account\n");
     else if (!ret) fprintf(stderr, "winerdp: SAM entry has an empty or invalid NT hash\n");
     if (entry) SamFreeEntry(sam, entry);
@@ -220,6 +233,45 @@ static BOOL synchronize(rdpInput *input, UINT32 flags)
     return queue_input(input, RDP_INPUT_SYNC, flags, 0, 0, 0);
 }
 
+/* FreeRDP 3.33 stores delegated credentials in settings rather than
+ * filling the legacy Logon identity. Authorize the actual NTLM username
+ * when WinPR asks for its response key. WinPR still verifies the client's
+ * challenge response and MIC; providing a key alone is not authentication. */
+#ifdef RDP_NTLM_IDENTITY_CALLBACK
+static SECURITY_STATUS ntlm_hash(void *arg, const SEC_WINNT_AUTH_IDENTITY *identity,
+                                 const SecBuffer *proof, const BYTE *randkey, const BYTE *mic,
+                                 const SecBuffer *micvalue, BYTE *hash)
+{
+    freerdp_peer *peer = arg;
+    struct rdp_transport *t = peer->ContextExtra;
+    struct peer_context *ctx = (struct peer_context *)peer->context;
+    size_t len = strlen(t->user), i;
+    WINPR_SAM_ENTRY *entry;
+    WINPR_SAM *sam;
+    BOOL ok;
+
+    ctx->account_key_supplied = 0;
+    if (!identity || !identity->User || identity->UserLength != len ||
+        !(identity->Flags & SEC_WINNT_AUTH_IDENTITY_UNICODE) ||
+        identity->DomainLength > UINT32_MAX / sizeof(WCHAR) ||
+        (identity->DomainLength && !identity->Domain)) return SEC_E_LOGON_DENIED;
+    for (i = 0; i < len; ++i)
+        if (identity->User[i] != (unsigned char)t->user[i]) return SEC_E_LOGON_DENIED;
+    if (!(sam = SamOpen(t->sam, TRUE))) return SEC_E_LOGON_DENIED;
+    entry = SamLookupUserA(sam, t->user, (UINT32)len, NULL, 0);
+    ok = entry && valid_nt_hash(entry->NtHash) &&
+         NTOWFv2FromHashW(entry->NtHash, (LPCWSTR)identity->User,
+                          identity->UserLength * sizeof(WCHAR), (LPCWSTR)identity->Domain,
+                          identity->DomainLength * sizeof(WCHAR), hash);
+    if (entry) SamFreeEntry(sam, entry);
+    SamClose(sam);
+    if (!ok) return SEC_E_LOGON_DENIED;
+    ctx->account_key_supplied = 1;
+    fprintf(stderr, "winerdp: supplied NTLM response key for configured account\n");
+    return SEC_E_OK;
+}
+#endif
+
 /* Called only after FreeRDP has completed CredSSP. Never authorize a
  * TLS-only or legacy RDP peer, even if negotiation changes unexpectedly. */
 #if FREERDP_VERSION_MAJOR >= 3
@@ -228,6 +280,15 @@ static BOOL logon(freerdp_peer *peer, const SEC_WINNT_AUTH_IDENTITY *identity, B
 static BOOL logon(freerdp_peer *peer, SEC_WINNT_AUTH_IDENTITY *identity, BOOL automatic)
 #endif
 {
+#ifdef RDP_NTLM_IDENTITY_CALLBACK
+    struct peer_context *ctx = (struct peer_context *)peer->context;
+
+    if (!automatic || !ctx->account_key_supplied)
+    {
+        fprintf(stderr, "winerdp: rejected logon without completed NLA for configured NTLM account\n");
+        return FALSE;
+    }
+#else
     struct rdp_transport *t = peer->ContextExtra;
     size_t len = strlen(t->user), i;
 
@@ -244,6 +305,7 @@ static BOOL logon(freerdp_peer *peer, SEC_WINNT_AUTH_IDENTITY *identity, BOOL au
             fprintf(stderr, "winerdp: logon account does not match configured user\n");
             return FALSE;
         }
+#endif
     fprintf(stderr, "winerdp: NLA logon account accepted\n");
     return TRUE;
 }
@@ -344,6 +406,9 @@ static BOOL setup_peer(freerdp_peer *peer, struct rdp_transport *t)
         !freerdp_settings_set_bool(settings, FreeRDP_RefreshRect, TRUE) ||
         !freerdp_settings_set_bool(settings, FreeRDP_SuppressOutput, TRUE)) return FALSE;
 
+#ifdef RDP_NTLM_IDENTITY_CALLBACK
+    peer->SspiNtlmHashCallback = ntlm_hash;
+#endif
     peer->Logon = logon;
     peer->PostConnect = post_connect;
     peer->Activate = activate;
