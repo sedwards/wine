@@ -26,6 +26,7 @@
 #include <windows.h>
 #include <winternl.h>
 #include <winreg.h>
+#include <tlhelp32.h>
 #include "wine/test.h"
 #include "wine/rbtree.h"
 
@@ -230,6 +231,7 @@ typedef struct
 struct debugger_context
 {
     DWORD pid;
+    BOOL continue_native_breakpoints;
     DEBUG_EVENT ev;
     unsigned process_cnt;
     unsigned dll_cnt;
@@ -330,6 +332,67 @@ static void set_thread_context_(unsigned line, struct debugger_context *ctx, str
     ok_(__FILE__,line)(ret, "SetThreadContext failed: %lu\n", GetLastError());
 }
 
+static void *debuggee_ntdll(DWORD pid)
+{
+#if defined(__riscv) && __riscv_xlen == 64
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid);
+    MODULEENTRY32W module = { sizeof(module) };
+    void *base = NULL;
+    if (snapshot != INVALID_HANDLE_VALUE)
+    {
+        if (Module32FirstW(snapshot, &module))
+            do
+            {
+                if (!wcsicmp(module.szModule, L"ntdll.dll"))
+                {
+                    base = module.modBaseAddr;
+                    break;
+                }
+            } while (Module32NextW(snapshot, &module));
+        CloseHandle(snapshot);
+    }
+    ok(base != NULL, "Cannot resolve remote ntdll for pid %lu\n", pid);
+    return base;
+#else
+    return ntdll;
+#endif
+}
+
+static void *debuggee_breakpoint(DWORD pid)
+{
+    void *base = debuggee_ntdll(pid);
+    return base ? (void *)((ULONG_PTR)base + (ULONG_PTR)pDbgBreakPoint - (ULONG_PTR)ntdll) : NULL;
+}
+
+#if defined(__riscv) && __riscv_xlen == 64
+static void continue_native_breakpoint(const DEBUG_EVENT *ev)
+{
+    HANDLE thread, process;
+    CONTEXT context = {0};
+    DWORD opcode = 0;
+    SIZE_T bytes;
+    void *address = ev->u.Exception.ExceptionRecord.ExceptionAddress;
+
+    if (ev->dwDebugEventCode != EXCEPTION_DEBUG_EVENT ||
+        ev->u.Exception.ExceptionRecord.ExceptionCode != EXCEPTION_BREAKPOINT ||
+        !ev->u.Exception.dwFirstChance) return;
+    thread = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, ev->dwThreadId);
+    process = OpenProcess(PROCESS_VM_READ, FALSE, ev->dwProcessId);
+    context.ContextFlags = CONTEXT_CONTROL;
+    if (thread && process && GetThreadContext(thread, &context) && context.Pc == (ULONG_PTR)address)
+    {
+        if (ReadProcessMemory(process, address, &opcode, 2, &bytes) && bytes == 2 && opcode == 0x9002)
+            context.Pc += 2;
+        else if (ReadProcessMemory(process, address, &opcode, 4, &bytes) && bytes == 4 && opcode == 0x00100073)
+            context.Pc += 4;
+        if (context.Pc != (ULONG_PTR)address)
+            ok(SetThreadContext(thread, &context), "Cannot advance remote breakpoint: %lu\n", GetLastError());
+    }
+    if (thread) CloseHandle(thread);
+    if (process) CloseHandle(process);
+}
+#endif
+
 #define WAIT_EVENT_TIMEOUT 20000
 #define POLL_EVENT_TIMEOUT 200
 
@@ -344,6 +407,9 @@ static void next_event_(unsigned line, struct debugger_context *ctx, unsigned ti
     {
         if (ctx->process_cnt && ctx->ev.dwDebugEventCode != -1)
         {
+#if defined(__riscv) && __riscv_xlen == 64
+            if (ctx->continue_native_breakpoints) continue_native_breakpoint(&ctx->ev);
+#endif
             ret = ContinueDebugEvent(ctx->ev.dwProcessId, ctx->ev.dwThreadId, DBG_CONTINUE);
             ok_(__FILE__,line)(ret, "ContinueDebugEvent failed, last error %ld.\n", GetLastError());
         }
@@ -452,7 +518,7 @@ static void process_attach_events(struct debugger_context *ctx, BOOL pass_except
     if (ctx->ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT) /* Vista+ reports ntdll.dll before reporting threads */
     {
         ok(ctx->ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT, "dwDebugEventCode = %ld\n", ctx->ev.dwDebugEventCode);
-        ok(ctx->ev.u.LoadDll.lpBaseOfDll == ntdll, "The first reported DLL is not ntdll.dll\n");
+        ok(ctx->ev.u.LoadDll.lpBaseOfDll == debuggee_ntdll(ctx->ev.dwProcessId), "The first reported DLL is not ntdll.dll\n");
         next_event(ctx, 0);
     }
 
@@ -473,7 +539,7 @@ static void process_attach_events(struct debugger_context *ctx, BOOL pass_except
 
         next_event(ctx, WAIT_EVENT_TIMEOUT);
         if (ctx->ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT)
-            ok(ctx->ev.u.LoadDll.lpBaseOfDll != ntdll, "ntdll.dll reported out of order\n");
+            ok(ctx->ev.u.LoadDll.lpBaseOfDll != debuggee_ntdll(ctx->ev.dwProcessId), "ntdll.dll reported out of order\n");
     } while (ctx->ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT || ctx->ev.dwDebugEventCode == UNLOAD_DLL_DEBUG_EVENT);
     ok(ctx->dll_cnt > 2, "dll_cnt = %d\n", ctx->dll_cnt);
 
@@ -502,7 +568,7 @@ static void process_attach_events(struct debugger_context *ctx, BOOL pass_except
         ok(ctx->ev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT, "dwDebugEventCode = %ld\n", ctx->ev.dwDebugEventCode);
         ok(ctx->ev.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_BREAKPOINT, "ExceptionCode = %lx\n",
            ctx->ev.u.Exception.ExceptionRecord.ExceptionCode);
-        ok(ctx->ev.u.Exception.ExceptionRecord.ExceptionAddress == pDbgBreakPoint, "ExceptionAddress != DbgBreakPoint\n");
+        ok(ctx->ev.u.Exception.ExceptionRecord.ExceptionAddress == debuggee_breakpoint(ctx->ev.dwProcessId), "ExceptionAddress != DbgBreakPoint\n");
 
         if (pass_exception)
         {
@@ -1395,16 +1461,20 @@ static void test_debug_children(const char *name, DWORD flag, BOOL debug_child, 
     free(cmd);
     if (!flag)
     {
-        WaitForSingleObject(event_init, INFINITE);
+        DWORD wait = WaitForSingleObject(event_init, WAIT_EVENT_TIMEOUT);
+        ok(wait == WAIT_OBJECT_0, "Timed out waiting for debuggee initialization: %lu\n", wait);
+        if (wait != WAIT_OBJECT_0) goto failed_debuggee;
         Sleep(100);
         ret = DebugActiveProcess(pi.dwProcessId);
         ok(ret, "DebugActiveProcess failed, last error %ld.\n", GetLastError());
+        if (!ret) goto failed_debuggee;
     }
 
     ret = pCheckRemoteDebuggerPresent(pi.hProcess, &debug);
     ok(ret, "CheckRemoteDebuggerPresent failed, last error %ld.\n", GetLastError());
     ok(debug, "Expected debug != 0, got %x.\n", debug);
 
+    ctx.continue_native_breakpoints = TRUE;
     trace("starting debugger loop\n");
 
     if (flag)
@@ -1429,7 +1499,7 @@ static void test_debug_children(const char *name, DWORD flag, BOOL debug_child, 
 
         /* Except for wxppro and w2008, the initial breakpoint is now somewhere else, possibly within LdrInitShimEngineDynamic,
          * It's also catching exceptions and ContinueDebugEvent(DBG_EXCEPTION_NOT_HANDLED) should not crash the child now */
-        ok(ctx.ev.u.Exception.ExceptionRecord.ExceptionAddress != pDbgBreakPoint, "ExceptionAddress == pDbgBreakPoint\n");
+        ok(ctx.ev.u.Exception.ExceptionRecord.ExceptionAddress != debuggee_breakpoint(ctx.ev.dwProcessId), "ExceptionAddress == pDbgBreakPoint\n");
 
         if (pass_exception)
         {
@@ -1463,7 +1533,7 @@ static void test_debug_children(const char *name, DWORD flag, BOOL debug_child, 
         ok(ctx.ev.dwThreadId == last_thread, "unexpected thread\n");
         ok(ctx.ev.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_BREAKPOINT, "ExceptionCode = %lx\n",
            ctx.ev.u.Exception.ExceptionRecord.ExceptionCode);
-        ok(ctx.ev.u.Exception.ExceptionRecord.ExceptionAddress == pDbgBreakPoint, "ExceptionAddress != DbgBreakPoint\n");
+        ok(ctx.ev.u.Exception.ExceptionRecord.ExceptionAddress == debuggee_breakpoint(ctx.ev.dwProcessId), "ExceptionAddress != DbgBreakPoint\n");
 
         ret = SetEvent(event_attach);
         ok(ret, "SetEvent failed, last error %ld.\n", GetLastError());
@@ -1481,6 +1551,7 @@ static void test_debug_children(const char *name, DWORD flag, BOOL debug_child, 
            || ctx.ev.dwDebugEventCode == CREATE_THREAD_DEBUG_EVENT || ctx.ev.dwDebugEventCode == EXIT_THREAD_DEBUG_EVENT);
 
     ok(ctx.ev.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT, "dwDebugEventCode = %ld\n", ctx.ev.dwDebugEventCode);
+    if (ctx.ev.dwDebugEventCode != EXIT_PROCESS_DEBUG_EVENT) goto failed_debuggee;
     ret = ContinueDebugEvent(ctx.ev.dwProcessId, ctx.ev.dwThreadId, DBG_CONTINUE);
     ok(ret, "ContinueDebugEvent failed, last error %ld.\n", GetLastError());
 
@@ -1501,6 +1572,19 @@ static void test_debug_children(const char *name, DWORD flag, BOOL debug_child, 
 
     ret = DeleteFileA(blackbox_file);
     ok(ret, "DeleteFileA failed, last error %ld.\n", GetLastError());
+    return;
+
+failed_debuggee:
+    TerminateProcess(pi.hProcess, 1);
+    if (ctx.process_cnt && ctx.ev.dwDebugEventCode != -1)
+        ContinueDebugEvent(ctx.ev.dwProcessId, ctx.ev.dwThreadId, DBG_CONTINUE);
+    DebugActiveProcessStop(pi.dwProcessId);
+    WaitForSingleObject(pi.hProcess, 5000);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(event_init);
+    CloseHandle(event_attach);
+    DeleteFileA(blackbox_file);
 }
 
 static void wait_debugger(HANDLE event, unsigned int cnt)
