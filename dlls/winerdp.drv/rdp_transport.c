@@ -93,7 +93,7 @@ struct rdp_transport
     time_t handshake_start;
     int active, stats_enabled;
 #ifdef HAVE_FREERDP_GFX
-    int gfx_requested, avc_requested, avc444_requested, hw_requested, async_requested, video_content;
+    int gfx_requested, avc_requested, avc444_requested, hw_requested, async_requested, video_content, gfx_adaptive;
     unsigned int fps, bitrate, gfx_max_inflight;
     uint64_t gfx_rate_limit;
 #endif
@@ -114,6 +114,7 @@ struct gfx_encode_job
     const struct rdp_framebuffer *snapshot;
     RECTANGLE_16 rect;
     int full, reset, result;
+    unsigned int bitrate;
     uint64_t elapsed;
     RDPGFX_AVC420_BITMAP_STREAM avc;
     RDPGFX_AVC444_BITMAP_STREAM avc444;
@@ -138,7 +139,9 @@ struct peer_context
     int gfx_open, gfx_ready, gfx_disabled, gfx_inflight, gfx_have_frame, gfx_have_snapshot;
     UINT32 gfx_frame;
     uint64_t gfx_serial, gfx_started, gfx_rtt_ns;
-    uint64_t gfx_next_ns, gfx_budget_ns;
+    uint64_t gfx_next_ns, gfx_budget_ns, gfx_adapt_at, gfx_min_rtt_ns;
+    unsigned int gfx_target_bitrate;
+    int gfx_congested;
     unsigned int gfx_empty_retries;
     int gfx_avc444;
     int gfx_reset_encoder, gfx_thread_started, gfx_thread_stop;
@@ -150,6 +153,7 @@ struct peer_context
     struct gfx_encode_job gfx_job;
     struct { UINT32 id; uint64_t sent_at; } gfx_pending[4];
     unsigned int gfx_head, gfx_window;
+    uint64_t gfx_last_ack_ns;
 #ifdef HAVE_FREERDP_AUDIO
     RdpsndServerContext *sound;
     int audio_tried, audio_ready;
@@ -185,6 +189,12 @@ static void report_transport_stats(struct peer_context *ctx)
             ctx->stats_encode_ns / (ctx->stats_encode_count * 1e6) : 0.0,
             ctx->stats_copy_bytes / (seconds * 1e6), ctx->stats_dirty_pixels / (seconds * 1e6),
             (unsigned long long)ctx->stats_nochange, (unsigned long long)ctx->stats_coalesced);
+#ifdef HAVE_FREERDP_GFX
+    if (ctx->gfx_ready)
+        fprintf(stderr, "winerdp: gfx stats ack_ms %.2f inflight %d/%u target_kbps %u\n",
+                ctx->gfx_rtt_ns / 1e6, ctx->gfx_inflight, ctx->gfx_window,
+                ctx->gfx_target_bitrate / 1000);
+#endif
     ctx->stats_since = now;
     ctx->stats_tiles = ctx->stats_bytes = ctx->stats_blocked = 0;
     ctx->stats_frames = ctx->stats_acks = ctx->stats_encode_ns = ctx->stats_encode_count = 0;
@@ -481,6 +491,10 @@ static UINT gfx_ack(RdpgfxServerContext *gfx, const RDPGFX_FRAME_ACKNOWLEDGE_PDU
         slot = (ctx->gfx_head + i) % 4;
         if (ctx->gfx_pending[slot].id != ack->frameId) continue;
         rtt = now - ctx->gfx_pending[slot].sent_at;
+        ctx->gfx_last_ack_ns = now;
+        if (!ctx->gfx_min_rtt_ns || rtt < ctx->gfx_min_rtt_ns) ctx->gfx_min_rtt_ns = rtt;
+        if (ack->queueDepth == SUSPEND_FRAME_ACKNOWLEDGEMENT || ack->queueDepth > 262144 ||
+            rtt > ctx->gfx_min_rtt_ns + 50000000ULL) ctx->gfx_congested = 1;
         ctx->gfx_rtt_ns = ctx->gfx_rtt_ns ? (7 * ctx->gfx_rtt_ns + rtt) / 8 : rtt;
         ctx->gfx_head = (slot + 1) % 4;
         ctx->gfx_inflight -= i + 1;
@@ -506,14 +520,14 @@ static UINT gfx_ack(RdpgfxServerContext *gfx, const RDPGFX_FRAME_ACKNOWLEDGE_PDU
 
 /* A new encoder is necessary on a full refresh. FreeRDP 3.33's reset
  * reallocates YUV buffers but does not clear all change-detection state. */
-static H264_CONTEXT *gfx_new_encoder(struct rdp_transport *t)
+static H264_CONTEXT *gfx_try_encoder(struct rdp_transport *t, unsigned int bitrate, int hardware)
 {
     H264_CONTEXT *encoder = h264_context_new(TRUE);
 
     if (encoder &&
-        (!h264_context_set_option(encoder, H264_CONTEXT_OPTION_HW_ACCEL, t->hw_requested) ||
+        (!h264_context_set_option(encoder, H264_CONTEXT_OPTION_HW_ACCEL, hardware) ||
          !h264_context_set_option(encoder, H264_CONTEXT_OPTION_RATECONTROL, H264_RATECONTROL_VBR) ||
-         !h264_context_set_option(encoder, H264_CONTEXT_OPTION_BITRATE, t->bitrate) ||
+         !h264_context_set_option(encoder, H264_CONTEXT_OPTION_BITRATE, bitrate) ||
          !h264_context_set_option(encoder, H264_CONTEXT_OPTION_FRAMERATE, t->fps) ||
          !h264_context_set_option(encoder, H264_CONTEXT_OPTION_USAGETYPE,
                                   t->video_content ? H264_CAMERA_VIDEO_REAL_TIME : H264_SCREEN_CONTENT_REAL_TIME) ||
@@ -521,6 +535,18 @@ static H264_CONTEXT *gfx_new_encoder(struct rdp_transport *t)
     {
         h264_context_free(encoder);
         encoder = NULL;
+    }
+    return encoder;
+}
+
+static H264_CONTEXT *gfx_new_encoder(struct rdp_transport *t, unsigned int bitrate)
+{
+    H264_CONTEXT *encoder = gfx_try_encoder(t, bitrate, t->hw_requested);
+
+    if (!encoder && t->hw_requested)
+    {
+        fprintf(stderr, "winerdp: hardware encoder request failed, trying software H.264\n");
+        encoder = gfx_try_encoder(t, bitrate, 0);
     }
     return encoder;
 }
@@ -540,8 +566,10 @@ static void gfx_encode(struct peer_context *ctx)
     if (job->reset)
     {
         h264_context_free(ctx->encoder);
-        if (!(ctx->encoder = gfx_new_encoder(t))) goto done;
+        if (!(ctx->encoder = gfx_new_encoder(t, job->bitrate))) goto done;
     }
+    if (h264_context_get_option(ctx->encoder, H264_CONTEXT_OPTION_BITRATE) != job->bitrate &&
+        !h264_context_set_option(ctx->encoder, H264_CONTEXT_OPTION_BITRATE, job->bitrate)) goto done;
     if (ctx->gfx_avc444)
     {
         RDPGFX_AVC444_BITMAP_STREAM *avc = &job->avc444;
@@ -724,7 +752,8 @@ static UINT gfx_caps(RdpgfxServerContext *gfx, const RDPGFX_CAPS_ADVERTISE_PDU *
         }
     }
     if (!caps.version) return ERROR_NOT_SUPPORTED;
-    if (avc && t->avc_requested) ctx->encoder = gfx_new_encoder(t);
+    ctx->gfx_target_bitrate = t->bitrate;
+    if (avc && t->avc_requested) ctx->encoder = gfx_new_encoder(t, ctx->gfx_target_bitrate);
     ctx->gfx_avc444 = ctx->encoder && t->avc444_requested && caps.version >= RDPGFX_CAPVERSION_10;
     if (!ctx->encoder)
     {
@@ -753,6 +782,7 @@ static UINT gfx_caps(RdpgfxServerContext *gfx, const RDPGFX_CAPS_ADVERTISE_PDU *
     }
     ctx->gfx_ready = 1;
     ctx->gfx_window = 1;
+    ctx->gfx_adapt_at = monotonic_ns();
     fprintf(stderr, "winerdp: RDPGFX surface ready, codec %s, max in-flight %u\n",
             ctx->encoder ? (ctx->gfx_avc444 ? "AVC444" : "AVC420") : "uncompressed", t->gfx_max_inflight);
     return CHANNEL_RC_OK;
@@ -1029,7 +1059,7 @@ static BOOL gfx_emit(freerdp_peer *peer, struct rdp_framebuffer *snapshot,
         ctx->gfx_budget_ns = monotonic_ns() + (delay > 1000000000ULL ? 1000000000ULL : delay);
     }
     if (!ctx->gfx_have_frame)
-        fprintf(stderr, "winerdp: first RDPGFX frame submitted (hardware encoder %u)\n",
+        fprintf(stderr, "winerdp: first RDPGFX frame submitted (hardware encoder option %u)\n",
                 ctx->encoder ? h264_context_get_option(ctx->encoder, H264_CONTEXT_OPTION_HW_ACCEL) : 0);
     ctx->gfx_have_frame = 1;
     ctx->gfx_serial = snapshot->serial;
@@ -1066,6 +1096,7 @@ static BOOL gfx_finish_encode(freerdp_peer *peer, struct rdp_framebuffer *snapsh
         if (peer->IsWriteBlocked(peer))
         {
             ++ctx->stats_blocked;
+            ctx->gfx_congested = 1;
             return peer->DrainOutputBuffer(peer) >= 0;
         }
         cmd.surfaceId = 1;
@@ -1091,6 +1122,30 @@ static BOOL gfx_finish_encode(freerdp_peer *peer, struct rdp_framebuffer *snapsh
     return ok;
 }
 
+/* Optional AIMD controller. FreeRDP backends differ in whether they
+ * apply a live bitrate change (OpenH264 supports it). This is a codec
+ * request, not an enforced network bandwidth guarantee. */
+static void gfx_adapt_bitrate(struct peer_context *ctx, struct rdp_transport *t, uint64_t now)
+{
+    unsigned int target = ctx->gfx_target_bitrate, floor = t->bitrate / 4;
+
+    if (!t->gfx_adaptive || now - ctx->gfx_adapt_at < 1000000000ULL) return;
+    if (floor < 1000000) floor = 1000000;
+    if (ctx->gfx_congested)
+    {
+        target = target * 3 / 4;
+        if (target < floor) target = floor;
+    }
+    else if (ctx->gfx_last_ack_ns && now - ctx->gfx_last_ack_ns < 1000000000ULL)
+    {
+        target += t->bitrate / 20;
+        if (target > t->bitrate) target = t->bitrate;
+    }
+    ctx->gfx_target_bitrate = target;
+    ctx->gfx_congested = 0;
+    ctx->gfx_adapt_at = now;
+}
+
 static BOOL gfx_send(freerdp_peer *peer, struct rdp_framebuffer *snapshot, struct rdp_framebuffer *sent)
 {
     struct peer_context *ctx = (struct peer_context *)peer->context;
@@ -1104,6 +1159,7 @@ static BOOL gfx_send(freerdp_peer *peer, struct rdp_framebuffer *snapshot, struc
     if (!ctx->gfx_ready || !peer->authenticated) return TRUE;
     if (!ctx->suppress && ctx->gfx_inflight &&
         now - ctx->gfx_pending[ctx->gfx_head].sent_at >= 5000000000ULL) return FALSE;
+    gfx_adapt_bitrate(ctx, t, now);
     state = gfx_state(ctx);
     if (state == GFX_JOB_WORK) return TRUE;
     if (state == GFX_JOB_READY) return gfx_finish_encode(peer, snapshot);
@@ -1113,6 +1169,7 @@ static BOOL gfx_send(freerdp_peer *peer, struct rdp_framebuffer *snapshot, struc
     if (peer->IsWriteBlocked(peer))
     {
         ++ctx->stats_blocked;
+            ctx->gfx_congested = 1;
         return peer->DrainOutputBuffer(peer) >= 0;
     }
     pthread_mutex_lock(&t->mutex);
@@ -1154,6 +1211,7 @@ static BOOL gfx_send(freerdp_peer *peer, struct rdp_framebuffer *snapshot, struc
         job->snapshot = snapshot;
         job->rect = (RECTANGLE_16){dirty.left, dirty.top, dirty.right, dirty.bottom};
         job->full = force_full;
+        job->bitrate = ctx->gfx_target_bitrate;
         job->reset = ctx->gfx_reset_encoder || (force_full && (ctx->gfx_have_frame || ctx->gfx_empty_retries));
         ctx->gfx_reset_encoder = 0;
         if (ctx->gfx_thread_started)
@@ -1715,6 +1773,7 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
         const char *rate = getenv("WINE_RDP_GFX_MAX_MBPS");
         const char *async = getenv("WINE_RDP_GFX_ASYNC");
         const char *content = getenv("WINE_RDP_GFX_CONTENT");
+        const char *adaptive = getenv("WINE_RDP_GFX_ADAPTIVE");
         unsigned long parsed;
 
         t->gfx_requested = gfx && (!strcmp(gfx, "raw") || !strcmp(gfx, "avc420") || !strcmp(gfx, "hw") ||
@@ -1723,6 +1782,7 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
         t->avc444_requested = gfx && !strcmp(gfx, "avc444");
         t->hw_requested = gfx && !strcmp(gfx, "hw");
         t->video_content = content && !strcmp(content, "video");
+        t->gfx_adaptive = adaptive && !strcmp(adaptive, "1");
         t->async_requested = async && !strcmp(async, "1");
         t->fps = 60;
         t->bitrate = 10000000;

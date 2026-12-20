@@ -1284,8 +1284,10 @@ static void CALLBACK rdp_desktop_timer( HWND hwnd, UINT msg, UINT_PTR id, DWORD 
     if (rdp_frequency && QueryPerformanceCounter( &now ))
     {
         if (now.QuadPart < rdp_deadline) return;
-        /* Drop missed deadlines rather than running a backlog of frames. */
-        rdp_deadline = now.QuadPart + rdp_interval;
+        /* Preserve the cadence despite millisecond wait rounding.
+         * Drop missed deadlines rather than replaying stale ticks. */
+        if (now.QuadPart - rdp_deadline >= rdp_interval) rdp_deadline = now.QuadPart;
+        rdp_deadline += rdp_interval;
     }
     rdp_in_tick = TRUE;
     update_rdp_background();
