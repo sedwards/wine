@@ -92,6 +92,34 @@ void rdp_fb_clear_damage(struct rdp_framebuffer *fb)
     memset(&fb->damage, 0, sizeof(fb->damage));
 }
 
+int rdp_fb_copy_rect(struct rdp_framebuffer *dst, const struct rdp_framebuffer *src,
+                     struct rdp_rect rect)
+{
+    size_t offset, bytes;
+    int y;
+
+    if (!dst->pixels || !src->pixels || dst->width != src->width || dst->height != src->height ||
+        dst->stride != src->stride || dst->size != src->size ||
+        rect.left < 0 || rect.top < 0 || rect.right > (int32_t)src->width ||
+        rect.bottom > (int32_t)src->height || empty(rect)) return 0;
+    bytes = (rect.right - rect.left) * 4;
+    for (y = rect.top; y < rect.bottom; ++y)
+    {
+        offset = (size_t)y * dst->stride + rect.left * 4;
+        memcpy(dst->pixels + offset, src->pixels + offset, bytes);
+    }
+    /* Union changes without altering the producer's frame sequence. */
+    if (empty(dst->damage)) dst->damage = rect;
+    else
+    {
+        if (rect.left < dst->damage.left) dst->damage.left = rect.left;
+        if (rect.top < dst->damage.top) dst->damage.top = rect.top;
+        if (rect.right > dst->damage.right) dst->damage.right = rect.right;
+        if (rect.bottom > dst->damage.bottom) dst->damage.bottom = rect.bottom;
+    }
+    return 1;
+}
+
 void rdp_fb_clear(struct rdp_framebuffer *fb, uint8_t blue, uint8_t green, uint8_t red)
 {
     size_t i;

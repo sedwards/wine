@@ -92,6 +92,23 @@ int main(void)
     }
     rdp_fb_destroy(&src);
     rdp_fb_destroy(&dst);
+    /* Consecutive publication copies accumulate disjoint dirty bounds.
+     * A consumer can copy the union without changing frame serials. */
+    assert(rdp_fb_init(&src, 8, 8));
+    assert(rdp_fb_init(&dst, 8, 8));
+    rdp_fb_clear(&src, 1, 2, 3);
+    assert(rdp_fb_copy_rect(&dst, &src, (struct rdp_rect){1, 1, 3, 3}));
+    assert(rdp_fb_copy_rect(&dst, &src, (struct rdp_rect){5, 4, 7, 6}));
+    assert(dst.damage.left == 1 && dst.damage.top == 1 && dst.damage.right == 7 && dst.damage.bottom == 6);
+    assert(dst.serial == 0);
+    assert(!memcmp(dst.pixels + dst.stride + 4, src.pixels + src.stride + 4, 8));
+    assert(dst.pixels[0] == 0 && dst.pixels[3] == 0);
+    assert(!rdp_fb_copy_rect(&dst, &src, (struct rdp_rect){-1, 0, 4, 4}));
+    assert(!rdp_fb_copy_rect(&dst, &src, (struct rdp_rect){0, 0, 9, 8}));
+    rdp_fb_clear_damage(&dst);
+    assert(!dst.damage.right);
+    rdp_fb_destroy(&src);
+    rdp_fb_destroy(&dst);
     puts("RDP framebuffer tests passed");
     return 0;
 }

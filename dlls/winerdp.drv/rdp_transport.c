@@ -112,13 +112,15 @@ struct peer_context
     unsigned int refresh_tiles;
     uint64_t stats_since, stats_tiles, stats_bytes, stats_blocked;
     uint64_t stats_frames, stats_acks, stats_encode_ns, stats_encode_count;
+    uint64_t stats_copy_bytes, stats_dirty_pixels, stats_nochange;
 #ifdef HAVE_FREERDP_GFX
     HANDLE vcm;
     RdpgfxServerContext *gfx;
     H264_CONTEXT *encoder;
-    int gfx_open, gfx_ready, gfx_disabled, gfx_inflight, gfx_have_frame;
+    int gfx_open, gfx_ready, gfx_disabled, gfx_inflight, gfx_have_frame, gfx_have_snapshot;
     UINT32 gfx_frame;
     uint64_t gfx_serial, gfx_started, gfx_rtt_ns;
+    unsigned int gfx_empty_retries;
     struct { UINT32 id; uint64_t sent_at; } gfx_pending[4];
     unsigned int gfx_head, gfx_window;
 #ifdef HAVE_FREERDP_AUDIO
@@ -149,14 +151,17 @@ static void report_transport_stats(struct peer_context *ctx)
     if (now - ctx->stats_since < 1000000000) return;
     seconds = (now - ctx->stats_since) / 1e9;
     fprintf(stderr, "winerdp: transport stats tiles/s %.1f payload_mbps %.3f blocked_iterations %llu "
-            "gfx_frames/s %.1f gfx_acks/s %.1f encode_ms %.3f\n",
+            "gfx_frames/s %.1f gfx_acks/s %.1f encode_ms %.3f copy_MB/s %.2f dirty_Mpixels/s %.2f nochange %llu\n",
             ctx->stats_tiles / seconds, ctx->stats_bytes * 8 / (seconds * 1e6),
             (unsigned long long)ctx->stats_blocked, ctx->stats_frames / seconds,
             ctx->stats_acks / seconds, ctx->stats_encode_count ?
-            ctx->stats_encode_ns / (ctx->stats_encode_count * 1e6) : 0.0);
+            ctx->stats_encode_ns / (ctx->stats_encode_count * 1e6) : 0.0,
+            ctx->stats_copy_bytes / (seconds * 1e6), ctx->stats_dirty_pixels / (seconds * 1e6),
+            (unsigned long long)ctx->stats_nochange);
     ctx->stats_since = now;
     ctx->stats_tiles = ctx->stats_bytes = ctx->stats_blocked = 0;
     ctx->stats_frames = ctx->stats_acks = ctx->stats_encode_ns = ctx->stats_encode_count = 0;
+    ctx->stats_copy_bytes = ctx->stats_dirty_pixels = ctx->stats_nochange = 0;
 }
 
 int rdp_transport_probe(void)
@@ -472,6 +477,26 @@ static UINT gfx_ack(RdpgfxServerContext *gfx, const RDPGFX_FRAME_ACKNOWLEDGE_PDU
     return CHANNEL_RC_OK;
 }
 
+/* A new encoder is necessary on a full refresh. FreeRDP 3.33's reset
+ * reallocates YUV buffers but does not clear all change-detection state. */
+static H264_CONTEXT *gfx_new_encoder(struct rdp_transport *t)
+{
+    H264_CONTEXT *encoder = h264_context_new(TRUE);
+
+    if (encoder &&
+        (!h264_context_set_option(encoder, H264_CONTEXT_OPTION_HW_ACCEL, t->hw_requested) ||
+         !h264_context_set_option(encoder, H264_CONTEXT_OPTION_RATECONTROL, H264_RATECONTROL_VBR) ||
+         !h264_context_set_option(encoder, H264_CONTEXT_OPTION_BITRATE, t->bitrate) ||
+         !h264_context_set_option(encoder, H264_CONTEXT_OPTION_FRAMERATE, t->fps) ||
+         !h264_context_set_option(encoder, H264_CONTEXT_OPTION_USAGETYPE, H264_SCREEN_CONTENT_REAL_TIME) ||
+         !h264_context_reset(encoder, t->width, t->height)))
+    {
+        h264_context_free(encoder);
+        encoder = NULL;
+    }
+    return encoder;
+}
+
 static UINT gfx_caps(RdpgfxServerContext *gfx, const RDPGFX_CAPS_ADVERTISE_PDU *advertise)
 {
     struct peer_context *ctx = gfx->custom;
@@ -517,20 +542,7 @@ static UINT gfx_caps(RdpgfxServerContext *gfx, const RDPGFX_CAPS_ADVERTISE_PDU *
         }
     }
     if (!caps.version) return ERROR_NOT_SUPPORTED;
-    if (avc && t->avc_requested)
-    {
-        ctx->encoder = h264_context_new(TRUE);
-        if (ctx->encoder &&
-            (!h264_context_set_option(ctx->encoder, H264_CONTEXT_OPTION_HW_ACCEL, t->hw_requested) ||
-             !h264_context_set_option(ctx->encoder, H264_CONTEXT_OPTION_RATECONTROL, H264_RATECONTROL_VBR) ||
-             !h264_context_set_option(ctx->encoder, H264_CONTEXT_OPTION_BITRATE, t->bitrate) ||
-             !h264_context_set_option(ctx->encoder, H264_CONTEXT_OPTION_FRAMERATE, t->fps) ||
-             !h264_context_reset(ctx->encoder, t->width, t->height)))
-        {
-            h264_context_free(ctx->encoder);
-            ctx->encoder = NULL;
-        }
-    }
+    if (avc && t->avc_requested) ctx->encoder = gfx_new_encoder(t);
     if (!ctx->encoder)
     {
         if (caps.version == RDPGFX_CAPVERSION_81) caps.flags &= ~RDPGFX_CAPS_FLAG_AVC420_ENABLED;
@@ -809,7 +821,9 @@ static BOOL gfx_send(freerdp_peer *peer, struct rdp_framebuffer *snapshot)
     RDPGFX_START_FRAME_PDU start = {0};
     RDPGFX_END_FRAME_PDU end = {0};
     RDPGFX_AVC420_BITMAP_STREAM avc = {0};
-    RECTANGLE_16 rect = {0, 0, snapshot->width, snapshot->height};
+    struct rdp_rect full = {0, 0, snapshot->width, snapshot->height}, dirty;
+    RECTANGLE_16 rect;
+    int force_full, nochange;
     UINT rc;
     INT32 encoded;
     unsigned int slot;
@@ -821,14 +835,29 @@ static BOOL gfx_send(freerdp_peer *peer, struct rdp_framebuffer *snapshot)
     if (ctx->gfx_inflight >= ctx->gfx_window || (ctx->refresh && ctx->gfx_inflight)) return TRUE;
     if (peer->IsWriteBlocked(peer)) return peer->DrainOutputBuffer(peer) >= 0;
     pthread_mutex_lock(&t->mutex);
-    if (ctx->gfx_have_frame && ctx->gfx_serial == t->latest.serial && !ctx->refresh)
+    if (!t->have_latest || (ctx->gfx_have_snapshot && snapshot->serial == t->latest.serial && !ctx->refresh))
     {
         pthread_mutex_unlock(&t->mutex);
         return TRUE;
     }
-    memcpy(snapshot->pixels, t->latest.pixels, snapshot->size);
+    force_full = !ctx->gfx_have_frame || ctx->refresh;
+    dirty = !ctx->gfx_have_snapshot || force_full ? full : t->latest.damage;
+    rdp_fb_clear_damage(snapshot);
+    if (!rdp_fb_copy_rect(snapshot, &t->latest, dirty))
+    {
+        dirty = full;
+        rdp_fb_copy_rect(snapshot, &t->latest, full);
+    }
     snapshot->serial = t->latest.serial;
+    ctx->gfx_have_snapshot = 1;
+    rdp_fb_clear_damage(&t->latest);
     pthread_mutex_unlock(&t->mutex);
+    ctx->stats_copy_bytes += (uint64_t)(dirty.right - dirty.left) * (dirty.bottom - dirty.top) * 4;
+    ctx->stats_dirty_pixels += (uint64_t)(dirty.right - dirty.left) * (dirty.bottom - dirty.top);
+    rect.left = dirty.left;
+    rect.top = dirty.top;
+    rect.right = dirty.right;
+    rect.bottom = dirty.bottom;
     cmd.surfaceId = 1;
     cmd.format = PIXEL_FORMAT_BGRX32;
     cmd.width = cmd.right = snapshot->width;
@@ -842,18 +871,33 @@ static BOOL gfx_send(freerdp_peer *peer, struct rdp_framebuffer *snapshot)
 
         /* Reset on a requested refresh to regenerate a decoder entry
          * point; never reuse encoded data after a failed submission. */
-        if (ctx->refresh && ctx->gfx_have_frame &&
-            !h264_context_reset(ctx->encoder, snapshot->width, snapshot->height)) return FALSE;
+        if (force_full && (ctx->gfx_have_frame || ctx->gfx_empty_retries))
+        {
+            h264_context_free(ctx->encoder);
+            if (!(ctx->encoder = gfx_new_encoder(t))) return FALSE;
+        }
         encoded = avc420_compress(ctx->encoder, snapshot->pixels, PIXEL_FORMAT_BGRX32,
                                  snapshot->stride, snapshot->width, snapshot->height, &rect,
                                  &avc.data, &avc.length, &avc.meta);
         ctx->stats_encode_ns += monotonic_ns() - encode_start;
         ++ctx->stats_encode_count;
-        if (encoded <= 0)
+        if (encoded <= 0 || !avc.length || !avc.data)
         {
+            nochange = encoded == 0 && !avc.meta.numRegionRects && !force_full;
             free_h264_metablock(&avc.meta);
-            return encoded == 0;
+            if (encoded < 0) return FALSE;
+            if (nochange)
+            {
+                ++ctx->stats_nochange;
+                return TRUE; /* do not encode the same unchanged serial again */
+            }
+            /* A codec can skip a changed frame (including a zero-byte
+             * OpenH264 result). Its YUV history advanced, but the client
+             * did not receive it. Rebuild a full decoder entry point. */
+            ctx->refresh = 1;
+            return ++ctx->gfx_empty_retries <= 3;
         }
+        ctx->gfx_empty_retries = 0;
         cmd.codecId = RDPGFX_CODECID_AVC420;
         cmd.extra = &avc;
         cmd.data = NULL;
@@ -1511,22 +1555,15 @@ void rdp_transport_publish(struct rdp_transport *t, const struct rdp_framebuffer
     if (pthread_mutex_trylock(&t->mutex)) return;
     if (!t->have_latest || t->latest.serial != frame->serial)
     {
-        /* A damage rectangle describes only the immediately preceding
-         * committed frame. If publication skipped a serial, copy all. */
-        const struct rdp_rect *r = &frame->damage;
-        int y;
-
-        if (t->have_latest && frame->serial == t->latest.serial + 1 &&
-            r->left >= 0 && r->top >= 0 && r->right <= frame->width && r->bottom <= frame->height &&
-            r->left < r->right && r->top < r->bottom)
+        /* Accumulate all damage until the GFX consumer snapshots it.
+         * A skipped producer serial requires a full copy, not just the
+         * last damage rectangle. Classic bitmap comparison is unchanged. */
+        if (!t->have_latest || frame->serial != t->latest.serial + 1 ||
+            !rdp_fb_copy_rect(&t->latest, frame, frame->damage))
         {
-            for (y = r->top; y < r->bottom; ++y)
-            {
-                size_t offset = (size_t)y * frame->stride + r->left * 4;
-                memcpy(t->latest.pixels + offset, frame->pixels + offset, (r->right - r->left) * 4);
-            }
+            struct rdp_rect full = {0, 0, frame->width, frame->height};
+            rdp_fb_copy_rect(&t->latest, frame, full);
         }
-        else memcpy(t->latest.pixels, frame->pixels, frame->size);
         t->latest.serial = frame->serial;
         t->have_latest = 1;
         SetEvent(t->frame_event);

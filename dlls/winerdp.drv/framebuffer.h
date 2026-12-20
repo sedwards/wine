@@ -42,6 +42,10 @@ int rdp_fb_init(struct rdp_framebuffer *fb, uint32_t width, uint32_t height);
 void rdp_fb_destroy(struct rdp_framebuffer *fb);
 void rdp_fb_clear(struct rdp_framebuffer *fb, uint8_t blue, uint8_t green, uint8_t red);
 void rdp_fb_clear_damage(struct rdp_framebuffer *fb);
+/* Copy an identically sized framebuffer region and accumulate its damage.
+ * Does not advance the serial; the caller assigns the source serial. */
+int rdp_fb_copy_rect(struct rdp_framebuffer *dst, const struct rdp_framebuffer *src,
+                     struct rdp_rect rect);
 int rdp_fb_update(struct rdp_framebuffer *fb, struct rdp_rect dirty,
                   const void *bits, size_t size, size_t stride, int bottom_up,
                   const void *shape, size_t shape_size, size_t shape_stride, int shape_bottom_up,
