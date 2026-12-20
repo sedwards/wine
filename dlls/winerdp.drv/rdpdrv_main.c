@@ -32,7 +32,9 @@ WINE_DEFAULT_DEBUG_CHANNEL(rdpdrv);
 static BOOL gpu_requested(void)
 {
     const char *value = getenv("WINE_RDP_GPU");
-    return value && !strcmp(value, "1");
+    /* RDP is a graphics driver, not a 2D-only transport. Probe host
+     * rendering by default; allow an explicit compatibility opt-out. */
+    return !value || strcmp(value, "0");
 }
 
 static void rdp_client_destroy(struct client_surface *surface) {}
@@ -57,13 +59,23 @@ static struct client_surface *rdp_create_client_surface(HWND hwnd, int format, B
     return surface;
 }
 
+static void rdp_init_egl_platform(struct egl_platform *platform)
+{
+    platform->type = EGL_PLATFORM_SURFACELESS_MESA;
+    platform->native_display = 0;
+    platform->headless = TRUE;
+    platform->force_pbuffer_formats = TRUE;
+}
+
 static UINT rdp_opengl_init(UINT version, const struct opengl_funcs *funcs,
                             const struct opengl_driver_funcs **driver)
 {
+    static struct opengl_driver_funcs rdp_gl_driver;
+
     if (version != WINE_OPENGL_DRIVER_VERSION) return STATUS_REVISION_MISMATCH;
     if (!gpu_requested())
     {
-        WARN("RDP OpenGL is disabled; launch the desktop with WINE_RDP_GPU=1 for 3D tests\n");
+        WARN("RDP OpenGL explicitly disabled by WINE_RDP_GPU=0\n");
         return STATUS_NOT_IMPLEMENTED;
     }
     if (!funcs->egl_handle || !*driver)
@@ -71,8 +83,13 @@ static UINT rdp_opengl_init(UINT version, const struct opengl_funcs *funcs,
         ERR("RDP OpenGL requires a successfully loaded host EGL backend\n");
         return STATUS_NOT_IMPLEMENTED;
     }
-    /* Keep the EGL surfaceless backend that win32u has already loaded. */
-    TRACE("RDP experimental surfaceless EGL enabled\n");
+    /* Keep Wine's EGL/FBO implementation, but request a headless
+     * display (including EGL device-platform fallback). The resulting
+     * drawable feeds the same window surface as GDI. */
+    rdp_gl_driver = **driver;
+    rdp_gl_driver.p_init_egl_platform = rdp_init_egl_platform;
+    *driver = &rdp_gl_driver;
+    TRACE("RDP EGL/FBO presentation requested\n");
     return STATUS_SUCCESS;
 }
 

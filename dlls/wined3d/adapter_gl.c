@@ -346,11 +346,16 @@ static BOOL wined3d_caps_gl_ctx_create(struct wined3d_adapter_gl *adapter_gl, st
     if (!(iPixelFormat = ChoosePixelFormat(ctx->dc, &pfd)))
     {
         /* If this happens something is very wrong as ChoosePixelFormat barely fails. */
-        ERR("Failed to find a suitable pixel format.\n");
+        ERR("Failed to find a suitable pixel format (DescribePixelFormat count %d, error %#lx).\n",
+                DescribePixelFormat(ctx->dc, 0, 0, NULL), GetLastError());
         goto fail;
     }
-    DescribePixelFormat(ctx->dc, iPixelFormat, sizeof(pfd), &pfd);
-    SetPixelFormat(ctx->dc, iPixelFormat, &pfd);
+    if (!DescribePixelFormat(ctx->dc, iPixelFormat, sizeof(pfd), &pfd)
+            || !SetPixelFormat(ctx->dc, iPixelFormat, &pfd))
+    {
+        ERR("Failed to set capabilities pixel format %d, error %#lx.\n", iPixelFormat, GetLastError());
+        goto fail;
+    }
 
     /* Create a GL context. */
     if (!(ctx->gl_ctx = wglCreateContext(ctx->dc)))

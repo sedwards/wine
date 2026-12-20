@@ -1527,7 +1527,7 @@ static BOOL describe_egl_config( EGLConfig config, struct wgl_pixel_format *fmt,
 
     /* If we can't get basic information, there is no point continuing */
     if (!funcs->p_eglGetConfigAttrib( egl->display, config, EGL_SURFACE_TYPE, &surface_type )) return FALSE;
-    if (egl->type == EGL_PLATFORM_SURFACELESS_MESA) surface_type |= EGL_WINDOW_BIT | EGL_PBUFFER_BIT;
+    if (egl->headless || egl->type == EGL_PLATFORM_SURFACELESS_MESA) surface_type |= EGL_WINDOW_BIT | EGL_PBUFFER_BIT;
 
     memset( fmt, 0, sizeof(*fmt) );
     pfd->nSize = sizeof(*pfd);
@@ -2138,14 +2138,106 @@ done:
     free( devices );
 }
 
+/* Headless window surfaces use Wine FBOs, not EGL native windows.
+ * Validate the EGL display before advertising window pixel formats. */
+static BOOL try_headless_egl_display( struct egl_platform *egl, struct opengl_funcs *funcs )
+{
+    EGLint count, i, render;
+    EGLConfig *configs = NULL;
+    BOOL ret = FALSE;
+
+    if (!init_egl_platform( egl, funcs )) goto done;
+    if (!egl->extensions[EGL_KHR_surfaceless_context]) goto done;
+    if (!funcs->p_eglGetConfigs( egl->display, NULL, 0, &count ) || count <= 0 ||
+        count > 65536 || !(configs = malloc( count * sizeof(*configs) ))) goto done;
+    if (!funcs->p_eglGetConfigs( egl->display, configs, count, &count )) goto done;
+    for (i = 0; i < count; ++i)
+    {
+        if (funcs->p_eglGetConfigAttrib( egl->display, configs[i], EGL_RENDERABLE_TYPE, &render ) &&
+            (render & EGL_OPENGL_BIT))
+        {
+            ret = TRUE;
+            break;
+        }
+    }
+
+done:
+    free( configs );
+    if (!ret)
+    {
+        if (egl->display) funcs->p_eglTerminate( egl->display );
+        egl->display = EGL_NO_DISPLAY;
+        memset( egl->extensions, 0, sizeof(egl->extensions) );
+    }
+    return ret;
+}
+
+static BOOL init_headless_egl_display( struct egl_platform *egl, struct opengl_funcs *funcs )
+{
+    const char *requested = getenv( "WINE_RDP_RENDER_NODE" );
+    const char *path, *extensions;
+    EGLDeviceEXT *devices;
+    EGLint count = 0, i;
+    BOOL ret = FALSE;
+
+    if (requested && !*requested) requested = NULL;
+    if (!requested && try_headless_egl_display( egl, funcs ))
+    {
+        TRACE( "RDP using surfaceless EGL display\n" );
+        return TRUE;
+    }
+    if (!libegl_extensions[EGL_EXT_device_base] || !libegl_extensions[EGL_EXT_platform_device] ||
+        !funcs->p_eglQueryDevicesEXT || !funcs->p_eglQueryDeviceStringEXT ||
+        !funcs->p_eglQueryDevicesEXT( 0, NULL, &count ) || count <= 0 || count > 1024 ||
+        !(devices = calloc( count, sizeof(*devices) ))) goto failed;
+
+    if (funcs->p_eglQueryDevicesEXT( count, devices, &count ))
+    {
+        for (i = 0; i < count; ++i)
+        {
+            BOOLEAN device_exts[GL_EXTENSION_COUNT] = {0};
+
+            if (!(extensions = funcs->p_eglQueryDeviceStringEXT( devices[i], EGL_EXTENSIONS ))) continue;
+            parse_extensions( extensions, device_exts, TRUE );
+            path = NULL;
+            if (device_exts[EGL_EXT_device_drm_render_node])
+                path = funcs->p_eglQueryDeviceStringEXT( devices[i], EGL_DRM_RENDER_NODE_FILE_EXT );
+            if (requested && (!path || strcmp( requested, path ))) continue;
+            if (!requested && device_exts[EGL_MESA_device_software]) continue;
+
+            egl->type = EGL_PLATFORM_DEVICE_EXT;
+            egl->native_display = devices[i];
+            if (try_headless_egl_display( egl, funcs ))
+            {
+                TRACE( "RDP using headless EGL device %p, render node %s\n", devices[i], debugstr_a(path) );
+                ret = TRUE;
+                break;
+            }
+        }
+    }
+    free( devices );
+    if (ret) return TRUE;
+
+failed:
+    ERR( "No compatible RDP headless EGL display%s%s. Check render-node permissions and host EGL support.\n",
+         requested ? " for " : "", requested ? requested : "" );
+    return FALSE;
+}
+
 static void init_egl_platforms( struct opengl_funcs *funcs, const struct opengl_driver_funcs *driver_funcs )
 {
     if (!funcs->egl_handle || !driver_funcs->p_init_egl_platform) return;
 
     driver_funcs->p_init_egl_platform( &display_egl );
-    if (!display_egl.type) display_egl.display = funcs->p_eglGetDisplay( EGL_DEFAULT_DISPLAY );
-
-    init_egl_platform( &display_egl, funcs );
+    if (display_egl.headless)
+    {
+        if (!init_headless_egl_display( &display_egl, funcs )) return;
+    }
+    else
+    {
+        if (!display_egl.type) display_egl.display = funcs->p_eglGetDisplay( EGL_DEFAULT_DISPLAY );
+        init_egl_platform( &display_egl, funcs );
+    }
     init_egl_devices( funcs );
 }
 
@@ -3850,7 +3942,7 @@ static struct opengl_funcs *opengl_funcs_init(void)
 
     init_enabled_extensions();
 
-    if (!use_egl) WARN( "EGL is disabled, skipping initialization\n" );
+    if (!use_egl) WARN( "EGL is disabled by the UseEGL configuration, skipping initialization\n" );
     else if (egl_init( &driver_funcs )) TRACE( "Initialized EGL library\n" );
 
     if ((status = user_driver->pOpenGLInit( WINE_OPENGL_DRIVER_VERSION, &display_funcs, &driver_funcs )))
@@ -3888,8 +3980,20 @@ static struct opengl_funcs *opengl_funcs_init(void)
     display_funcs.p_context_create = win32u_context_create;
     display_funcs.p_context_destroy = win32u_context_destroy;
 
-    if (!(root = get_root_context( core_attrs ))) return NULL;
-    make_internal_context_current( root, NULL );
+    if (!(root = get_root_context( core_attrs )))
+    {
+        ERR( "Failed to create the OpenGL root context\n" );
+        return NULL;
+    }
+    if (!make_internal_context_current( root, NULL ))
+    {
+        ERR( "Failed to activate the OpenGL root context\n" );
+        return NULL;
+    }
+    TRACE( "OpenGL root renderer %s, vendor %s, version %s; %u window formats\n",
+           debugstr_a((const char *)funcs->p_glGetString( GL_RENDERER )),
+           debugstr_a((const char *)funcs->p_glGetString( GL_VENDOR )),
+           debugstr_a((const char *)funcs->p_glGetString( GL_VERSION )), onscreen_count );
     driver_funcs->p_init_extensions( &display_funcs, root->extensions );
     make_client_context_current();
 

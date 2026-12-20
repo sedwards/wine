@@ -141,7 +141,7 @@ struct opengl_wow64_str
 #include "wine/gdi_driver.h"
 
 /* Wine internal opengl driver version, needs to be bumped upon opengl_funcs changes. */
-#define WINE_OPENGL_DRIVER_VERSION 41
+#define WINE_OPENGL_DRIVER_VERSION 42
 
 struct opengl_drawable;
 
@@ -216,6 +216,7 @@ struct egl_platform
     EGLenum              type;
     EGLNativeDisplayType native_display;
     BOOL                 force_pbuffer_formats;
+    BOOL                 headless; /* FBO-backed window formats, no native window system */
 
     /* filled by win32u after init_egl_platform */
     unsigned int         index;
