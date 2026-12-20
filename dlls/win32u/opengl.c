@@ -271,7 +271,9 @@ static struct opengl_context *internal_context_create( struct opengl_context_att
     if (!context)
     {
         ERR( "Failed to create internal %s context with attrs %s\n", root ? "thread" : "root", debugstr_opengl_context_attrs( &attrs ) );
-        if (!(context = calloc( 1, sizeof(*context) ))) return NULL;
+        /* No placeholder context on the RDP path: reporting success
+         * without a host context makes later WGL queries misleading. */
+        if (display_egl.headless || !(context = calloc( 1, sizeof(*context) ))) return NULL;
     }
     context->root_context = root ? root : context;
     context->attrs = attrs;
@@ -291,8 +293,9 @@ static struct opengl_context *get_root_context( struct opengl_context_attrs attr
     if (!*root)
     {
         pthread_mutex_lock( &root_context_lock );
-        *root = internal_context_create( attrs, NULL );
-        memcpy( (*root)->extensions, root_core->extensions, sizeof(root_core->extensions) );
+        if (!*root) *root = internal_context_create( attrs, NULL );
+        if (*root && root_core && *root != root_core)
+            memcpy( (*root)->extensions, root_core->extensions, sizeof(root_core->extensions) );
         pthread_mutex_unlock( &root_context_lock );
     }
 
@@ -494,7 +497,7 @@ static BOOL make_internal_context_current( struct opengl_context *context, struc
 {
     struct opengl_drawable *old_draw, *old_read;
 
-    if (!driver_funcs->p_context_activate( context, drawable, drawable )) return FALSE;
+    if (!context || !driver_funcs->p_context_activate( context, drawable, drawable )) return FALSE;
     if (!context->initialized) opengl_context_init( context );
     NtCurrentTeb()->glReserved2 = context;
     get_opengl_thread_data()->client_current = FALSE;
@@ -2627,7 +2630,10 @@ static struct opengl_drawable *get_window_unused_drawable( HWND hwnd, int format
     if (!drawable)
     {
         const struct wgl_pixel_format *desc = pixel_formats + format - 1;
-        BOOL use_framebuffer = emulate_modeset || desc->visual_mismatch;
+        /* A headless FBO is already the application's drawable. It
+         * must retain the requested depth, stencil, double buffering
+         * and multisample format rather than a host visual alias. */
+        BOOL use_framebuffer = !display_egl.headless && (emulate_modeset || desc->visual_mismatch);
         int surface_format = use_framebuffer ? 0 : format;
         struct client_surface *client;
 

@@ -467,7 +467,26 @@ BOOL client_surface_readback( struct client_surface *surface, const void *bits,
                                     0, 0, width, height, bits, &info, DIB_RGB_COLORS, SRCCOPY,
                                     sizeof(info.bmiHeader), info.bmiHeader.biSizeImage, NULL );
     NtUserReleaseDC( hwnd, hdc );
-    if (ret && ret != GDI_ERROR) flush_window_surfaces( TRUE );
+    if (ret && ret != GDI_ERROR)
+    {
+        struct window_surface *target = NULL;
+        HWND root = NtUserGetAncestor( hwnd, GA_ROOT );
+        WND *win = get_win_ptr( root );
+
+        /* Flush just the backing surface that received this presentation.
+         * Avoid scanning every window in the rendering process each frame. */
+        if (win && win != WND_DESKTOP && win != WND_OTHER_PROCESS)
+        {
+            if ((target = win->surface)) window_surface_add_ref( target );
+            release_win_ptr( win );
+        }
+        if (target)
+        {
+            window_surface_flush( target );
+            window_surface_release( target );
+        }
+        else flush_window_surfaces( TRUE );
+    }
     return ret && ret != GDI_ERROR;
 }
 
