@@ -959,13 +959,6 @@ static HRESULT register_fake_dll( const WCHAR *name, const void *data, size_t si
     if (LdrFindResourceDirectory_U( module, &info, 1, &resdir ))
     {
         TRACE( "no WINE_REGISTRY resources in %s\n", debugstr_w(name) );
-#if defined(__riscv) && __riscv_xlen == 64
-        if (!lstrcmpiW( wcsrchr(name, '\\') ? wcsrchr(name, '\\') + 1 : name, L"actxprxy.dll" ))
-        {
-            ERR( "RV64 actxprxy companion has no readable WINE_REGISTRY resources: %s\n", debugstr_w(name) );
-            return HRESULT_FROM_WIN32( ERROR_RESOURCE_TYPE_NOT_FOUND );
-        }
-#endif
         return S_OK;
     }
 
