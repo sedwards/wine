@@ -400,6 +400,8 @@ static void continue_native_breakpoint(const DEBUG_EVENT *ev)
 static void next_event_(unsigned line, struct debugger_context *ctx, unsigned timeout)
 {
     BOOL ret;
+    ULONGLONG deadline = GetTickCount64() + timeout;
+    unsigned int count = 0;
 
     ctx->current_thread = NULL;
 
@@ -414,6 +416,12 @@ static void next_event_(unsigned line, struct debugger_context *ctx, unsigned ti
             ok_(__FILE__,line)(ret, "ContinueDebugEvent failed, last error %ld.\n", GetLastError());
         }
 
+        if (count++ && (count > 1024 || (timeout && GetTickCount64() >= deadline)))
+        {
+            ok_(__FILE__,line)(0, "debug event filtering deadline exceeded\n");
+            ctx->ev.dwDebugEventCode = -1;
+            return;
+        }
         ret = WaitForDebugEvent(&ctx->ev, timeout);
         if (!ret)
         {
@@ -423,6 +431,8 @@ static void next_event_(unsigned line, struct debugger_context *ctx, unsigned ti
             return;
         }
 
+        if (winetest_debug > 1)
+            trace("debug event pid=%lu tid=%lu code=%lu\n", ctx->ev.dwProcessId, ctx->ev.dwThreadId, ctx->ev.dwDebugEventCode);
         if (ctx->ev.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT)
         {
             if (!ctx->process_cnt) ctx->pid = ctx->ev.dwProcessId;
@@ -610,6 +620,7 @@ static void doDebugger(int argc, char** argv)
     if (strstr(myARGV[2], "process"))
     {
         strcat(buf, "processing debug messages\n");
+        ctx.continue_native_breakpoints = TRUE;
         process_attach_events(&ctx, FALSE);
     }
 
@@ -1482,7 +1493,8 @@ static void test_debug_children(const char *name, DWORD flag, BOOL debug_child, 
     ok(debug, "Expected debug != 0, got %x.\n", debug);
 
     ctx.continue_native_breakpoints = TRUE;
-    trace("starting debugger loop\n");
+    trace("starting debugger loop pid=%lu flag=%#lx pass_exception=%d debug_child=%d\n",
+          pi.dwProcessId, flag, pass_exception, debug_child);
 
     if (flag)
     {
