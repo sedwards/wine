@@ -277,6 +277,11 @@ static bool desktop_init( struct object *obj, const void *init_data )
     desktop->taskman_window = NULL;
     desktop->global_hooks = NULL;
     desktop->close_timeout = NULL;
+    desktop->persistent = (data->flags & (DF_WINE_VIRTUAL_DESKTOP | DF_WINE_PERSISTENT_DESKTOP)) ==
+                          (DF_WINE_VIRTUAL_DESKTOP | DF_WINE_PERSISTENT_DESKTOP) && !(data->flags & DF_WINE_ROOT_DESKTOP);
+    /* Persistence is creation-time server state, not an inheritable or
+     * mutable user-object flag. */
+    flags &= ~DF_WINE_PERSISTENT_DESKTOP;
     desktop->foreground_input = NULL;
     desktop->foreground_pid = 0;
     desktop->users = 0;
@@ -420,6 +425,10 @@ static void remove_desktop_user( struct desktop *desktop, struct thread *thread 
 
     assert( desktop->users > 0 );
     desktop->users--;
+
+    /* A remote desktop must remain available without any applications
+     * or connected clients. Explicit owner shutdown is still allowed. */
+    if (desktop->persistent) return;
 
     /* if we have one remaining user, it has to be the manager of the desktop window */
     if ((process = get_top_window_owner( desktop )) && desktop->users == process->running_threads && !desktop->close_timeout)

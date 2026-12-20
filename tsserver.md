@@ -62,6 +62,22 @@ This enables the original /desktop=shell,1024x768 termsrv.exe syntax.
 The selected driver and startup configuration apply to a new desktop.
 Explicit RDP load or owner startup failures stop before the child command.
 
+A newly created RDP desktop opts out of wineserver's one-second idle
+close timeout. It remains available when the last application exits or
+the client disconnects. Persistence is not inherited by other desktops
+and does not alter an existing named desktop. Stop the listener with
+termsrv.exe /stop; explicitly close the desktop or terminate the isolated
+prefix's wineserver to end the session. For the full Wine Start menu and
+taskbar use the special name shell, or enable the shell on another name:
+
+    ./wine reg add 'HKCU\Software\Wine\Explorer\Desktops\rdptest' /v EnableShell /t REG_DWORD /d 1 /f
+    ./wine explorer /desktop=rdptest,1024x768,rdp termsrv.exe
+
+Restart the prefix's wineserver after rebuilding the persistence change.
+Regression test with no applications running, after closing the final
+application, and after client disconnect/reconnect; normal non-RDP
+virtual desktops must still close on idle.
+
 ## 2. Components
 
     Windows applications / Explorer
