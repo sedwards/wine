@@ -93,7 +93,7 @@ struct rdp_transport
     time_t handshake_start;
     int active, stats_enabled;
 #ifdef HAVE_FREERDP_GFX
-    int gfx_requested, avc_requested, hw_requested, async_requested;
+    int gfx_requested, avc_requested, avc444_requested, hw_requested, async_requested, video_content;
     unsigned int fps, bitrate, gfx_max_inflight;
     uint64_t gfx_rate_limit;
 #endif
@@ -116,6 +116,8 @@ struct gfx_encode_job
     int full, reset, result;
     uint64_t elapsed;
     RDPGFX_AVC420_BITMAP_STREAM avc;
+    RDPGFX_AVC444_BITMAP_STREAM avc444;
+    size_t payload;
 };
 enum gfx_job_state { GFX_JOB_IDLE, GFX_JOB_WORK, GFX_JOB_READY };
 #endif
@@ -138,6 +140,7 @@ struct peer_context
     uint64_t gfx_serial, gfx_started, gfx_rtt_ns;
     uint64_t gfx_next_ns, gfx_budget_ns;
     unsigned int gfx_empty_retries;
+    int gfx_avc444;
     int gfx_reset_encoder, gfx_thread_started, gfx_thread_stop;
     pthread_t gfx_thread;
     pthread_mutex_t gfx_mutex;
@@ -512,7 +515,8 @@ static H264_CONTEXT *gfx_new_encoder(struct rdp_transport *t)
          !h264_context_set_option(encoder, H264_CONTEXT_OPTION_RATECONTROL, H264_RATECONTROL_VBR) ||
          !h264_context_set_option(encoder, H264_CONTEXT_OPTION_BITRATE, t->bitrate) ||
          !h264_context_set_option(encoder, H264_CONTEXT_OPTION_FRAMERATE, t->fps) ||
-         !h264_context_set_option(encoder, H264_CONTEXT_OPTION_USAGETYPE, H264_SCREEN_CONTENT_REAL_TIME) ||
+         !h264_context_set_option(encoder, H264_CONTEXT_OPTION_USAGETYPE,
+                                  t->video_content ? H264_CAMERA_VIDEO_REAL_TIME : H264_SCREEN_CONTENT_REAL_TIME) ||
          !h264_context_reset(encoder, t->width, t->height)))
     {
         h264_context_free(encoder);
@@ -538,13 +542,62 @@ static void gfx_encode(struct peer_context *ctx)
         h264_context_free(ctx->encoder);
         if (!(ctx->encoder = gfx_new_encoder(t))) goto done;
     }
-    encoded = avc420_compress(ctx->encoder, snapshot->pixels, PIXEL_FORMAT_BGRX32,
-                              snapshot->stride, snapshot->width, snapshot->height, &job->rect,
-                              &job->avc.data, &job->avc.length, &job->avc.meta);
-    if (encoded < 0) goto done;
-    if (!encoded && !job->avc.meta.numRegionRects && !job->full) job->result = 0;
-    else if (!encoded || !job->avc.length || !job->avc.data) job->result = 2;
-    else job->result = 1;
+    if (ctx->gfx_avc444)
+    {
+        RDPGFX_AVC444_BITMAP_STREAM *avc = &job->avc444;
+        RDPGFX_AVC420_BITMAP_STREAM *first = &avc->bitstream[0], *second = &avc->bitstream[1];
+        uint64_t first_size, second_size;
+
+        /* AVC444 v1 is supported by RDPGFX 10.x. A chroma-only result
+         * comes back in the auxiliary slot but the wire format always
+         * uses bitstream[0] for the first (or only) stream. */
+        encoded = avc444_compress(ctx->encoder, snapshot->pixels, PIXEL_FORMAT_BGRX32,
+                                  snapshot->stride, snapshot->width, snapshot->height, 1, &job->rect,
+                                  &avc->LC, &first->data, &first->length, &second->data, &second->length,
+                                  &first->meta, &second->meta);
+        if (encoded < 0) goto done;
+        if (!encoded)
+        {
+            job->result = !job->full && !first->meta.numRegionRects && !second->meta.numRegionRects ? 0 : 2;
+            goto done;
+        }
+        if (avc->LC > 2) goto done;
+        if (avc->LC == 2)
+        {
+            free_h264_metablock(&first->meta);
+            *first = *second;
+            memset(second, 0, sizeof(*second));
+        }
+        if (!first->data || !first->length || !first->meta.numRegionRects ||
+            (!avc->LC && (!second->data || !second->length || !second->meta.numRegionRects)) ||
+            (job->full && avc->LC))
+        {
+            job->result = 2;
+            goto done;
+        }
+        first_size = 4 + 10ULL * first->meta.numRegionRects + first->length;
+        second_size = avc->LC ? 0 : 4 + 10ULL * second->meta.numRegionRects + second->length;
+        if (first_size >= (1ULL << 30) || first_size + second_size + 4 > GFX_MAX_FRAME_BYTES) goto done;
+        avc->cbAvc420EncodedBitstream1 = (UINT32)first_size;
+        job->payload = (size_t)(first_size + second_size + 4);
+        job->result = 1;
+    }
+    else
+    {
+        encoded = avc420_compress(ctx->encoder, snapshot->pixels, PIXEL_FORMAT_BGRX32,
+                                  snapshot->stride, snapshot->width, snapshot->height, &job->rect,
+                                  &job->avc.data, &job->avc.length, &job->avc.meta);
+        if (encoded < 0) goto done;
+        if (!encoded && !job->avc.meta.numRegionRects && !job->full) job->result = 0;
+        else if (!encoded || !job->avc.length || !job->avc.data || !job->avc.meta.numRegionRects) job->result = 2;
+        else
+        {
+            uint64_t bytes = 4 + 10ULL * job->avc.meta.numRegionRects + job->avc.length;
+            if (bytes > GFX_MAX_FRAME_BYTES) goto done;
+            job->payload = (size_t)bytes;
+            job->result = 1;
+        }
+    }
 done:
     job->elapsed = monotonic_ns() - start;
 }
@@ -617,6 +670,8 @@ static void gfx_release_job(struct peer_context *ctx)
 {
     /* Only after READY or after joining the thread. */
     free_h264_metablock(&ctx->gfx_job.avc.meta);
+    free_h264_metablock(&ctx->gfx_job.avc444.bitstream[0].meta);
+    free_h264_metablock(&ctx->gfx_job.avc444.bitstream[1].meta);
     memset(&ctx->gfx_job, 0, sizeof(ctx->gfx_job));
     if (ctx->gfx_thread_started) pthread_mutex_lock(&ctx->gfx_mutex);
     ctx->gfx_job_state = GFX_JOB_IDLE;
@@ -656,6 +711,7 @@ static UINT gfx_caps(RdpgfxServerContext *gfx, const RDPGFX_CAPS_ADVERTISE_PDU *
         case RDPGFX_CAPVERSION_104:
         case RDPGFX_CAPVERSION_105:
         case RDPGFX_CAPVERSION_106:
+        case RDPGFX_CAPVERSION_106_ERR:
         case RDPGFX_CAPVERSION_107:
             supported_avc = !(candidate->flags & RDPGFX_CAPS_FLAG_AVC_DISABLED);
             break;
@@ -669,6 +725,7 @@ static UINT gfx_caps(RdpgfxServerContext *gfx, const RDPGFX_CAPS_ADVERTISE_PDU *
     }
     if (!caps.version) return ERROR_NOT_SUPPORTED;
     if (avc && t->avc_requested) ctx->encoder = gfx_new_encoder(t);
+    ctx->gfx_avc444 = ctx->encoder && t->avc444_requested && caps.version >= RDPGFX_CAPVERSION_10;
     if (!ctx->encoder)
     {
         if (caps.version == RDPGFX_CAPVERSION_81) caps.flags &= ~RDPGFX_CAPS_FLAG_AVC420_ENABLED;
@@ -697,7 +754,7 @@ static UINT gfx_caps(RdpgfxServerContext *gfx, const RDPGFX_CAPS_ADVERTISE_PDU *
     ctx->gfx_ready = 1;
     ctx->gfx_window = 1;
     fprintf(stderr, "winerdp: RDPGFX surface ready, codec %s, max in-flight %u\n",
-            ctx->encoder ? "AVC420" : "uncompressed", t->gfx_max_inflight);
+            ctx->encoder ? (ctx->gfx_avc444 ? "AVC444" : "AVC420") : "uncompressed", t->gfx_max_inflight);
     return CHANNEL_RC_OK;
 }
 
@@ -990,6 +1047,11 @@ static BOOL gfx_finish_encode(freerdp_peer *peer, struct rdp_framebuffer *snapsh
     RDPGFX_SURFACE_COMMAND cmd = {0};
     BOOL ok = TRUE;
 
+    if (job->result < 0)
+    {
+        gfx_release_job(ctx);
+        return FALSE;
+    }
     if (ctx->suppress || ctx->refresh)
     {
         /* A refresh/suppress arrived during encoding. Do not send a
@@ -1010,9 +1072,9 @@ static BOOL gfx_finish_encode(freerdp_peer *peer, struct rdp_framebuffer *snapsh
         cmd.format = PIXEL_FORMAT_BGRX32;
         cmd.width = cmd.right = snapshot->width;
         cmd.height = cmd.bottom = snapshot->height;
-        cmd.codecId = RDPGFX_CODECID_AVC420;
-        cmd.extra = &job->avc;
-        ok = gfx_emit(peer, snapshot, &cmd, job->avc.length);
+        cmd.codecId = ctx->gfx_avc444 ? RDPGFX_CODECID_AVC444 : RDPGFX_CODECID_AVC420;
+        cmd.extra = ctx->gfx_avc444 ? (void *)&job->avc444 : (void *)&job->avc;
+        ok = gfx_emit(peer, snapshot, &cmd, job->payload);
         ctx->gfx_empty_retries = 0;
     }
     else if (job->result == 0) ++ctx->stats_nochange;
@@ -1029,7 +1091,7 @@ static BOOL gfx_finish_encode(freerdp_peer *peer, struct rdp_framebuffer *snapsh
     return ok;
 }
 
-static BOOL gfx_send(freerdp_peer *peer, struct rdp_framebuffer *snapshot)
+static BOOL gfx_send(freerdp_peer *peer, struct rdp_framebuffer *snapshot, struct rdp_framebuffer *sent)
 {
     struct peer_context *ctx = (struct peer_context *)peer->context;
     struct rdp_transport *t = peer->ContextExtra;
@@ -1108,12 +1170,29 @@ static BOOL gfx_send(freerdp_peer *peer, struct rdp_framebuffer *snapshot)
     }
     cmd.surfaceId = 1;
     cmd.format = PIXEL_FORMAT_BGRX32;
-    cmd.width = cmd.right = snapshot->width;
-    cmd.height = cmd.bottom = snapshot->height;
+    cmd.left = dirty.left;
+    cmd.top = dirty.top;
+    cmd.right = dirty.right;
+    cmd.bottom = dirty.bottom;
+    cmd.width = dirty.right - dirty.left;
+    cmd.height = dirty.bottom - dirty.top;
     cmd.codecId = RDPGFX_CODECID_UNCOMPRESSED;
-    cmd.length = snapshot->size;
-    cmd.data = snapshot->pixels;
-    return gfx_emit(peer, snapshot, &cmd, snapshot->size);
+    cmd.length = cmd.width * cmd.height * 4;
+    if (cmd.width == snapshot->width)
+        cmd.data = snapshot->pixels + (size_t)dirty.top * snapshot->stride;
+    else
+    {
+        unsigned int row;
+        size_t bytes = cmd.width * 4;
+
+        /* In GFX mode the classic last-sent framebuffer is not needed.
+         * Reuse its allocation as a tightly packed top-down rectangle. */
+        for (row = 0; row < cmd.height; ++row)
+            memcpy(sent->pixels + row * bytes,
+                   snapshot->pixels + (size_t)(dirty.top + row) * snapshot->stride + dirty.left * 4, bytes);
+        cmd.data = sent->pixels;
+    }
+    return gfx_emit(peer, snapshot, &cmd, cmd.length);
 }
 #endif
 
@@ -1456,7 +1535,7 @@ static void serve_peer(struct rdp_transport *t, int fd)
         if (gfx_mode < 0) { fprintf(stderr, "winerdp: RDPGFX negotiation failed\n"); break; }
         if (gfx_mode)
         {
-            if (!gfx_send(peer, &snapshot)) { fprintf(stderr, "winerdp: RDPGFX frame failed or ACK timed out\n"); break; }
+            if (!gfx_send(peer, &snapshot, &sent)) { fprintf(stderr, "winerdp: RDPGFX frame failed or ACK timed out\n"); break; }
         }
         else
         {
@@ -1635,11 +1714,15 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
         const char *gfx_fps = getenv("WINE_RDP_GFX_FPS");
         const char *rate = getenv("WINE_RDP_GFX_MAX_MBPS");
         const char *async = getenv("WINE_RDP_GFX_ASYNC");
+        const char *content = getenv("WINE_RDP_GFX_CONTENT");
         unsigned long parsed;
 
-        t->gfx_requested = gfx && (!strcmp(gfx, "raw") || !strcmp(gfx, "avc420") || !strcmp(gfx, "hw"));
+        t->gfx_requested = gfx && (!strcmp(gfx, "raw") || !strcmp(gfx, "avc420") || !strcmp(gfx, "hw") ||
+                                   !strcmp(gfx, "avc444"));
         t->avc_requested = gfx && strcmp(gfx, "raw");
+        t->avc444_requested = gfx && !strcmp(gfx, "avc444");
         t->hw_requested = gfx && !strcmp(gfx, "hw");
+        t->video_content = content && !strcmp(content, "video");
         t->async_requested = async && !strcmp(async, "1");
         t->fps = 60;
         t->bitrate = 10000000;
