@@ -1640,7 +1640,25 @@ then
             [AC_MSG_RESULT([yes])
              AC_DEFINE(HAVE_FREERDP_GFX,1,[Define if FreeRDP graphics pipeline APIs are available])
              FREERDP_CFLAGS="$FREERDP_CFLAGS $FREERDPGFX_CFLAGS"
-             FREERDP_LIBS="$FREERDPGFX_LIBS $FREERDP_LIBS"],
+             FREERDP_LIBS="$FREERDPGFX_LIBS $FREERDP_LIBS"
+             AC_MSG_CHECKING([whether the FreeRDP audio output channel APIs link])
+             AC_LINK_IFELSE([AC_LANG_PROGRAM([[
+#include <freerdp/freerdp.h>
+#include <freerdp/server/rdpsnd.h>
+]], [[
+                 RdpsndServerContext *snd = rdpsnd_server_context_new(0);
+                 if (snd)
+                 {
+                     snd->Initialize(snd, FALSE);
+                     rdpsnd_server_get_event_handle(snd);
+                     rdpsnd_server_handle_messages(snd);
+                     rdpsnd_server_context_free(snd);
+                 }
+                 WTSVirtualChannelManagerCheckFileDescriptorEx(0, FALSE);
+             ]])],
+                [AC_MSG_RESULT([yes])
+                 AC_DEFINE(HAVE_FREERDP_AUDIO,1,[Define if FreeRDP audio output APIs are available])],
+                [AC_MSG_RESULT([no])])],
             [AC_MSG_RESULT([no])])])
 fi
 AC_SUBST(FREERDP_CFLAGS)

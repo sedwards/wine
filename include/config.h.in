@@ -66,6 +66,9 @@
 /* Define if FreeRDP graphics pipeline APIs are available */
 #undef HAVE_FREERDP_GFX
 
+/* Define if FreeRDP audio output APIs are available */
+#undef HAVE_FREERDP_AUDIO
+
 /* Define to 1 if you have the 'fstatfs' function. */
 #undef HAVE_FSTATFS
 

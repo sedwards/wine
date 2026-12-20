@@ -29,6 +29,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -48,6 +49,9 @@
 #include <freerdp/channels/channels.h>
 #include <freerdp/channels/wtsvc.h>
 #include <freerdp/server/rdpgfx.h>
+#ifdef HAVE_FREERDP_AUDIO
+#include <freerdp/server/rdpsnd.h>
+#endif
 #include <freerdp/codec/color.h>
 #include <freerdp/codec/h264.h>
 #include <winpr/wtsapi.h>
@@ -92,6 +96,10 @@ struct rdp_transport
     unsigned int fps, bitrate;
 #endif
     char *cert, *key, *sam, *user;
+#ifdef HAVE_FREERDP_AUDIO
+    int audio_fd;
+    char audio_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+#endif
     struct rdp_framebuffer latest;
     struct rdp_input_event events[INPUT_LIMIT];
 };
@@ -111,6 +119,12 @@ struct peer_context
     int gfx_open, gfx_ready, gfx_disabled, gfx_inflight, gfx_have_frame;
     UINT32 gfx_frame;
     uint64_t gfx_serial, gfx_started, gfx_sent_at;
+#ifdef HAVE_FREERDP_AUDIO
+    RdpsndServerContext *sound;
+    int audio_tried, audio_ready;
+    unsigned char audio_pending[256];
+    unsigned int audio_outstanding;
+#endif
 #endif
 #ifdef RDP_NTLM_IDENTITY_CALLBACK
     int account_key_supplied;
@@ -518,13 +532,204 @@ static UINT gfx_caps(RdpgfxServerContext *gfx, const RDPGFX_CAPS_ADVERTISE_PDU *
     return CHANNEL_RC_OK;
 }
 
+#ifdef HAVE_FREERDP_AUDIO
+/* The producer sends one 20 ms block of stereo PCM16LE at 48 kHz.
+ * A private Unix datagram endpoint avoids unbounded queues, blocking
+ * audio capture and any dependence on a physical host sound device. */
+#define AUDIO_FRAMES 960
+#define AUDIO_BYTES (AUDIO_FRAMES * 4)
+#define AUDIO_MAX_PENDING 6
+
+static void audio_open_source(struct rdp_transport *t)
+{
+    const char *path = getenv("WINE_RDP_AUDIO_SOCKET");
+    struct sockaddr_un addr = {0};
+    char dir[sizeof(addr.sun_path)], *slash;
+    struct stat st;
+    int fd, size = AUDIO_BYTES * 8;
+
+    if (!path || !*path) return;
+    if (path[0] != '/' || strlen(path) >= sizeof(addr.sun_path)) goto invalid;
+    strcpy(dir, path);
+    slash = strrchr(dir, '/');
+    *slash = 0;
+    if (!*dir || lstat(dir, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() ||
+        (st.st_mode & 0077)) goto invalid;
+    if ((fd = socket(AF_UNIX, SOCK_DGRAM, 0)) == -1) goto invalid;
+    addr.sun_family = AF_UNIX;
+    strcpy(addr.sun_path, path);
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) == -1 || fcntl(fd, F_SETFL, O_NONBLOCK) == -1 ||
+        bind(fd, (struct sockaddr *)&addr, sizeof(addr)))
+    {
+        close(fd);
+        goto invalid;
+    }
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
+    if (chmod(path, 0600))
+    {
+        close(fd);
+        unlink(path);
+        goto invalid;
+    }
+    strcpy(t->audio_path, path);
+    t->audio_fd = fd;
+    fprintf(stderr, "winerdp: private PCM audio source ready\n");
+    return;
+
+invalid:
+    fprintf(stderr, "winerdp: audio socket unavailable; continuing without audio\n");
+}
+
+static int audio_latest(struct rdp_transport *t, unsigned char *pcm)
+{
+    unsigned char block[AUDIO_BYTES + 1];
+    ssize_t n;
+    unsigned int i;
+    int have = 0;
+
+    if (t->audio_fd < 0) return 0;
+    for (i = 0; i < 32; ++i)
+    {
+        n = recv(t->audio_fd, block, sizeof(block), 0);
+        if (n < 0) break;
+        if (n != AUDIO_BYTES || !pcm) continue;
+        memcpy(pcm, block, AUDIO_BYTES);
+        have = 1;
+    }
+    /* If the bounded drain was exhausted, discard rather than send a
+     * potentially stale sample. The next tick continues draining. */
+    return have && i < 32;
+}
+
+static void audio_activated(RdpsndServerContext *snd)
+{
+    struct peer_context *ctx = snd->data;
+    unsigned int i;
+
+    for (i = 0; i < snd->num_client_formats; ++i)
+    {
+        const AUDIO_FORMAT *fmt = &snd->client_formats[i];
+        if (fmt->wFormatTag != 1 || fmt->nChannels != 2 || fmt->nSamplesPerSec != 48000 ||
+            fmt->wBitsPerSample != 16 || fmt->nBlockAlign != 4 ||
+            fmt->nAvgBytesPerSec != 192000 || fmt->cbSize) continue;
+        if (!snd->SelectFormat(snd, i))
+        {
+            ctx->audio_ready = 1;
+            fprintf(stderr, "winerdp: RDPSND active, 48000 Hz stereo PCM\n");
+            return;
+        }
+    }
+    fprintf(stderr, "winerdp: client has no compatible PCM audio format\n");
+}
+
+static UINT audio_confirm(RdpsndServerContext *snd, BYTE block, UINT16 timestamp)
+{
+    struct peer_context *ctx = snd->data;
+    if (ctx->audio_pending[block])
+    {
+        ctx->audio_pending[block] = 0;
+        --ctx->audio_outstanding;
+    }
+    return CHANNEL_RC_OK;
+}
+
+static void audio_destroy(struct peer_context *ctx)
+{
+    if (ctx->sound) rdpsnd_server_context_free(ctx->sound);
+    ctx->sound = NULL;
+    ctx->audio_ready = 0;
+}
+
+/* Run on the authenticated peer worker, including all RDPSND callbacks. */
+static void audio_tick(freerdp_peer *peer)
+{
+    struct peer_context *ctx = (struct peer_context *)peer->context;
+    struct rdp_transport *t = peer->ContextExtra;
+    unsigned char pcm[AUDIO_BYTES];
+    HANDLE event;
+    UINT rc;
+    BYTE block;
+    unsigned int i;
+
+    if (t->audio_fd < 0) return;
+    if (!ctx->active || !peer->authenticated || !ctx->vcm)
+    {
+        audio_latest(t, NULL);
+        return;
+    }
+    if (!ctx->audio_tried)
+    {
+        ctx->audio_tried = 1;
+        if (WTSVirtualChannelManagerIsChannelJoined(ctx->vcm, "rdpsnd") &&
+            (ctx->sound = rdpsnd_server_context_new(ctx->vcm)))
+        {
+            RdpsndServerContext *snd = ctx->sound;
+            snd->rdpcontext = peer->context;
+            snd->data = ctx;
+            snd->latency = 20;
+            snd->server_formats = calloc(1, sizeof(*snd->server_formats));
+            if (snd->server_formats)
+            {
+                snd->num_server_formats = 1;
+                snd->src_format = snd->server_formats;
+                snd->src_format->wFormatTag = 1; /* WAVE_FORMAT_PCM */
+                snd->src_format->nChannels = 2;
+                snd->src_format->nSamplesPerSec = 48000;
+                snd->src_format->nAvgBytesPerSec = 192000;
+                snd->src_format->nBlockAlign = 4;
+                snd->src_format->wBitsPerSample = 16;
+                snd->Activated = audio_activated;
+                snd->ConfirmBlock = audio_confirm;
+                if (snd->Initialize(snd, FALSE)) audio_destroy(ctx);
+            }
+            else audio_destroy(ctx);
+        }
+        if (!ctx->sound) fprintf(stderr, "winerdp: RDPSND unavailable for this peer\n");
+    }
+    if (ctx->sound && (event = rdpsnd_server_get_event_handle(ctx->sound)))
+        for (i = 0; i < 32 && WaitForSingleObject(event, 0) == WAIT_OBJECT_0; ++i)
+        {
+            rc = rdpsnd_server_handle_messages(ctx->sound);
+            if (rc == ERROR_NO_DATA) break;
+            if (rc)
+            {
+                audio_destroy(ctx);
+                break;
+            }
+        }
+    if (!audio_latest(t, pcm) || !ctx->audio_ready ||
+        ctx->audio_outstanding >= AUDIO_MAX_PENDING || peer->IsWriteBlocked(peer)) return;
+    block = ctx->sound->block_no;
+    if (ctx->audio_pending[block]) return;
+    rc = ctx->sound->SendSamples(ctx->sound, pcm, AUDIO_FRAMES, (UINT16)(monotonic_ns() / 1000000));
+    if (rc)
+    {
+        fprintf(stderr, "winerdp: RDPSND sample submission failed (%u)\n", rc);
+        audio_destroy(ctx);
+    }
+    else if (ctx->sound->block_no != block)
+    {
+        ctx->audio_pending[block] = 1;
+        ++ctx->audio_outstanding;
+    }
+}
+#endif
+
 static void gfx_destroy(struct peer_context *ctx)
 {
     if (ctx->encoder) h264_context_free(ctx->encoder);
     if (ctx->gfx) rdpgfx_server_context_free(ctx->gfx);
-    if (ctx->vcm && ctx->vcm != INVALID_HANDLE_VALUE) WTSCloseServer(ctx->vcm);
     ctx->encoder = NULL;
     ctx->gfx = NULL;
+}
+
+static void channels_destroy(struct peer_context *ctx)
+{
+#ifdef HAVE_FREERDP_AUDIO
+    audio_destroy(ctx);
+#endif
+    gfx_destroy(ctx);
+    if (ctx->vcm && ctx->vcm != INVALID_HANDLE_VALUE) WTSCloseServer(ctx->vcm);
     ctx->vcm = NULL;
 }
 
@@ -653,11 +858,18 @@ static BOOL setup_peer(freerdp_peer *peer, struct rdp_transport *t)
 #ifdef HAVE_FREERDP_GFX
     struct peer_context *ctx = (struct peer_context *)peer->context;
 
-    if (t->gfx_requested)
+    if (t->gfx_requested
+#ifdef HAVE_FREERDP_AUDIO
+        || t->audio_fd >= 0
+#endif
+        )
     {
         ctx->vcm = WTSOpenServerA((LPSTR)peer->context);
-        if (ctx->vcm && ctx->vcm != INVALID_HANDLE_VALUE &&
-            (ctx->gfx = rdpgfx_server_context_new(ctx->vcm)) &&
+        if (ctx->vcm == INVALID_HANDLE_VALUE) ctx->vcm = NULL;
+    }
+    if (t->gfx_requested)
+    {
+        if (ctx->vcm && (ctx->gfx = rdpgfx_server_context_new(ctx->vcm)) &&
             ctx->gfx->Initialize(ctx->gfx, TRUE))
         {
             ctx->gfx->rdpcontext = peer->context;
@@ -669,7 +881,6 @@ static BOOL setup_peer(freerdp_peer *peer, struct rdp_transport *t)
         else
         {
             gfx_destroy(ctx);
-            peer->ReceiveChannelData = NULL;
             fprintf(stderr, "winerdp: RDPGFX setup failed, using classic bitmaps\n");
         }
     }
@@ -729,8 +940,8 @@ static BOOL setup_peer(freerdp_peer *peer, struct rdp_transport *t)
     input->SynchronizeEvent = synchronize;
     update->RefreshRect = refresh_rect;
     update->SuppressOutput = suppress_output;
-    /* No channel callbacks or channel managers: no device, clipboard,
-     * audio, drive, printer or dynamic virtual-channel forwarding. */
+    /* The optional channel manager handles only RDPGFX and RDPSND.
+     * No clipboard, drive, printer or microphone forwarding. */
     return peer->Initialize(peer);
 }
 
@@ -875,7 +1086,7 @@ static void serve_peer(struct rdp_transport *t, int fd)
     freerdp_peer *peer = NULL;
     struct rdp_framebuffer snapshot = {0}, sent = {0};
     struct timeval timeout = {10, 0};
-    HANDLE handles[35];
+    HANDLE handles[36];
     DWORD count, result, network_count;
 #ifdef HAVE_FREERDP_GFX
     int gfx_mode;
@@ -910,16 +1121,24 @@ static void serve_peer(struct rdp_transport *t, int fd)
         network_count = count;
         handles[count++] = t->frame_event;
 #ifdef HAVE_FREERDP_GFX
-        if (ctx->active && ctx->gfx && !ctx->gfx_disabled)
+        if (ctx->active && ctx->vcm)
         {
             if ((event = WTSVirtualChannelManagerGetEventHandle(ctx->vcm))) handles[count++] = event;
-            if ((event = rdpgfx_server_get_event_handle(ctx->gfx))) handles[count++] = event;
+            if (ctx->gfx && !ctx->gfx_disabled &&
+                (event = rdpgfx_server_get_event_handle(ctx->gfx))) handles[count++] = event;
+#ifdef HAVE_FREERDP_AUDIO
+            if (ctx->sound && (event = rdpsnd_server_get_event_handle(ctx->sound))) handles[count++] = event;
+#endif
         }
 #endif
         /* Pending bitmap work gets a short continuation rather than a
          * 50 ms delay. The auto-reset event coalesces frame publications. */
         result = WaitForMultipleObjects(count, handles, FALSE,
-                                       ctx->pending && !ctx->suppress ? 1 : 50);
+                                       ctx->pending && !ctx->suppress ? 1 :
+#ifdef HAVE_FREERDP_AUDIO
+                                       t->audio_fd >= 0 ? 10 :
+#endif
+                                       50);
         if (result == WAIT_FAILED) break;
         if (result < WAIT_OBJECT_0 + network_count || peer->HasMoreToRead(peer))
             if (!peer->CheckFileDescriptor(peer))
@@ -942,12 +1161,18 @@ static void serve_peer(struct rdp_transport *t, int fd)
             if (ctx->gfx_disabled && ctx->gfx)
             {
                 gfx_destroy(ctx);
-                peer->ReceiveChannelData = NULL;
             }
             if (!send_tiles(peer, &snapshot, &sent)) break;
         }
 #else
         if (!send_tiles(peer, &snapshot, &sent)) break;
+#endif
+#ifdef HAVE_FREERDP_AUDIO
+        audio_tick(peer);
+#endif
+#ifdef HAVE_FREERDP_GFX
+        if (ctx->active && ctx->vcm &&
+            !WTSVirtualChannelManagerCheckFileDescriptorEx(ctx->vcm, FALSE)) break;
 #endif
         if (t->stats_enabled) report_transport_stats((struct peer_context *)peer->context);
     }
@@ -966,7 +1191,7 @@ done:
         if (context_created)
         {
 #ifdef HAVE_FREERDP_GFX
-            gfx_destroy((struct peer_context *)peer->context);
+            channels_destroy((struct peer_context *)peer->context);
 #endif
             peer->Disconnect(peer);
             freerdp_peer_context_free(peer);
@@ -997,6 +1222,9 @@ static void *worker_main(void *arg)
 
     while (!is_stopping(t))
     {
+#ifdef HAVE_FREERDP_AUDIO
+        audio_latest(t, NULL);
+#endif
         ret = poll(&pfd, 1, 100);
         if (ret < 0 && errno == EINTR) continue;
         if (ret < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) break;
@@ -1016,6 +1244,13 @@ static void free_transport(struct rdp_transport *t)
 {
     if (t->listen_fd != -1) close(t->listen_fd);
     if (t->frame_event) CloseHandle(t->frame_event);
+#ifdef HAVE_FREERDP_AUDIO
+    if (t->audio_fd >= 0)
+    {
+        close(t->audio_fd);
+        unlink(t->audio_path);
+    }
+#endif
     rdp_fb_destroy(&t->latest);
     free(t->cert);
     free(t->key);
@@ -1083,6 +1318,9 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
         return NULL;
     }
     t->listen_fd = t->interrupt_fd = -1;
+#ifdef HAVE_FREERDP_AUDIO
+    t->audio_fd = -1;
+#endif
     t->width = width;
     t->height = height;
     t->port = value;
@@ -1101,8 +1339,7 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
         if (fps && (parsed = strtoul(fps, &end, 10)) >= 15 && parsed <= 240 && !*end) t->fps = parsed;
         if (bitrate && (parsed = strtoul(bitrate, &end, 10)) >= 1000000 && parsed <= 100000000 && !*end)
             t->bitrate = parsed;
-        if (t->gfx_requested && (rdp_fb_size(width, height) > GFX_MAX_FRAME_BYTES ||
-                                 !WTSRegisterWtsApiFunctionTable(FreeRDP_InitWtsApi())))
+        if (t->gfx_requested && rdp_fb_size(width, height) > GFX_MAX_FRAME_BYTES)
         {
             fprintf(stderr, "winerdp: RDPGFX unavailable at this resolution or WTS setup failed; using classic bitmaps\n");
             t->gfx_requested = 0;
@@ -1169,6 +1406,23 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
         fprintf(stderr, "winerdp: listen failed: %s\n", strerror(errno));
         goto failed_wsa;
     }
+#ifdef HAVE_FREERDP_GFX
+    if (t->gfx_requested || getenv("WINE_RDP_AUDIO_SOCKET"))
+    {
+        if (!WTSRegisterWtsApiFunctionTable(FreeRDP_InitWtsApi()))
+        {
+            t->gfx_requested = 0;
+            fprintf(stderr, "winerdp: optional channel registration failed\n");
+        }
+#ifdef HAVE_FREERDP_AUDIO
+        else audio_open_source(t);
+#endif
+    }
+#endif
+#ifndef HAVE_FREERDP_AUDIO
+    if (getenv("WINE_RDP_AUDIO_SOCKET"))
+        fprintf(stderr, "winerdp: built without optional RDPSND support\n");
+#endif
     t->alive = 1;
     if ((error = pthread_create(&t->worker, NULL, worker_main, t)))
     {
