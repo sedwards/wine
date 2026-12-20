@@ -642,7 +642,7 @@ For headless GPU capability diagnostics (Linux):
 
     python3 programs/termsrv/probe-gpu.py
 
-Then set WINE_RDP_GPU=1 before launching the desktop and application.
+RDP probes EGL by default; set WINE_RDP_GPU=0 to disable accelerated presentation.
 First test a known windowed OpenGL sample, then a simple windowed
 Vulkan sample. The OpenGL path reuses the existing Wine EGL backend
 and reads its framebuffer into the ordinary GDI surface. Vulkan
@@ -678,8 +678,8 @@ For a shell-only session, use the developer-validated invocation:
 
     ./wine explorer /desktop=shell,1024x768,rdp null.exe
 
-For Direct3D / OpenGL testing, export WINE_RDP_GPU=1 before launching
-the desktop and child processes. The default remains software GDI.
+For Direct3D / OpenGL testing, the RDP driver probes EGL by default.
+WINE_RDP_GPU=0 explicitly disables the GPU presentation path.
 Use WINEDEBUG=+rdpdrv,+wgl,+d3d for a targeted test, and WINEDEBUG=-all
 with WINE_RDP_STATS=1 for performance measurements. Start with classic
 bitmaps (unset WINE_RDP_GFX) to isolate rendering from codec negotiation.
@@ -907,8 +907,9 @@ client can sustain it. Try hw for hardware-assisted AVC420 and avc444
 with /gfx:AVC444,frame-ack:on for text quality (usually more demanding
 than AVC420). Test adaptive bitrate separately; for a constrained
 link, request WINE_RDP_GFX_ADAPTIVE=1 and WINE_RDP_GFX_MAX_MBPS=20.
-Use WINE_RDP_GPU=1 and WINE_RDP_ASYNC_GL=1 only after establishing
-the compressed software-rendering baseline.
+For an explicit 2D-only baseline set WINE_RDP_GPU=0. Enable the
+GPU path (unset WINE_RDP_GPU or set it to 1) and WINE_RDP_ASYNC_GL=1
+only after establishing the compressed baseline.
 
 Look for the negotiated codec and encoder-worker startup message.
 Stats include gfx_frames/s, gfx_acks/s, encode_ms, copy_MB/s,
@@ -929,6 +930,102 @@ or runtime-tested in the development assistant's environment. Remaining
 work includes GPU-native buffer sharing, asynchronous Vulkan transfers,
 verified hardware encoder interoperability, independent client presentation
 measurements and full DirectDraw/Direct3D and USER32 compatibility.
+
+## 16. WineD3D and headless GPU presentation
+
+The reported DirectDraw errors occur during WineD3D's capability
+probe, before it creates a 3D device or submits a rendered frame.
+WineD3D calls ChoosePixelFormat on a small hidden window, creates
+a WGL context, and later presents its swapchain through WGL.
+No application-owned RDP connection or change to Direct3D's public
+interfaces is needed. RDPGFX encoding belongs to the desktop transport
+after composition, not to individual WineD3D devices.
+
+Source changesets:
+
+- af713c7: RDP now requests the headless EGL/FBO driver by default.
+  WINE_RDP_GPU=0 is the explicit opt-out. First try Mesa's surfaceless
+  platform, then a compatible EGL device platform. For explicit
+  selection set WINE_RDP_RENDER_NODE=/dev/dri/renderD128 (the actual
+  accessible render node may differ). Explicit selection must match
+  the advertised EGL render node; it never silently selects another
+  GPU. The selected EGL display must expose desktop GL configurations
+  and the required context extensions. Wine's UseEGL configuration
+  and compiled EGL availability still apply. Log root renderer,
+  vendor, GL version and window pixel-format count with +wgl.
+  WineD3D now checks DescribePixelFormat and SetPixelFormat failures
+  instead of continuing with an invalid format. OpenGL driver
+  interface version changed; rebuild all affected drivers.
+- 39049e2: preserve the requested virtual FBO pixel format on RDP
+  (depth/stencil, double buffering and multisample attributes);
+  reject failed internal headless contexts, check context activation,
+  and flush the presented backing window surface instead of scanning
+  all surfaces where the backing surface is available.
+- 8b27314: optional WINE_RDP_ASYNC_VK=1 experimental Vulkan capture.
+  First capture is synchronous. Later transfers signal a per-image
+  present semaphore, and the next supported presentation polls the
+  staging fence. If still busy, skip capture instead of waiting;
+  the application still presents using its original waits. A failed
+  host present disables capture for that swapchain. Device-idle
+  teardown retires internal transfers. The final queued readback
+  may not appear until another present. This path retains the existing
+  single-queue-family, single-swapchain, ordinary BGRA8, host headless
+  WSI and transfer-source requirements. It is not a full Vulkan WSI
+  replacement, and is not yet validated under Vulkan validation layers.
+
+### Targeted diagnostics
+
+Rebuild, restart the isolated Wine prefix and start the RDP desktop
+with WINE_RDP_GFX unset, WINE_RDP_ASYNC_GL and WINE_RDP_ASYNC_VK unset,
+and WINE_RDP_GPU=1 (or unset). Enable WINEDEBUG=+rdpdrv,+wgl,+d3d.
+If configured with UseEGL disabled, enable it for the test prefix
+and check any per-app override. Verify the host EGL and Vulkan
+capabilities using programs/termsrv/probe-gpu.py.
+
+Run the existing opengl32 opengl, ddraw d3d, ddraw ddraw7, and
+d3d9 device tests from the RDP desktop. A small independent smoke
+test is provided in programs/termsrv/probe-wgl.c. Build with the
+matching Wine build-tree winegcc, or a Windows-target compiler
+with Windows OpenGL and D3D9 import libraries. For example, on x86-64
+with MinGW installed:
+
+    x86_64-w64-mingw32-gcc -Wall -O2 programs/termsrv/probe-wgl.c -o /tmp/rdp-probe.exe -lopengl32 -ld3d9 -lgdi32 -luser32
+
+Launch that executable *inside* the RDP desktop. Optional argument
+wgl or d3d9 isolates the stage. The probe prints format count, chosen
+format, actual renderer and D3D9 adapter; each stage draws red, green,
+then blue. Exit zero establishes API success, not whether the remote
+client displayed the colors. A client visual check is required.
+Use native WineD3D rather than DXVK for this probe.
+
+After classic bitmap presentation works, repeat with:
+
+    export WINE_RDP_GFX=avc420 WINE_RDP_GFX_ASYNC=1
+    export WINE_RDP_FPS=120 WINE_RDP_GFX_FPS=120
+    export WINE_RDP_GFX_INFLIGHT=3 WINE_RDP_BITRATE=20000000
+    export WINE_RDP_STATS=1
+
+Restart the desktop with these variables and connect with a client
+advertising AVC420. Only then test asynchronous GL or Vulkan
+readback. The source changes and probe have not been compiled or
+run by the assistant.
+
+### Remaining GPU-native work
+
+The current supported transport still consumes CPU BGRA framebuffers.
+A real zero-copy pipeline requires a GPU image ownership contract
+between application processes and the desktop compositor: DMA-BUF
+format/modifier, dimensions, plane layout, file-descriptor lifetime,
+explicit fence ownership, fallback on unsupported import, and
+GPU-to-GPU composition of ordinary GDI windows and accelerated
+surfaces with correct clipping and z-order. EGL render-node selection
+alone does not implement that contract. Vulkan devices must also be
+matched by DRM/PCI identity or UUID, not by enumeration index.
+Finally an encoder accepting GPU-resident images (e.g. VA-API/NVENC)
+must be integrated; FreeRDP's current public avc420_compress API takes
+CPU source pixels. Hardware encoder selection is not zero-copy.
+Do not bypass composition or send private application rendering
+commands directly to standard RDP clients.
 
 ## References
 
