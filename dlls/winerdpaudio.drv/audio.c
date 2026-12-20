@@ -1,5 +1,7 @@
 /*
  * Native headless RDP render endpoint.
+ * WoW64 marshaling adapted from Wine's ALSA driver:
+ * Copyright 2021-2022 Huw Davies
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -83,6 +85,7 @@ static NTSTATUS rdp_test_connect(void *args)
     struct test_connect_params *p = args;
     struct sockaddr_un addr;
     p->priority = get_address(&addr) ? Priority_Preferred : Priority_Unavailable;
+    TRACE("Native RDP audio endpoint %s\n", p->priority == Priority_Preferred ? "available" : "unavailable");
     return STATUS_SUCCESS;
 }
 
@@ -600,8 +603,9 @@ static NTSTATUS rdp_wow64_process_attach(void *args)
 {
     SYSTEM_BASIC_INFORMATION info;
 
-    NtQuerySystemInformation(SystemEmulationBasicInformation, &info, sizeof(info), NULL);
-    zero_bits = (ULONG_PTR)info.HighestUserAddress | 0x7fffffff;
+    if (!NtQuerySystemInformation(SystemEmulationBasicInformation, &info, sizeof(info), NULL))
+        zero_bits = (ULONG_PTR)info.HighestUserAddress | 0x7fffffff;
+    else zero_bits = 0xffffffffu;
     return STATUS_SUCCESS;
 }
 

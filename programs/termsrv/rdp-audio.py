@@ -72,6 +72,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="wine-rdp-audio-", dir="/tmp") as directory:
         path = os.path.join(directory, "pcm")
         env = os.environ.copy()
+        env.pop("WINE_RDP_AUDIO_NATIVE", None)
         env["WINE_RDP_AUDIO_SOCKET"] = path
         env["PULSE_SINK"] = sink
         env.pop("DISPLAY", None)

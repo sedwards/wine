@@ -1068,7 +1068,14 @@ sessions retain their normal backend selection. Apps must inherit
 the launch environment (launch from within Explorer). No local audio
 daemon is required. Enable WINEDEBUG=+mmdevapi,+rdpaudio for diagnosis.
 
-In winecfg verify Remote Audio and play a sound; then test winmm
+In winecfg verify Remote Audio and play a sound. A standalone WinMM
+smoke probe exercises 44.1 kHz mono PCM, conversion and waveOut completion:
+
+    x86_64-w64-mingw32-gcc -Wall -O2 programs/termsrv/probe-audio.c -o /tmp/rdp-audio-probe.exe -lwinmm
+
+Launch the executable inside the remote desktop. Two quiet tones should
+play on the RDP client; successful completion alone does not prove the
+client heard them. Then test winmm
 waveOut, DirectSound and mmdevapi render tests. Validate simultaneous
 streams, volume, disconnect/reconnect and audio under compressed
 graphics load. The initial endpoint does not support capture, loopback,
