@@ -17,4 +17,5 @@ SOURCES = \
 	rdp_transport.c \
 	rdpdrv_main.c \
 	shared_surface.c \
-	window_surface.c
+	window_surface.c \
+	winerdp.drv.spec

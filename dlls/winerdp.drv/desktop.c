@@ -92,7 +92,11 @@ NTSTATUS rdp_desktop_start(void *args)
     struct rdp_desktop_start_params *params = args;
 
     if (running || !params->hwnd || !rdp_fb_size(params->width, params->height))
+    {
+        ERR("invalid RDP desktop start: running %d hwnd %#x size %ux%u\n",
+            running, params->hwnd, params->width, params->height);
         return STATUS_INVALID_PARAMETER;
+    }
     if (!rdp_compositor_start(&compositor, ULongToHandle(params->hwnd), params->width, params->height))
         return STATUS_UNSUCCESSFUL;
     if (rdp_transport_requested() && !(transport = rdp_transport_start(params->width, params->height)))

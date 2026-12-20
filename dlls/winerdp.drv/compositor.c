@@ -18,6 +18,7 @@
 
 #include "config.h"
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -133,8 +134,15 @@ int rdp_compositor_start(struct rdp_compositor *comp, HWND desktop, UINT width, 
     for (i = 0; i < RDP_IPC_MAX_SURFACES; ++i) rdp_shared_init(&comp->surfaces[i]);
     if (!rdp_fb_init(&comp->frame, width, height) ||
         !rdp_fb_init(&comp->scratch, width, height) ||
-        !rdp_fb_init(&comp->background, width, height) || !rdp_ipc_start(&comp->ipc))
+        !rdp_fb_init(&comp->background, width, height))
     {
+        ERR("failed to allocate RDP compositor buffers for %ux%u\n", width, height);
+        rdp_compositor_stop(comp);
+        return 0;
+    }
+    if (!rdp_ipc_start(&comp->ipc))
+    {
+        ERR("failed to initialize RDP compositor IPC: %s\n", strerror(errno));
         rdp_compositor_stop(comp);
         return 0;
     }

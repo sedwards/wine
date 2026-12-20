@@ -75,15 +75,24 @@ int rdp_ipc_start(struct rdp_ipc *ipc)
 {
     struct sockaddr_un addr = {0};
     char dir[RDP_IPC_PATH_MAX];
+    int saved_errno;
 
     ipc->fd = -1;
     ipc->path[0] = 0;
     snprintf(dir, sizeof(dir), "/tmp/wine-rdp-%lu-XXXXXX", (unsigned long)geteuid());
     if (!mkdtemp(dir)) return 0;
-    if (strlen(dir) + sizeof("/socket") > sizeof(ipc->path)) goto failed;
+    if (strlen(dir) + sizeof("/socket") > sizeof(ipc->path))
+    {
+        errno = ENAMETOOLONG;
+        goto failed;
+    }
     strcpy(ipc->path, dir);
     strcat(ipc->path, "/socket");
-    if (strlen(ipc->path) >= sizeof(addr.sun_path)) goto failed;
+    if (strlen(ipc->path) >= sizeof(addr.sun_path))
+    {
+        errno = ENAMETOOLONG;
+        goto failed;
+    }
     if ((ipc->fd = socket_cloexec()) == -1) goto failed;
     addr.sun_family = AF_UNIX;
     strcpy(addr.sun_path, ipc->path);
@@ -92,11 +101,13 @@ int rdp_ipc_start(struct rdp_ipc *ipc)
     return 1;
 
 failed:
+    saved_errno = errno;
     if (ipc->fd != -1) close(ipc->fd);
     if (ipc->path[0]) unlink(ipc->path);
     rmdir(dir);
     ipc->fd = -1;
     ipc->path[0] = 0;
+    errno = saved_errno;
     return 0;
 }
 

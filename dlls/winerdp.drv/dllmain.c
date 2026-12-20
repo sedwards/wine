@@ -47,8 +47,13 @@ BOOL WINAPI RdpDesktopStart(HWND hwnd, UINT width, UINT height, WCHAR *path)
 {
     struct rdp_desktop_start_params params = {HandleToULong(hwnd), width, height, {0}};
     unsigned int i;
+    NTSTATUS status;
 
-    if (WINE_UNIX_CALL(rdpdrv_unix_func_desktop_start, &params)) return FALSE;
+    if ((status = WINE_UNIX_CALL(rdpdrv_unix_func_desktop_start, &params)))
+    {
+        ERR("RDP Unix desktop start failed, status %#lx\n", status);
+        return FALSE;
+    }
     for (i = 0; i < RDP_IPC_PATH_MAX; ++i) path[i] = (unsigned char)params.path[i];
     return TRUE;
 }

@@ -1281,20 +1281,46 @@ static BOOL start_rdp_desktop( HMODULE module, HWND hwnd, UINT width, UINT heigh
     rdp_desktop_background = (void *)GetProcAddress( module, "RdpDesktopBackground" );
     rdp_desktop_control = (void *)GetProcAddress( module, "RdpDesktopControl" );
     if (!start || !rdp_desktop_tick || !rdp_desktop_stop || !rdp_desktop_background ||
-        !rdp_desktop_control) return FALSE;
-    if (!start( hwnd, width, height, path )) return FALSE;
-    if (!(rdp_session_atom = GlobalAddAtomW( path )) ||
-        !SetPropW( hwnd, rdp_session_prop, ULongToHandle( rdp_session_atom )) ||
-        !SetPropW( hwnd, L"__wine_rdp_size", ULongToHandle( MAKELONG(width, height) )) ||
-        !(rdp_timer = SetTimer( hwnd, 0x524450, 50, rdp_desktop_timer )))
+        !rdp_desktop_control)
     {
-        stop_rdp_desktop( hwnd );
+        ERR( "missing RDP driver export(s): start %p tick %p stop %p background %p control %p\n",
+             start, rdp_desktop_tick, rdp_desktop_stop, rdp_desktop_background, rdp_desktop_control );
         return FALSE;
+    }
+    if (!start( hwnd, width, height, path ))
+    {
+        ERR( "RdpDesktopStart failed for hwnd %p size %ux%u\n", hwnd, width, height );
+        return FALSE;
+    }
+    if (!(rdp_session_atom = GlobalAddAtomW( path )))
+    {
+        ERR( "GlobalAddAtomW for RDP endpoint failed, error %lu\n", GetLastError() );
+        goto failed;
+    }
+    if (!SetPropW( hwnd, rdp_session_prop, ULongToHandle( rdp_session_atom )))
+    {
+        ERR( "publishing RDP session property failed, error %lu\n", GetLastError() );
+        goto failed;
+    }
+    if (!SetPropW( hwnd, L"__wine_rdp_size", ULongToHandle( MAKELONG(width, height) )))
+    {
+        ERR( "publishing RDP size property failed, error %lu\n", GetLastError() );
+        goto failed;
+    }
+    if (!(rdp_timer = SetTimer( hwnd, 0x524450, 50, rdp_desktop_timer )))
+    {
+        ERR( "creating RDP compositor timer failed, error %lu\n", GetLastError() );
+        goto failed;
     }
     rdp_width = width;
     rdp_height = height;
     rdp_background_dirty = TRUE;
+    TRACE( "RDP desktop owner initialized on hwnd %p\n", hwnd );
     return TRUE;
+
+failed:
+    stop_rdp_desktop( hwnd );
+    return FALSE;
 }
 
 /* main desktop management function */
