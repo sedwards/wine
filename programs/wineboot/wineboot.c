@@ -1859,9 +1859,7 @@ static void update_wineprefix( BOOL force )
         BOOL success;
 
         process = start_rundll32( inf_path, L"PreInstall", IMAGE_FILE_MACHINE_TARGET_HOST );
-        /* Avoid starting explorer through the progress dialog on RV64
-         * while essential COM and service registration is in progress. */
-        if (process && machines[0].Machine != IMAGE_FILE_MACHINE_RISCV64) hwnd = show_wait_window();
+        if (process) hwnd = show_wait_window();
         success = wait_install_process( process, L"PreInstall", !!hwnd );
         if (success)
         {
