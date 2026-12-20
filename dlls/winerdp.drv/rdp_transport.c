@@ -69,6 +69,8 @@ struct rdp_transport
 {
     pthread_mutex_t mutex;
     pthread_t worker;
+    HANDLE frame_event;
+    int have_latest;
     int listen_fd, interrupt_fd, stopping, alive, reset;
     unsigned int port, head, count;
     uint32_t width, height;
@@ -82,7 +84,8 @@ struct rdp_transport
 struct peer_context
 {
     rdpContext context;
-    int active, suppress, refresh, refreshing, write_blocked;
+    int active, suppress, refresh, refreshing, write_blocked, pending, have_snapshot;
+    unsigned int next_tile;
     unsigned int refresh_tiles;
     uint64_t stats_since, stats_tiles, stats_bytes, stats_blocked;
 #ifdef RDP_NTLM_IDENTITY_CALLBACK
@@ -456,7 +459,9 @@ static BOOL send_tiles(freerdp_peer *peer, struct rdp_framebuffer *snapshot,
 {
     struct peer_context *ctx = (struct peer_context *)peer->context;
     struct rdp_transport *t = peer->ContextExtra;
-    unsigned int x, y, w, h, row, count = 0;
+    unsigned int x, y, w, h, row, count = 0, scanned = 0, index;
+    unsigned int columns = (snapshot->width + RDP_TILE_WIDTH - 1) / RDP_TILE_WIDTH;
+    unsigned int total = columns * ((snapshot->height + RDP_TILE_HEIGHT - 1) / RDP_TILE_HEIGHT);
     uint8_t tile[RDP_TILE_WIDTH * RDP_TILE_HEIGHT * 4];
     BITMAP_DATA bitmap = {0};
     BITMAP_UPDATE update = {0};
@@ -468,22 +473,28 @@ static BOOL send_tiles(freerdp_peer *peer, struct rdp_framebuffer *snapshot,
         if (!ctx->write_blocked) fprintf(stderr, "winerdp: bitmap transport write blocked\n");
         ctx->write_blocked = 1;
         ++ctx->stats_blocked;
+        ctx->pending = 1;
         return peer->DrainOutputBuffer(peer) >= 0;
     }
     if (ctx->write_blocked) fprintf(stderr, "winerdp: bitmap transport writable again\n");
     ctx->write_blocked = 0;
     pthread_mutex_lock(&t->mutex);
-    memcpy(snapshot->pixels, t->latest.pixels, snapshot->size);
-    snapshot->serial = t->latest.serial;
+    if (!ctx->have_snapshot || snapshot->serial != t->latest.serial)
+    {
+        memcpy(snapshot->pixels, t->latest.pixels, snapshot->size);
+        snapshot->serial = t->latest.serial;
+        ctx->have_snapshot = ctx->pending = 1;
+    }
     pthread_mutex_unlock(&t->mutex);
+    if (!ctx->pending && !ctx->refresh) return TRUE;
     if (ctx->refresh)
     {
         /* Published desktop pixels are opaque, so zero alpha makes every
          * tile differ on activation and explicit refresh. */
         memset(sent->pixels, 0, sent->size);
         ctx->refresh = 0;
-        ctx->refreshing = 1;
-        ctx->refresh_tiles = 0;
+        ctx->refreshing = ctx->pending = 1;
+        ctx->refresh_tiles = ctx->next_tile = 0;
         fprintf(stderr, "winerdp: starting bitmap refresh, framebuffer serial %llu, size %ux%u\n",
                 (unsigned long long)snapshot->serial, snapshot->width, snapshot->height);
     }
@@ -493,13 +504,20 @@ static BOOL send_tiles(freerdp_peer *peer, struct rdp_framebuffer *snapshot,
     bitmap.bitsPerPixel = 32;
     bitmap.bitmapDataStream = tile;
 
-    for (y = 0; y < snapshot->height; y += RDP_TILE_HEIGHT)
+    /* Resume after the previous tile, so a moving window at the top
+     * cannot starve the bottom of the desktop. */
+    while (scanned++ < total)
     {
-        h = snapshot->height - y < RDP_TILE_HEIGHT ? snapshot->height - y : RDP_TILE_HEIGHT;
-        for (x = 0; x < snapshot->width; x += RDP_TILE_WIDTH)
-        {
+            index = ctx->next_tile;
+            x = index % columns * RDP_TILE_WIDTH;
+            y = index / columns * RDP_TILE_HEIGHT;
             w = snapshot->width - x < RDP_TILE_WIDTH ? snapshot->width - x : RDP_TILE_WIDTH;
-            if (!rdp_bitmap_tile_changed(snapshot, sent, x, y, w, h)) continue;
+            h = snapshot->height - y < RDP_TILE_HEIGHT ? snapshot->height - y : RDP_TILE_HEIGHT;
+            if (!rdp_bitmap_tile_changed(snapshot, sent, x, y, w, h))
+            {
+                ctx->next_tile = (index + 1) % total;
+                continue;
+            }
             if (count == TILE_LIMIT || peer->IsWriteBlocked(peer)) return TRUE;
             if (is_stopping(t)) return FALSE;
             bitmap.bitmapLength = rdp_bitmap_pack_tile(snapshot, x, y, w, h, tile, sizeof(tile));
@@ -525,8 +543,9 @@ static BOOL send_tiles(freerdp_peer *peer, struct rdp_framebuffer *snapshot,
                 offset = (size_t)(y + row) * snapshot->stride + x * 4;
                 memcpy(sent->pixels + offset, snapshot->pixels + offset, w * 4);
             }
-        }
+            ctx->next_tile = (index + 1) % total;
     }
+    ctx->pending = 0;
     if (ctx->refreshing)
     {
         fprintf(stderr, "winerdp: bitmap refresh complete, %u tiles submitted, framebuffer serial %llu\n",
@@ -541,8 +560,9 @@ static void serve_peer(struct rdp_transport *t, int fd)
     freerdp_peer *peer = NULL;
     struct rdp_framebuffer snapshot = {0}, sent = {0};
     struct timeval timeout = {10, 0};
-    HANDLE handles[32];
+    HANDLE handles[33];
     DWORD count, result;
+    struct peer_context *ctx;
     BOOL context_created = FALSE;
     int interrupt_fd;
 
@@ -563,13 +583,18 @@ static void serve_peer(struct rdp_transport *t, int fd)
     if (!setup_peer(peer, t) ||
         !rdp_fb_init(&snapshot, t->width, t->height) ||
         !rdp_fb_init(&sent, t->width, t->height)) goto done;
+    ctx = (struct peer_context *)peer->context;
     while (!is_stopping(t))
     {
         count = peer->GetEventHandles(peer, handles, 32);
         if (!count || count > 32) break;
-        result = WaitForMultipleObjects(count, handles, FALSE, 50);
+        handles[count] = t->frame_event;
+        /* Pending bitmap work gets a short continuation rather than a
+         * 50 ms delay. The auto-reset event coalesces frame publications. */
+        result = WaitForMultipleObjects(count + 1, handles, FALSE,
+                                       ctx->pending && !ctx->suppress ? 1 : 50);
         if (result == WAIT_FAILED) break;
-        if (result != WAIT_TIMEOUT || peer->HasMoreToRead(peer))
+        if (result < WAIT_OBJECT_0 + count || peer->HasMoreToRead(peer))
             if (!peer->CheckFileDescriptor(peer))
             {
                 fprintf(stderr, "winerdp: peer protocol processing ended (authenticated %d, active %d)\n",
@@ -642,6 +667,7 @@ static void *worker_main(void *arg)
 static void free_transport(struct rdp_transport *t)
 {
     if (t->listen_fd != -1) close(t->listen_fd);
+    if (t->frame_event) CloseHandle(t->frame_event);
     rdp_fb_destroy(&t->latest);
     free(t->cert);
     free(t->key);
@@ -741,6 +767,11 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
         fprintf(stderr, "winerdp: WSAStartup failed: %d\n", error);
         goto failed;
     }
+    if (!(t->frame_event = CreateEvent(NULL, FALSE, FALSE, NULL)))
+    {
+        fprintf(stderr, "winerdp: frame wake event creation failed\n");
+        goto failed_wsa;
+    }
     if ((t->listen_fd = socket(AF_INET, SOCK_STREAM, 0)) == -1 ||
         fcntl(t->listen_fd, F_SETFD, FD_CLOEXEC) == -1 ||
         fcntl(t->listen_fd, F_SETFL, O_NONBLOCK) == -1)
@@ -786,6 +817,7 @@ void rdp_transport_stop(struct rdp_transport *t)
     if (!t) return;
     pthread_mutex_lock(&t->mutex);
     t->stopping = 1;
+    SetEvent(t->frame_event);
     if (t->interrupt_fd != -1) shutdown(t->interrupt_fd, SHUT_RDWR);
     pthread_mutex_unlock(&t->mutex);
     pthread_join(t->worker, NULL);
@@ -815,10 +847,27 @@ void rdp_transport_publish(struct rdp_transport *t, const struct rdp_framebuffer
 {
     if (!t || frame->width != t->width || frame->height != t->height) return;
     if (pthread_mutex_trylock(&t->mutex)) return;
-    if (t->latest.serial != frame->serial)
+    if (!t->have_latest || t->latest.serial != frame->serial)
     {
-        memcpy(t->latest.pixels, frame->pixels, frame->size);
+        /* A damage rectangle describes only the immediately preceding
+         * committed frame. If publication skipped a serial, copy all. */
+        const struct rdp_rect *r = &frame->damage;
+        int y;
+
+        if (t->have_latest && frame->serial == t->latest.serial + 1 &&
+            r->left >= 0 && r->top >= 0 && r->right <= frame->width && r->bottom <= frame->height &&
+            r->left < r->right && r->top < r->bottom)
+        {
+            for (y = r->top; y < r->bottom; ++y)
+            {
+                size_t offset = (size_t)y * frame->stride + r->left * 4;
+                memcpy(t->latest.pixels + offset, frame->pixels + offset, (r->right - r->left) * 4);
+            }
+        }
+        else memcpy(t->latest.pixels, frame->pixels, frame->size);
         t->latest.serial = frame->serial;
+        t->have_latest = 1;
+        SetEvent(t->frame_event);
     }
     if (t->interrupt_fd != -1 && !t->active && t->handshake_start &&
         time(NULL) - t->handshake_start > 30) shutdown(t->interrupt_fd, SHUT_RDWR);
