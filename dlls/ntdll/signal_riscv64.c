@@ -281,7 +281,14 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *original )
 
 void WINAPI process_breakpoint(void)
 {
-    __asm__ volatile("ebreak");
+    __TRY
+    {
+        __asm__ volatile("ebreak");
+    }
+    __EXCEPT_ALL
+    {
+    }
+    __ENDTRY
 }
 
 
@@ -1080,7 +1087,18 @@ void WINAPI RtlUserThreadStart( PRTL_THREAD_START_ROUTINE entry, void *arg )
 /* Debugger entry points. */
 __ASM_GLOBAL_FUNC( DbgBreakPoint, "ebreak\n\tret" )
 __ASM_GLOBAL_FUNC( DbgUserBreakPoint, "ebreak\n\tret" )
-__ASM_GLOBAL_FUNC( DbgUiRemoteBreakin, "ret" )
+void WINAPI DbgUiRemoteBreakin( void *arg )
+{
+    __TRY
+    {
+        if (NtCurrentTeb()->Peb->BeingDebugged) DbgBreakPoint();
+    }
+    __EXCEPT_ALL
+    {
+    }
+    __ENDTRY
+    RtlExitUserThread( 0 );
+}
 
 /* Processor information. */
 /* Do not report every processor feature as unavailable.  The shared user
