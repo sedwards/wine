@@ -1729,7 +1729,11 @@ static BOOL wait_install_process( HANDLE process, const WCHAR *section, BOOL pum
     DWORD result, exit_code = 0;
     BOOL success = FALSE;
 
-    if (!process) return FALSE;
+    if (!process)
+    {
+        WINE_ERR( "%s installation process could not be started\n", debugstr_w(section) );
+        return FALSE;
+    }
     for (;;)
     {
         if (pump_messages)
@@ -1887,9 +1891,9 @@ static void update_wineprefix( BOOL force )
         if (success)
         {
             update_timestamp( config_dir, st.st_mtime, TRUE );
-            TRACE( "wine: configuration in %s has been updated.\n", debugstr_w(prettyprint_configdir()) );
+            WINE_MESSAGE( "wine: configuration in %s has been updated.\n", debugstr_w(prettyprint_configdir()) );
         }
-        else WINE_ERR( "wine: prefix installation incomplete; update timestamp not advanced\n" );
+        else WINE_MESSAGE( "wine: prefix installation incomplete; update timestamp not advanced\n" );
     }
 
 done:
