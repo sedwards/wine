@@ -108,7 +108,12 @@ static NTSTATUS rdpdrv_unix_probe(void *args)
 {
     if (!rdp_transport_probe()) return STATUS_NO_MEMORY;
 
-    __wine_set_user_driver(&rdpdrv_funcs, WINE_GDI_DRIVER_VERSION);
+    if (!__wine_register_user_driver(&rdpdrv_funcs, WINE_GDI_DRIVER_VERSION))
+    {
+        ERR("RDP graphics registration failed (GDI driver ABI %u); check build and prior driver selection\n",
+            WINE_GDI_DRIVER_VERSION);
+        return STATUS_UNSUCCESSFUL;
+    }
     TRACE("RDP software surface driver registered\n");
     return STATUS_SUCCESS;
 }

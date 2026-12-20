@@ -441,8 +441,8 @@ static BOOL post_connect(freerdp_peer *peer)
 
     if (!peer->authenticated || width != t->width || height != t->height || depth != 32 || !fastpath)
     {
-        fprintf(stderr, "winerdp: rejected peer capabilities: authenticated %d size %ux%u depth %u fastpath %d\n",
-                peer->authenticated, width, height, depth, fastpath);
+        fprintf(stderr, "winerdp: rejected peer capabilities: authenticated %d client %ux%u server %ux%u depth %u fastpath %d\n",
+                peer->authenticated, width, height, t->width, t->height, depth, fastpath);
         return FALSE;
     }
     return TRUE;
@@ -1947,7 +1947,7 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
         fprintf(stderr, "winerdp: listener thread creation failed: %s\n", strerror(error));
         goto failed_wsa;
     }
-    fprintf(stderr, "winerdp: NLA listener ready on 127.0.0.1:%lu\n", value);
+    fprintf(stderr, "winerdp: NLA listener ready on 127.0.0.1:%lu, desktop %ux%u\n", value, t->width, t->height);
     return t;
 
 failed_wsa:

@@ -1359,13 +1359,19 @@ const struct user_driver_funcs *user_driver = &lazy_load_driver;
  */
 void __wine_set_user_driver( const struct user_driver_funcs *funcs, UINT version )
 {
+    __wine_register_user_driver( funcs, version );
+}
+
+/* Checked registration for drivers that must not silently fall back. */
+BOOL __wine_register_user_driver( const struct user_driver_funcs *funcs, UINT version )
+{
     struct user_driver_funcs *driver, *prev;
 
     if (version != WINE_GDI_DRIVER_VERSION)
     {
         ERR( "version mismatch, driver wants %u but win32u has %u\n",
              version, WINE_GDI_DRIVER_VERSION );
-        return;
+        return FALSE;
     }
 
     if (!funcs)
@@ -1373,10 +1379,10 @@ void __wine_set_user_driver( const struct user_driver_funcs *funcs, UINT version
         prev = InterlockedExchangePointer( (void **)&user_driver, (void *)&lazy_load_driver );
         if (prev != &lazy_load_driver)
             free( prev );
-        return;
+        return TRUE;
     }
 
-    driver = malloc( sizeof(*driver) );
+    if (!(driver = malloc( sizeof(*driver) ))) return FALSE;
     *driver = *funcs;
 
 #define SET_USER_FUNC(name) \
@@ -1453,8 +1459,9 @@ void __wine_set_user_driver( const struct user_driver_funcs *funcs, UINT version
     {
         /* another thread beat us to it */
         free( driver );
-        driver = prev;
+        return FALSE;
     }
+    return TRUE;
 }
 
 /******************************************************************************

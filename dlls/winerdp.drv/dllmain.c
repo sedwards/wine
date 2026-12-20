@@ -35,7 +35,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void *reserved)
 
     if ((status = WINE_UNIX_CALL(rdpdrv_unix_func_probe, NULL)))
     {
-        ERR("FreeRDP listener allocation failed, status %#lx\n", status);
+        ERR("RDP graphics driver initialization failed, status %#lx\n", status);
         return FALSE;
     }
 
