@@ -263,9 +263,10 @@ Run it inside the existing RDP desktop:
   /stop stops the TCP listener without closing the compositor
 
 With all WINE_RDP_* variables unset, explicit RDP desktop selection
-continues to support local framebuffer dumps with no TCP listener.
+continues to support in-memory composition with no TCP listener.
 Partial credential configuration or a bind failure aborts owner startup.
-No clipboard, drive, printer, audio or other virtual channel is forwarded.
+Optional RDPGFX and RDPSND playback are described below. No clipboard,
+drive, printer or microphone is forwarded.
 
 ## 7. Build integration
 
@@ -630,10 +631,11 @@ no measured bitrate guarantee. If an encoder cannot initialize, the
 graphics surface can use raw output instead. Unsupported GFX negotiation
 before channel open falls back to classic; failures after opening can
 disconnect, so reconnect with WINE_RDP_GFX unset. Graphics frames are
-bounded to 16 MiB uncompressed and one outstanding acknowledgement.
-The current five-second ACK timeout deliberately fails closed instead
-of buffering stale frames. No AVC444, automatic bitrate tuning,
-clipboard, drive or audio redirection is implemented. Frame submission
+bounded to 16 MiB uncompressed and one outstanding acknowledgement by
+default. WINE_RDP_GFX_INFLIGHT=2..4 enables a bounded adaptive window.
+The five-second ACK timeout deliberately fails closed instead of
+buffering stale frames. No AVC444, automatic bitrate tuning, clipboard
+or drive redirection is implemented. Optional RDPSND is described below. Frame submission
 and ACK rates are not necessarily client display FPS.
 
 For headless GPU capability diagnostics (Linux):
@@ -646,20 +648,21 @@ Vulkan sample. The OpenGL path reuses the existing Wine EGL backend
 and reads its framebuffer into the ordinary GDI surface. Vulkan
 requires host headless WSI, transfer-source support, a single graphics
 queue family, a supported BGRA8 single-layer swapchain, and a simple
-single-swapchain present without pNext extensions. Both readback paths
-are synchronous correctness prototypes, not zero-copy acceleration.
+single-swapchain present without pNext extensions. Synchronous readback
+remains the default. WINE_RDP_ASYNC_GL=1 opts into fenced double-buffered
+GL readback; Vulkan reuses mapped staging memory and command resources.
+Neither path is zero-copy acceleration.
 Unsupported Vulkan configurations retain ordinary presentation, which
 may not produce visible RDP content. Check the renderer is hardware,
 not llvmpipe/lavapipe. Test with Vulkan validation enabled.
 
-Remaining: build/runtime regression tests; exact per-surface dirty tiles;
-input/surface wakeups; adaptive multi-frame GFX pacing and bitrate;
-AVC444; asynchronous staging and reusable GPU transfer resources;
-explicit physical-device mapping and headless swapchain emulation;
-DMA-BUF/fence sharing and GPU composition; verified VA-API/NVENC/
-VideoToolbox encoding; DXVK/vkd3d game tests, pointer lock, relative
-input, audio and dynamic resolution. Do not treat any of these as
-implemented by the readback or encoder-request prototypes.
+Remaining: build/runtime regression tests; exact per-surface dirty tiles
+(beyond consecutive dirty rectangles); input/surface wakeups; adaptive
+bitrate; AVC444; asynchronous Vulkan staging; explicit physical-device
+mapping and headless swapchain emulation; DMA-BUF/fence sharing and GPU
+composition; verified VA-API/NVENC/VideoToolbox encoding; DXVK/vkd3d game
+tests, pointer lock, relative input, and dynamic resolution. The initial
+RDPSND playback path also requires integration testing.
 
 ## 11. DirectDraw / Winetest follow-up
 
@@ -698,6 +701,95 @@ investigating surface flip/present, cooperative levels, mode restoration
 and any reproducible timeout. Compare with non-RDP and software-renderer
 runs. Optimize asynchronous readback and damage publication only after
 the rendering and test lifecycle are correct.
+
+## 12. Further rendering optimization and audio output
+
+The following changesets build on the successful interactive desktop.
+They are source implementations awaiting full Wine build and runtime
+validation; no measured FPS improvement is claimed.
+
+- a744659: version 2 of the private surface IPC publishes local dirty
+  bounds for each pixel serial. The compositor uses these only for
+  consecutive serials with unchanged geometry, identity and ordering;
+  otherwise it invalidates old/new full window bounds. Rebuild and
+  restart all Wine processes in the test prefix. Tests cover valid,
+  skipped and out-of-range serial damage and descriptor compatibility.
+- b266bd7: optional two-PBO OpenGL readback with nonblocking fence checks.
+  First frame, single-buffered drawing and unsupported drivers use the
+  synchronous path. With continuous SwapBuffers, only the newest ready
+  frame is presented and excess capture work is dropped. Resize and
+  context replacement discard pending transfers. The final queued frame
+  may require a subsequent swap, so keep this disabled for pixel-exact
+  regression testing or isolated single-frame rendering.
+- c151b3c: Vulkan keeps a coherent mapped staging buffer, command pool,
+  command buffer and fence for the lifetime of a supported swapchain;
+  it resets and re-records commands instead of allocating every frame.
+  The current fence wait is still synchronous; no GPU zero-copy or
+  arbitrary multi-queue ownership is implemented.
+- 0bce75d: optional adaptive RDPGFX window (1 to 4 outstanding frames),
+  based on acknowledgement latency and reported backlog. Refreshes
+  wait for previous frame ACKs; timeout still bounds stalled sessions.
+
+For baseline rendering tests:
+
+    export WINE_RDP_GPU=1 WINE_RDP_FPS=120 WINE_RDP_STATS=1
+    unset WINE_RDP_GFX WINE_RDP_ASYNC_GL
+    ./wine explorer /desktop=shell,1024x768,rdp null.exe
+
+Test OpenGL and DirectDraw first. For continuous OpenGL performance
+testing, restart with WINE_RDP_ASYNC_GL=1 and compare against synchronous
+readback. For RDPGFX experiments restart with WINE_RDP_GFX=avc420 and
+WINE_RDP_GFX_INFLIGHT=3. Default is one outstanding frame for correctness.
+Do not enable all experimental features for the first regression run.
+
+### Audio playback (RDPSND)
+
+Commits ddd635f and 37c52ad add an optional standard RDPSND server
+channel and a Linux audio-routing helper. The configure probe checks
+the RDPSND server APIs in the same FreeRDP 3.33+ server library package
+used for RDPGFX. Audio can be enabled while using classic bitmap graphics.
+FreeRDP builds without the optional channel support remain silent.
+
+The helper creates a separate PulseAudio-compatible null sink and reads
+only its monitor with parec. The server receives fixed 20 ms PCM16LE,
+48 kHz stereo packets over a private Unix datagram socket. The peer
+worker negotiates a matching PCM format after NLA and activation, sends
+samples and tracks a bounded six-block confirmation window. Old samples
+are dropped under backpressure, and audio is discarded without an
+authenticated active peer. No microphone, host-wide desktop capture,
+audio file, or local physical playback device is required. The user
+must explicitly route Wine audio to this sink; same-UID processes are
+trusted as elsewhere in the RDP local IPC model.
+
+Install the PulseAudio command utilities (on Debian/Ubuntu,
+pulseaudio-utils); a running PulseAudio or PipeWire-Pulse user server
+and a Wine build with winepulse.drv are required. Keep existing NLA
+credential variables exported. Regenerate configure, reconfigure and
+rebuild; confirm the optional RDPSND link check succeeded. Stop the
+old test-prefix wineserver before launching:
+
+    unset WINE_RDP_GFX WINE_RDP_ASYNC_GL
+    export WINE_RDP_FPS=120 WINE_RDP_STATS=1
+    python3 programs/termsrv/rdp-audio.py -- ./wine explorer /desktop=shell,1024x768,rdp null.exe
+
+The wrapper exports PULSE_SINK for Wine's default playback route and
+WINE_RDP_AUDIO_SOCKET for the transport. It does not modify the host
+default sink. If an application explicitly selects a different endpoint,
+choose the Wine_RDP output device in winecfg or the application. Use a
+fresh isolated test prefix or terminate old Wine processes first so they
+do not retain a prior audio environment. The wrapper unloads its sink
+and stops capture when the launched foreground process exits.
+
+Connect using FreeRDP with /sound (or a supported sound backend such
+as /sound:sys:pulse); on Microsoft clients choose "Play on this computer".
+Watch for "private PCM audio source ready" and "RDPSND active, 48000 Hz
+stereo PCM". Play a test sound through Wine, verify output in the client
+and silence on the host, and test disconnect/reconnect and video load.
+Check pactl list short sinks and pactl list short sink-inputs if no sound.
+This is playback-only; compressed audio, microphone, explicit per-session
+native Wine audio driver, audio/video clock synchronization and measured
+latency remain future work. If the client rejects the PCM format or the
+channel is absent, desktop graphics should continue without sound.
 
 ## References
 
