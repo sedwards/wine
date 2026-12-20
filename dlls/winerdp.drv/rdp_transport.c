@@ -139,13 +139,17 @@ static int valid_account(struct rdp_transport *t)
         if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
               (c >= '0' && c <= '9') || c == '_' || c == '-')) return 0;
     }
-    if (!(sam = SamOpen(t->sam, TRUE))) return 0;
-#if FREERDP_VERSION_MAJOR >= 3
-    entry = SamLookupUserA(sam, t->user, len + 1, NULL, 0);
-#else
-    entry = SamLookupUserA(sam, t->user, len, NULL, 0);
-#endif
+    if (!(sam = SamOpen(t->sam, TRUE)))
+    {
+        fprintf(stderr, "winerdp: WinPR could not open the SAM file\n");
+        return 0;
+    }
+    /* WinPR compares UserLength against the parsed field length, which
+     * excludes the terminating NUL in both FreeRDP 2 and 3. */
+    entry = SamLookupUserA(sam, t->user, (UINT32)len, NULL, 0);
     ret = entry && memcmp(entry->NtHash, empty_hash, 16) && memcmp(entry->NtHash, zero_hash, 16);
+    if (!entry) fprintf(stderr, "winerdp: WinPR SAM lookup did not find the configured account\n");
+    else if (!ret) fprintf(stderr, "winerdp: SAM entry has an empty or invalid NT hash\n");
     if (entry) SamFreeEntry(sam, entry);
     SamClose(sam);
     return ret;
