@@ -974,10 +974,21 @@ static HRESULT register_fake_dll( const WCHAR *name, const void *data, size_t si
         HRESULT (WINAPI *pAtlCreateRegistrar)(IRegistrar**);
         HMODULE atl = LoadLibraryW( L"atl100.dll" );
 
-        if ((pAtlCreateRegistrar = (void *)GetProcAddress( atl, "AtlCreateRegistrar" )))
-            hr = pAtlCreateRegistrar( &registrar );
-        else
-            hr = E_NOINTERFACE;
+        if (!atl)
+        {
+            DWORD error = GetLastError();
+            ERR( "cannot load atl100.dll while registering %s: error %lu\n", debugstr_w(name), error );
+            return HRESULT_FROM_WIN32( error ? error : ERROR_MOD_NOT_FOUND );
+        }
+        if (!(pAtlCreateRegistrar = (void *)GetProcAddress( atl, "AtlCreateRegistrar" )))
+        {
+            DWORD error = GetLastError();
+            ERR( "cannot resolve AtlCreateRegistrar while registering %s: error %lu\n", debugstr_w(name), error );
+            FreeLibrary( atl );
+            return HRESULT_FROM_WIN32( error ? error : ERROR_PROC_NOT_FOUND );
+        }
+        hr = pAtlCreateRegistrar( &registrar );
+        if (!registrar) FreeLibrary( atl );
 
         if (!registrar)
         {
