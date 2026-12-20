@@ -232,9 +232,19 @@ static BOOL logon(freerdp_peer *peer, SEC_WINNT_AUTH_IDENTITY *identity, BOOL au
     size_t len = strlen(t->user), i;
 
     if (!automatic || !identity || !identity->User || identity->UserLength != len ||
-        !(identity->Flags & SEC_WINNT_AUTH_IDENTITY_UNICODE)) return FALSE;
+        !(identity->Flags & SEC_WINNT_AUTH_IDENTITY_UNICODE))
+    {
+        fprintf(stderr, "winerdp: rejected logon identity (automatic %d, length %u, flags %#x)\n",
+                automatic, identity ? identity->UserLength : 0, identity ? identity->Flags : 0);
+        return FALSE;
+    }
     for (i = 0; i < len; ++i)
-        if (identity->User[i] != (unsigned char)t->user[i]) return FALSE;
+        if (identity->User[i] != (unsigned char)t->user[i])
+        {
+            fprintf(stderr, "winerdp: logon account does not match configured user\n");
+            return FALSE;
+        }
+    fprintf(stderr, "winerdp: NLA logon account accepted\n");
     return TRUE;
 }
 
@@ -245,11 +255,18 @@ static BOOL post_connect(freerdp_peer *peer)
 
     /* Fixed-size first implementation; the client must request this mode.
      * No implicit resize or color-depth conversion during activation. */
-    return peer->authenticated &&
-           freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth) == t->width &&
-           freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight) == t->height &&
-           freerdp_settings_get_uint32(settings, FreeRDP_ColorDepth) == 32 &&
-           freerdp_settings_get_bool(settings, FreeRDP_FastPathOutput);
+    UINT32 width = freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
+    UINT32 height = freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
+    UINT32 depth = freerdp_settings_get_uint32(settings, FreeRDP_ColorDepth);
+    BOOL fastpath = freerdp_settings_get_bool(settings, FreeRDP_FastPathOutput);
+
+    if (!peer->authenticated || width != t->width || height != t->height || depth != 32 || !fastpath)
+    {
+        fprintf(stderr, "winerdp: rejected peer capabilities: authenticated %d size %ux%u depth %u fastpath %d\n",
+                peer->authenticated, width, height, depth, fastpath);
+        return FALSE;
+    }
+    return TRUE;
 }
 
 static BOOL activate(freerdp_peer *peer)
@@ -301,7 +318,7 @@ static BOOL setup_peer(freerdp_peer *peer, struct rdp_transport *t)
         freerdp_certificate_free(cert);
         return FALSE;
     }
-    if (!freerdp_settings_set_string(settings, FreeRDP_AuthenticationPackageList, "NTLM") ||
+    if (!freerdp_settings_set_string(settings, FreeRDP_AuthenticationPackageList, "ntlm,!kerberos") ||
         !freerdp_settings_set_bool(settings, FreeRDP_RdstlsSecurity, FALSE) ||
         !freerdp_settings_set_bool(settings, FreeRDP_AadSecurity, FALSE)) return FALSE;
 #else
@@ -434,7 +451,12 @@ static void serve_peer(struct rdp_transport *t, int fd)
         result = WaitForMultipleObjects(count, handles, FALSE, 50);
         if (result == WAIT_FAILED) break;
         if (result != WAIT_TIMEOUT || peer->HasMoreToRead(peer))
-            if (!peer->CheckFileDescriptor(peer)) break;
+            if (!peer->CheckFileDescriptor(peer))
+            {
+                fprintf(stderr, "winerdp: peer protocol processing ended (authenticated %d, active %d)\n",
+                        peer->authenticated, ((struct peer_context *)peer->context)->active);
+                break;
+            }
         if (!((struct peer_context *)peer->context)->active && time(NULL) - t->handshake_start > 30)
             break;
         if (!send_tiles(peer, &snapshot, &sent)) break;
@@ -488,6 +510,7 @@ static void *worker_main(void *arg)
         if (!(pfd.revents & POLLIN)) continue;
         if ((fd = accept(t->listen_fd, NULL, NULL)) == -1) continue;
         if (fcntl(fd, F_SETFD, FD_CLOEXEC) == -1) { close(fd); continue; }
+        fprintf(stderr, "winerdp: accepted TCP peer\n");
         serve_peer(t, fd);
     }
     pthread_mutex_lock(&t->mutex);
