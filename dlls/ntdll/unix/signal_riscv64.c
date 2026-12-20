@@ -936,7 +936,11 @@ static void riscv64_fault_handler( int sig, siginfo_t *info, void *opaque )
             rec.NumberParameters = 1;
             rec.ExceptionInformation[0] = (unsigned int)REGn_sig( REG_A0, uc );
             save_context( &context, uc );
-            NtRaiseException( &rec, &context, FALSE );
+            TRACE( "RV64 fastfail trap pc=%p code=%#lx\n", (void *)PC_sig( uc ),
+                   (unsigned long)rec.ExceptionInformation[0] );
+            /* Already on the Unix signal stack: notify the debugger directly,
+             * without entering the Windows syscall dispatcher recursively. */
+            send_debug_event( data, &rec, &context, FALSE );
             NtTerminateProcess( GetCurrentProcess(), STATUS_STACK_BUFFER_OVERRUN );
             _exit( 1 );
         }
