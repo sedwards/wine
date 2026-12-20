@@ -333,6 +333,22 @@ NTSTATUS WINAPI dispatch_exception( EXCEPTION_RECORD *rec, CONTEXT *context )
     }
 
     if (status != STATUS_UNHANDLED_EXCEPTION) RtlRaiseStatus( status );
+#if defined(__riscv) && __riscv_xlen == 64
+    /* Native RV64 has no PE language handler on RtlUserThreadStart yet.
+     * Invoke the process filter after registered handlers decline the exception. */
+    {
+        EXCEPTION_POINTERS ep = { rec, context };
+        LONG disposition = call_unhandled_exception_filter( &ep );
+        if (disposition == EXCEPTION_CONTINUE_EXECUTION &&
+            !(rec->ExceptionFlags & EXCEPTION_NONCONTINUABLE))
+        {
+            status = NtContinue( context, FALSE );
+            riscv64_failed_continuation( "dispatch_exception/top-level NtContinue", status, context );
+        }
+        if (disposition == EXCEPTION_EXECUTE_HANDLER)
+            NtTerminateProcess( GetCurrentProcess(), rec->ExceptionCode );
+    }
+#endif
     return NtRaiseException( rec, context, FALSE );
 }
 
