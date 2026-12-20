@@ -782,19 +782,9 @@ static BOOL fake_dlls_callback( HINF hinf, PCWSTR field, void *arg )
         if (SetupGetStringFieldW( &context, 4, buffer, ARRAY_SIZE( buffer ), NULL ))
             p = buffer;  /* otherwise use target base name as default source */
 
-        /* Optional modules and intentionally deleted placeholders may be
-         * absent. Keep the best-effort policy, but expose essential RV64
-         * bootstrap image and registration failures. */
+        /* Optional companions may be absent in a particular build. */
         if (!create_fake_dll( path, p ) && wcscmp( p, L"-" ))
-        {
-#if defined(__riscv) && __riscv_xlen == 64
-            if (!lstrcmpiW( p, L"actxprxy.dll" ) || !lstrcmpiW( p, L"atl100.dll" ) ||
-                !lstrcmpiW( p, L"rpcss.exe" ) || !lstrcmpiW( p, L"mountmgr.sys" ))
-                ERR( "RV64 essential companion installation failed: %s\n", debugstr_w(path) );
-            else
-#endif
-                TRACE( "optional companion installation failed: %s\n", debugstr_w(path) );
-        }
+            TRACE( "companion installation failed: %s\n", debugstr_w(path) );
 
     done:
         free( path );
