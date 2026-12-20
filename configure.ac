@@ -19,6 +19,7 @@ dnl **** Command-line arguments ****
 AC_ARG_ENABLE(archs, AS_HELP_STRING([--enable-archs={i386,x86_64,arm,aarch64,arm64ec,none}],[enable multiple architectures for PE compilation]))
 AC_ARG_ENABLE(win16, AS_HELP_STRING([--disable-win16],[do not include Win16 support]))
 AC_ARG_ENABLE(win64, AS_HELP_STRING([--enable-win64],[build a Win64 emulator on AMD64 (won't run Win32 binaries)]))
+AC_ARG_ENABLE(rdp-only, AS_HELP_STRING([--enable-rdp-only],[build a dedicated headless RDP server (no host graphics drivers)]))
 AC_ARG_ENABLE(tests, AS_HELP_STRING([--disable-tests],[do not build the regression tests]))
 AC_ARG_ENABLE(build-id, AS_HELP_STRING([--enable-build-id],[include .buildid section in output objects]))
 AC_ARG_ENABLE(maintainer-mode, AS_HELP_STRING([--enable-maintainer-mode],[enable maintainer-specific build rules]))
@@ -93,6 +94,22 @@ AC_ARG_WITH(wine64,    AS_HELP_STRING([--with-wine64=DIR],[use the 64-bit Wine i
 
 AC_ARG_VAR(CODESIGN_IDENTITY,[Code signing identity to use on ARM64 macOS])
 AC_ARG_VAR(PROVISIONING_PROFILE,[Path to a provisioning profile to use on ARM64 macOS])
+
+if test "x$enable_rdp_only" = xyes
+then
+    if test "x$with_freerdp" = xno -o "x$enable_winerdp_drv" = xno
+    then
+        AC_MSG_ERROR([--enable-rdp-only requires the RDP driver and FreeRDP])
+    fi
+    with_freerdp=yes
+    with_x=no
+    with_wayland=no
+    enable_winex11_drv=no
+    enable_winewayland_drv=no
+    enable_winemac_drv=no
+    enable_wineandroid_drv=no
+    AC_DEFINE(WINE_RDP_ONLY,1,[Define for a dedicated headless RDP server build])
+fi
 
 AC_CANONICAL_HOST
 AC_SUBST(srcdir)
@@ -1603,6 +1620,7 @@ then
                 [AC_MSG_RESULT([no])])])
     fi
 fi
+rdp_audio_available=no
 dnl Optional graphics pipeline: preserve the classic FreeRDP 2/3 build.
 if test -n "$FREERDP_LIBS" && test "x$FREERDP_LIBS" = "x$FREERDP3_LIBS"
 then
@@ -1657,7 +1675,8 @@ then
                  WTSVirtualChannelManagerCheckFileDescriptorEx(0, FALSE);
              ]])],
                 [AC_MSG_RESULT([yes])
-                 AC_DEFINE(HAVE_FREERDP_AUDIO,1,[Define if FreeRDP audio output APIs are available])],
+                 AC_DEFINE(HAVE_FREERDP_AUDIO,1,[Define if FreeRDP audio output APIs are available])
+                  rdp_audio_available=yes],
                 [AC_MSG_RESULT([no])])],
             [AC_MSG_RESULT([no])])])
 fi
@@ -1668,6 +1687,14 @@ WINE_NOTICE_WITH(freerdp, [test -z "$FREERDP_LIBS"],
                  [enable_winerdp_drv])
 dnl Do not let --enable-winerdp.drv override an unavailable dependency.
 if test -z "$FREERDP_LIBS"; then enable_winerdp_drv=no; fi
+if test "x$enable_winerdp_drv" = xno -o "x$rdp_audio_available" != xyes
+then
+    if test "x$enable_winerdpaudio_drv" = xyes
+    then
+        AC_MSG_ERROR([The native RDP audio driver requires the RDP driver and FreeRDP audio channel APIs])
+    fi
+    enable_winerdpaudio_drv=no
+fi
 
 dnl **** Check for OpenCL ****
 if test "x$with_opencl" != "xno"
@@ -2094,7 +2121,7 @@ WINE_NOTICE_WITH(netapi,[test "x$ac_cv_lib_soname_netapi" = "x"],
 
 
 dnl **** Check for any sound system ****
-if test "x$enable_winealsa_drv$enable_winecoreaudio_drv$enable_winepulse_drv$enable_wineoss_drv$enable_wineandroid_drv" = xnonononono -a \
+if test "x$enable_winealsa_drv$enable_winecoreaudio_drv$enable_winepulse_drv$enable_wineoss_drv$enable_wineandroid_drv$enable_winerdpaudio_drv" = xnononononono -a \
         "x$with_alsa$with_coreaudio$with_oss$with_pulse" != xnononono
 then
     WINE_WARNING([No sound system was found. Windows applications will be silent.])

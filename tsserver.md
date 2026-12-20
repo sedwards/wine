@@ -1093,3 +1093,50 @@ The OpenGL readback trace also now uses %d for Unix-side LONG values.
   https://github.com/FreeRDP/FreeRDP/tree/3.15.0/include/freerdp
   and https://github.com/FreeRDP/FreeRDP/tree/2.11.7/include/freerdp
 - FreeRDP sample server: https://github.com/FreeRDP/FreeRDP/tree/3.15.0/server/Sample
+
+
+## Dedicated headless RDP build and prefix bootstrap
+
+Use `--enable-rdp-only` for a server without X11, Wayland, macOS or Android
+graphics backends. FreeRDP is required. The ordinary build remains unchanged.
+For a 64-bit Linux build, configure from a clean build directory:
+
+    ../wine/configure --enable-rdp-only --with-freerdp --disable-win16 --enable-win64
+    make -j4
+
+For an existing mixed-driver build, set `WINE_RDP_ONLY=1` before the first
+Wine process starts. In both cases automatic Explorer instances default to the
+null graphics driver, while the named RDP desktop selects RDP explicitly (or
+through the existing per-desktop registry preference). Host driver selections
+are rejected in this mode. The global Graphics registry override is ignored
+for bootstrap. This is a session policy, not a security sandbox.
+
+Use a separate prefix for validation. Keep the previously provisioned NLA
+credentials and use matching client/server dimensions:
+
+    export WINEPREFIX="$HOME/.wine-rdp-test"
+    export WINE_RDP_ONLY=1
+    unset DISPLAY WAYLAND_DISPLAY WINEDLLPATH
+    ./wine wineboot --init
+    ./server/wineserver -k
+    ./server/wineserver -w
+    ./wine explorer /desktop=shell,1920x1080,rdp null.exe
+
+The configure script registers the Unix-only native audio module when the
+RDP driver and FreeRDP RDPSND APIs are available. RDPSND is optional.
+Check `include/config.h` for HAVE_FREERDP_AUDIO and the build tree for
+`dlls/winerdpaudio.drv/winerdpaudio.so`. Launch the native audio wrapper
+only when that module and the server's RDPSND support are built.
+
+For a stale driver ABI, do not bypass the version check. Check the loaded
+paths with strace and use a fresh build directory; a disabled backend's
+old generated files may remain after reconfiguration. RDP registration
+now returns an initialization failure if win32u rejects its ABI or already
+has another driver installed. No live driver table is replaced.
+
+Smoke checks: initialize a new prefix with no DISPLAY or WAYLAND_DISPLAY,
+start the named RDP desktop, verify the listener reports the requested
+dimensions, connect with matching dimensions and NLA, and launch Notepad.
+Repeat with an explicit mismatched client resolution (must be rejected),
+and with native audio enabled if available. Also verify ordinary builds
+without RDP-only mode still select their usual host graphics driver.

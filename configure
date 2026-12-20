@@ -957,6 +957,7 @@ enable_option_checking
 enable_archs
 enable_win16
 enable_win64
+enable_rdp_only
 enable_tests
 enable_build_id
 enable_maintainer_mode
@@ -1658,6 +1659,7 @@ enable_wineps_drv
 enable_wineps16_drv16
 enable_winepulse_drv
 enable_winerdp_drv
+enable_winerdpaudio_drv
 enable_wineusb_sys
 enable_winevulkan
 enable_winewayland_drv
@@ -2692,6 +2694,8 @@ Optional Features:
   --disable-win16         do not include Win16 support
   --enable-win64          build a Win64 emulator on AMD64 (won't run Win32
                           binaries)
+  --enable-rdp-only       build a dedicated headless RDP server (no host
+                          graphics drivers)
   --disable-tests         do not build the regression tests
   --enable-build-id       include .buildid section in output objects
   --enable-maintainer-mode
@@ -4440,6 +4444,12 @@ then :
   enableval=$enable_win64;
 fi
 
+# Check whether --enable-rdp-only was given.
+if test ${enable_rdp_only+y}
+then :
+  enableval=$enable_rdp_only;
+fi
+
 # Check whether --enable-tests was given.
 if test ${enable_tests+y}
 then :
@@ -4828,6 +4838,22 @@ fi
 
 
 
+
+if test "x$enable_rdp_only" = xyes
+then
+    if test "x$with_freerdp" = xno -o "x$enable_winerdp_drv" = xno
+    then
+        as_fn_error $? "--enable-rdp-only requires the RDP driver and FreeRDP" "$LINENO" 5
+    fi
+    with_freerdp=yes
+    with_x=no
+    with_wayland=no
+    enable_winex11_drv=no
+    enable_winewayland_drv=no
+    enable_winemac_drv=no
+    enable_wineandroid_drv=no
+    printf "%s\n" "#define WINE_RDP_ONLY 1" >>confdefs.h
+fi
 
   # Make sure we can run config.sub.
 $SHELL "${ac_aux_dir}config.sub" sun4 >/dev/null 2>&1 ||
@@ -17426,6 +17452,7 @@ fi
 
     fi
 fi
+rdp_audio_available=no
 if test -n "$FREERDP_LIBS" && test "x$FREERDP_LIBS" = "x$FREERDP3_LIBS"
 then
     rm -f conftest.err
@@ -17542,6 +17569,8 @@ printf "%s\n" "yes" >&6; }
 
 printf "%s\n" "#define HAVE_FREERDP_AUDIO 1" >>confdefs.h
 
+                  rdp_audio_available=yes
+
 else case e in #(
   e) { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: no" >&5
 printf "%s\n" "no" >&6; } ;;
@@ -17574,6 +17603,14 @@ esac
 enable_winerdp_drv=${enable_winerdp_drv:-no}
 fi
 if test -z "$FREERDP_LIBS"; then enable_winerdp_drv=no; fi
+if test "x$enable_winerdp_drv" = xno -o "x$rdp_audio_available" != xyes
+then
+    if test "x$enable_winerdpaudio_drv" = xyes
+    then
+        as_fn_error $? "The native RDP audio driver requires the RDP driver and FreeRDP audio channel APIs" "$LINENO" 5
+    fi
+    enable_winerdpaudio_drv=no
+fi
 
 if test "x$with_opencl" != "xno"
 then
@@ -20245,7 +20282,7 @@ esac
 fi
 
 
-if test "x$enable_winealsa_drv$enable_winecoreaudio_drv$enable_winepulse_drv$enable_wineoss_drv$enable_wineandroid_drv" = xnonononono -a \
+if test "x$enable_winealsa_drv$enable_winecoreaudio_drv$enable_winepulse_drv$enable_wineoss_drv$enable_wineandroid_drv$enable_winerdpaudio_drv" = xnononononono -a \
         "x$with_alsa$with_coreaudio$with_oss$with_pulse" != xnononono
 then
     as_fn_append wine_warnings "|No sound system was found. Windows applications will be silent."
@@ -23547,6 +23584,7 @@ wine_fn_config_makefile dlls/wineps.drv enable_wineps_drv
 wine_fn_config_makefile dlls/wineps16.drv16 enable_wineps16_drv16
 wine_fn_config_makefile dlls/winepulse.drv enable_winepulse_drv
 wine_fn_config_makefile dlls/winerdp.drv enable_winerdp_drv
+wine_fn_config_makefile dlls/winerdpaudio.drv enable_winerdpaudio_drv
 wine_fn_config_makefile dlls/wineusb.sys enable_wineusb_sys
 wine_fn_config_makefile dlls/winevulkan enable_winevulkan
 wine_fn_config_makefile dlls/winewayland.drv enable_winewayland_drv

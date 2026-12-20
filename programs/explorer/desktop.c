@@ -19,6 +19,8 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include "config.h"
+
 #include <stdio.h>
 
 #define COBJMACROS
@@ -42,6 +44,17 @@ WINE_DEFAULT_DEBUG_CHANNEL(explorer);
 #define DESKTOP_ALL_ACCESS 0x01ff
 
 static const WCHAR default_driver[] = L"mac,x11,wayland";
+
+static BOOL rdp_only_requested(void)
+{
+#ifdef WINE_RDP_ONLY
+    return TRUE;
+#else
+    WCHAR value[2];
+
+    return GetEnvironmentVariableW( L"WINE_RDP_ONLY", value, ARRAY_SIZE(value) ) == 1 && value[0] == '1';
+#endif
+}
 
 static BOOL using_root = TRUE;
 
@@ -1046,6 +1059,11 @@ static HMODULE load_graphics_driver( const WCHAR *driver, GUID *guid )
 
         swprintf( libname, ARRAY_SIZE( libname ), L"wine%s.drv", name );
         if ((module = LoadLibraryW( libname )) != 0) break;
+        {
+            DWORD load_error = GetLastError();
+            WARN( "loading graphics driver %s failed, error %lu\n", debugstr_w(libname), load_error );
+            SetLastError( load_error );
+        }
         switch (GetLastError())
         {
         case ERROR_MOD_NOT_FOUND:
@@ -1459,6 +1477,21 @@ void manage_desktop( WCHAR *arg )
             driver = L"rdp";
     }
 
+    /* Prefix bootstrap and the default desktop must not load a host
+     * driver in a dedicated RDP session. Only a named, sized desktop
+     * selects RDP; the explicitly selected null driver supports windows
+     * required by COM and other bootstrap processes. */
+    if (rdp_only_requested())
+    {
+        if (!driver) driver = L"null";
+        else if (wcsicmp( driver, L"rdp" ) && wcsicmp( driver, L"null" ))
+        {
+            ERR( "host graphics driver %s is disabled in RDP-only mode\n", debugstr_w(driver) );
+            ExitProcess( 1 );
+        }
+        TRACE( "RDP-only graphics selection: %s\n", debugstr_w(driver) );
+    }
+
     UuidCreate( &guid );
     TRACE( "display guid %s\n", debugstr_guid(&guid) );
     graphics = load_graphics_driver( driver, &guid );
@@ -1520,6 +1553,9 @@ void manage_desktop( WCHAR *arg )
         SystemParametersInfoW( SPI_SETDESKWALLPAPER, 0, NULL, FALSE );
         ClipCursor( NULL );
         initialize_display_settings( width, height );
+        if (rdp && ((UINT)GetSystemMetrics( SM_CXSCREEN ) != width || (UINT)GetSystemMetrics( SM_CYSCREEN ) != height))
+            WARN( "RDP display mode %dx%d differs from requested desktop %ux%u\n",
+                  GetSystemMetrics( SM_CXSCREEN ), GetSystemMetrics( SM_CYSCREEN ), width, height );
         if (rdp && !start_rdp_desktop( graphics, hwnd, width, height ))
         {
             ERR( "failed to start RDP desktop compositor\n" );
