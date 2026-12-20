@@ -834,6 +834,102 @@ The separate focus/activation failures in user32 win and existing
 cross-desktop foreground TODO results still require investigation.
 These changes are source-reviewed, not runtime-validated.
 
+## 15. High-FPS compressed graphics
+
+The following source changesets prioritize compressed client presentation
+without changing NLA, desktop security or the classic bitmap fallback.
+
+- 660616d: accumulated dirty bounds across compositor publications and
+  partial snapshot copies; AVC420 converts changed regions rather than
+  requesting full-screen conversion each time. Missing producer serials
+  still require a full copy. Tests cover rectangle copy and accumulated
+  bounds.
+- b27c8be: independent graphics rate, monotonic pacing, TCP_NODELAY,
+  optional payload pacing, coalesced-frame and copy statistics.
+- e6e6104: opt-in dedicated H.264 encoder thread. One immutable snapshot
+  and one result are in flight per encoder; the peer worker retains
+  exclusive ownership of FreeRDP channel and socket operations. No
+  unbounded queue or dropping encoded reference frames. If a refresh
+  supersedes a job, reset the codec before sending again. On disconnect,
+  join the encoder before releasing snapshot/context storage.
+- 1c9d551: optional AVC444 v1 for RDPGFX 10.x, with AVC420 for clients
+  advertising only AVC420. Raw graphics fallback uses tightly packed
+  dirty rectangles, not full frames. Changed but zero-byte encoder
+  output triggers a bounded full-refresh retry; persistent failure
+  disconnects rather than leaving an indefinitely stale desktop.
+- 475b734: retain Explorer's frame cadence across rounding of message
+  waits, optional congestion-based bitrate requests, and try software
+  H.264 if hardware encoder initialization fails.
+
+Configuration (all new graphics features remain opt-in):
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| WINE_RDP_FPS | 60 | Owner/composition target, 15–240 Hz |
+| WINE_RDP_GFX_FPS | WINE_RDP_FPS | Independent graphics/encoder target, 15–240 |
+| WINE_RDP_GFX | unset | Classic bitmaps; raw, avc420, avc444 or hw select RDPGFX |
+| WINE_RDP_GFX_ASYNC | unset | 1 enables the dedicated codec worker |
+| WINE_RDP_GFX_INFLIGHT | 1 | Adaptive ACK window maximum, 1–4 |
+| WINE_RDP_BITRATE | 10000000 | Requested H.264 bitrate in bits/s, 1–100 million |
+| WINE_RDP_GFX_MAX_MBPS | unset | Optional payload pacing in decimal Mbit/s, 1–1000 |
+| WINE_RDP_GFX_ADAPTIVE | unset | 1 requests bitrate adaptation |
+| WINE_RDP_GFX_CONTENT | screen | video requests real-time video encoder usage |
+| WINE_RDP_STATS | unset | 1 enables numeric performance measurements |
+
+The optional adaptive bitrate controller reduces its requested rate
+on socket backpressure, increased ACK latency or reported client
+backlog, and recovers gradually after recent successful ACKs. The
+requested floor is one quarter of the configured bitrate (at least
+1 Mbit/s). Encoder backends differ in support for live rate changes:
+OpenH264 handles them, but other backends may not. The independent
+payload pacing option bounds scheduling debt to one second and is not
+a strict network bitrate cap. H.264 still encodes full video pictures
+even when only dirty regions are converted to YUV. No client FPS,
+hardware encoder performance or zero-copy behavior is guaranteed.
+
+For the first compressed test, rebuild and restart the test prefix.
+Keep the previously configured NLA credentials. Begin at 1024x768 or
+1080p and avoid verbose per-frame tracing:
+
+    export WINE_RDP_FPS=120 WINE_RDP_GFX_FPS=120
+    export WINE_RDP_GFX=avc420 WINE_RDP_GFX_ASYNC=1
+    export WINE_RDP_GFX_INFLIGHT=3 WINE_RDP_BITRATE=20000000
+    export WINE_RDP_STATS=1 WINEDEBUG=-all WLOG_LEVEL=WARN
+    env -u DISPLAY -u WAYLAND_DISPLAY ./wine explorer /desktop=shell,1024x768,rdp null.exe
+
+With FreeRDP 3.33.1:
+
+    wlfreerdp3 /v:localhost:3390 /u:rdpuser /size:1024x768 /bpp:32 /sec:nla '/auth-pkg-list:ntlm,!kerberos' /gfx:AVC420,frame-ack:on
+
+Use the existing audio wrapper if RDPSND is desired. Compare 60 and
+120 Hz under the same workload; then test 144 Hz if the encoder and
+client can sustain it. Try hw for hardware-assisted AVC420 and avc444
+with /gfx:AVC444,frame-ack:on for text quality (usually more demanding
+than AVC420). Test adaptive bitrate separately; for a constrained
+link, request WINE_RDP_GFX_ADAPTIVE=1 and WINE_RDP_GFX_MAX_MBPS=20.
+Use WINE_RDP_GPU=1 and WINE_RDP_ASYNC_GL=1 only after establishing
+the compressed software-rendering baseline.
+
+Look for the negotiated codec and encoder-worker startup message.
+Stats include gfx_frames/s, gfx_acks/s, encode_ms, copy_MB/s,
+dirty_Mpixels/s, nochange, coalesced, payload_mbps, ack_ms, inflight
+and target_kbps. ACK rate is not the actual displayed FPS. Measure
+client display separately. The hardware encoder option in the log
+is a library option, not proof of GPU utilization. Current RDPGFX
+frame allocation is capped at 16 MiB uncompressed (1080p and 1440p
+fit; 4K does not). Classic bitmaps remain the fallback for unsupported
+negotiation before opening the graphics channel. Clear WINE_RDP_GFX
+if a negotiated codec fails; clear WINE_RDP_GFX_ASYNC for a synchronous
+comparison. Do not disable frame acknowledgements.
+
+Test refresh and suppress/resume while encoding, reconnect under load,
+rapid window movement, slow clients, audio playback during encoding
+and unchanged idle desktops. These changes have not been compiled
+or runtime-tested in the development assistant's environment. Remaining
+work includes GPU-native buffer sharing, asynchronous Vulkan transfers,
+verified hardware encoder interoperability, independent client presentation
+measurements and full DirectDraw/Direct3D and USER32 compatibility.
+
 ## References
 
 - Wine: programs/explorer/desktop.c, programs/winecfg/x11drvdlg.c,
