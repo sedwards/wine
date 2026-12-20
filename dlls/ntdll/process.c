@@ -782,6 +782,20 @@ NTSTATUS WINAPI DbgUiIssueRemoteBreakin( HANDLE process )
             link = module.InLoadOrderLinks.Flink;
         }
         if (!link || link == head || count == 1024) return STATUS_DLL_NOT_FOUND;
+        {
+            unsigned char code[16];
+            SIZE_T read;
+            status = NtReadVirtualMemory( process, entry, code, sizeof(code), &read );
+            if (status) return status;
+            if (read != sizeof(code)) return STATUS_PARTIAL_COPY;
+            if (memcmp( code, (const void *)DbgUiRemoteBreakin, sizeof(code) ))
+            {
+                ERR( "RV64 remote breakin mismatch: local module %p function %p remote module %p entry %p\n",
+                     local, DbgUiRemoteBreakin, module.DllBase, entry );
+                return STATUS_INVALID_IMAGE_FORMAT;
+            }
+            TRACE( "RV64 remote breakin validated: local %p remote %p\n", DbgUiRemoteBreakin, entry );
+        }
     }
 #endif
     status = NtCreateThreadEx( &handle, THREAD_ALL_ACCESS, &attr, process, entry, NULL,
