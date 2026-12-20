@@ -514,30 +514,92 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
     unsigned long value = 3389;
     char *end;
     WSADATA wsa;
+    int error;
 
-    if (!geteuid() || !valid_file(cert, 0) || !valid_file(key, 1) || !valid_file(sam, 1) || !user ||
-        !valid_tls_credentials(cert, key))
+    if (!geteuid())
+    {
+        fprintf(stderr, "winerdp: refusing to start the listener as root\n");
         return NULL;
+    }
+    if (!valid_file(cert, 0))
+    {
+        fprintf(stderr, "winerdp: WINE_RDP_CERT must name a nonempty absolute regular certificate file with safe ownership and permissions\n");
+        return NULL;
+    }
+    if (!valid_file(key, 1))
+    {
+        fprintf(stderr, "winerdp: WINE_RDP_KEY must name a private absolute regular key file owned by this user\n");
+        return NULL;
+    }
+    if (!valid_file(sam, 1))
+    {
+        fprintf(stderr, "winerdp: WINE_RDP_SAM must name a private absolute regular SAM file owned by this user\n");
+        return NULL;
+    }
+    if (!user || !*user)
+    {
+        fprintf(stderr, "winerdp: WINE_RDP_USER is missing or empty\n");
+        return NULL;
+    }
+    if (!valid_tls_credentials(cert, key))
+    {
+        fprintf(stderr, "winerdp: FreeRDP could not load the RSA certificate or private key\n");
+        return NULL;
+    }
     if (port)
     {
         errno = 0;
         value = strtoul(port, &end, 10);
-        if (errno || end == port || *end || value < 1024 || value > 65535) return NULL;
+        if (errno || end == port || *end || value < 1024 || value > 65535)
+        {
+            fprintf(stderr, "winerdp: WINE_RDP_PORT must be an integer from 1024 to 65535\n");
+            return NULL;
+        }
     }
-    if (!(t = calloc(1, sizeof(*t)))) return NULL;
+    if (!(t = calloc(1, sizeof(*t))))
+    {
+        fprintf(stderr, "winerdp: transport allocation failed\n");
+        return NULL;
+    }
     t->listen_fd = t->interrupt_fd = -1;
     t->width = width;
     t->height = height;
     t->port = value;
-    if (pthread_mutex_init(&t->mutex, NULL)) { free(t); return NULL; }
+    if ((error = pthread_mutex_init(&t->mutex, NULL)))
+    {
+        fprintf(stderr, "winerdp: transport mutex initialization failed: %s\n", strerror(error));
+        free(t);
+        return NULL;
+    }
     if (!(t->cert = strdup(cert)) || !(t->key = strdup(key)) ||
-        !(t->sam = strdup(sam)) || !(t->user = strdup(user)) ||
-        !valid_account(t) || !rdp_fb_init(&t->latest, width, height)) goto failed;
+        !(t->sam = strdup(sam)) || !(t->user = strdup(user)))
+    {
+        fprintf(stderr, "winerdp: transport configuration allocation failed\n");
+        goto failed;
+    }
+    if (!valid_account(t))
+    {
+        fprintf(stderr, "winerdp: configured RDP user or SAM entry is invalid\n");
+        goto failed;
+    }
+    if (!rdp_fb_init(&t->latest, width, height))
+    {
+        fprintf(stderr, "winerdp: transport framebuffer allocation failed\n");
+        goto failed;
+    }
     rdp_fb_clear(&t->latest, 0, 0, 0);
-    if (WSAStartup(MAKEWORD(2, 2), &wsa)) goto failed;
+    if ((error = WSAStartup(MAKEWORD(2, 2), &wsa)))
+    {
+        fprintf(stderr, "winerdp: WSAStartup failed: %d\n", error);
+        goto failed;
+    }
     if ((t->listen_fd = socket(AF_INET, SOCK_STREAM, 0)) == -1 ||
         fcntl(t->listen_fd, F_SETFD, FD_CLOEXEC) == -1 ||
-        fcntl(t->listen_fd, F_SETFL, O_NONBLOCK) == -1) goto failed_wsa;
+        fcntl(t->listen_fd, F_SETFL, O_NONBLOCK) == -1)
+    {
+        fprintf(stderr, "winerdp: listener socket setup failed: %s\n", strerror(errno));
+        goto failed_wsa;
+    }
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(value);
@@ -545,10 +607,23 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
         int reuse = 1;
         setsockopt(t->listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
     }
-    if (bind(t->listen_fd, (struct sockaddr *)&addr, sizeof(addr)) ||
-        listen(t->listen_fd, 1)) goto failed_wsa;
+    if (bind(t->listen_fd, (struct sockaddr *)&addr, sizeof(addr)))
+    {
+        fprintf(stderr, "winerdp: bind 127.0.0.1:%lu failed: %s\n", value, strerror(errno));
+        goto failed_wsa;
+    }
+    if (listen(t->listen_fd, 1))
+    {
+        fprintf(stderr, "winerdp: listen failed: %s\n", strerror(errno));
+        goto failed_wsa;
+    }
     t->alive = 1;
-    if (pthread_create(&t->worker, NULL, worker_main, t)) goto failed_wsa;
+    if ((error = pthread_create(&t->worker, NULL, worker_main, t)))
+    {
+        fprintf(stderr, "winerdp: listener thread creation failed: %s\n", strerror(error));
+        goto failed_wsa;
+    }
+    fprintf(stderr, "winerdp: NLA listener ready on 127.0.0.1:%lu\n", value);
     return t;
 
 failed_wsa:
