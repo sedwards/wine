@@ -22,6 +22,7 @@
 #include <string.h>
 
 #include "rdpdrv.h"
+#include "shared_surface.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(rdpdrv);
 
@@ -32,6 +33,9 @@ struct rdp_window_surface
     struct window_surface header;
     struct list entry;
     struct rdp_framebuffer fb;
+    struct rdp_shared_surface shared;
+    char path[RDP_IPC_PATH_MAX];
+    BOOL registered;
     RECT visible_rect;
     BOOL visible;
     BOOL initialized;
@@ -43,12 +47,44 @@ struct rdp_window_surface
 static pthread_mutex_t scene_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct list surfaces = LIST_INIT(surfaces); /* bottom to top */
 static size_t surface_bytes;
+static uint64_t next_generation;
 
 static const struct window_surface_funcs rdp_surface_funcs;
 
 static struct rdp_window_surface *rdp_surface(struct window_surface *surface)
 {
     return CONTAINING_RECORD(surface, struct rdp_window_surface, header);
+}
+
+/* scene_mutex and (for mapped surfaces) the writer lock are held.
+ * The descriptor is sent only after the pixels and metadata are valid.
+ * Queue pressure causes the next flush/position callback to retry. */
+static BOOL publish_surface(struct rdp_window_surface *ws)
+{
+    struct rdp_shared_header *header = ws->shared.header;
+
+    if (!header) return TRUE;
+    header->rect.left = ws->visible_rect.left;
+    header->rect.top = ws->visible_rect.top;
+    header->rect.right = ws->visible_rect.right;
+    header->rect.bottom = ws->visible_rect.bottom;
+    header->visible = ws->visible;
+    header->initialized = ws->initialized;
+    header->serial = ws->fb.serial;
+    if (!ws->registered && ws->initialized && ws->visible)
+    {
+        ws->registered = rdp_ipc_send(ws->path, &ws->shared.message, ws->shared.reader_fd);
+        if (!ws->registered) WARN("RDP surface registration deferred for hwnd %p\n", ws->header.hwnd);
+        return ws->registered;
+    }
+    return TRUE;
+}
+
+static void publish_geometry(struct rdp_window_surface *ws)
+{
+    if (!ws->shared.header || !rdp_shared_lock(&ws->shared, 1)) return;
+    publish_surface(ws);
+    rdp_shared_unlock(&ws->shared);
 }
 
 static void rdp_surface_set_clip(struct window_surface *surface, const RECT *rects, UINT count)
@@ -87,6 +123,11 @@ static BOOL rdp_surface_flush(struct window_surface *surface, const RECT *rect, 
     }
 
     pthread_mutex_lock(&scene_mutex);
+    if (ws->shared.header && !rdp_shared_lock(&ws->shared, 1))
+    {
+        pthread_mutex_unlock(&scene_mutex);
+        return FALSE;
+    }
     if (!ws->initialized || shape_changed)
     {
         update.left = update.top = 0;
@@ -97,7 +138,12 @@ static BOOL rdp_surface_flush(struct window_surface *surface, const RECT *rect, 
                         color->biSizeImage / height, color->biHeight > 0,
                         shape_bits, shape_size, shape_stride, shape_bottom_up,
                         !!surface->alpha_mask, opacity);
-    if (ret) ws->initialized = TRUE;
+    if (ret)
+    {
+        ws->initialized = TRUE;
+        ret = publish_surface(ws);
+    }
+    if (ws->shared.header) rdp_shared_unlock(&ws->shared);
     pthread_mutex_unlock(&scene_mutex);
 
     TRACE("hwnd %p dirty %s result %d\n", surface->hwnd, wine_dbgstr_rect(dirty), ret);
@@ -113,7 +159,17 @@ static void rdp_surface_destroy(struct window_surface *surface)
     {
         list_remove(&ws->entry);
         surface_bytes -= ws->fb.size * 2;
-        rdp_fb_destroy(&ws->fb);
+        if (ws->shared.header)
+        {
+            if (rdp_shared_lock(&ws->shared, 1))
+            {
+                ws->shared.header->visible = FALSE;
+                ws->shared.header->destroyed = TRUE;
+                rdp_shared_unlock(&ws->shared);
+            }
+            rdp_shared_close(&ws->shared);
+        }
+        else rdp_fb_destroy(&ws->fb);
     }
     pthread_mutex_unlock(&scene_mutex);
 }
@@ -134,9 +190,16 @@ BOOL rdp_create_window_surface(HWND hwnd, BOOL layered, const RECT *rect, struct
     int64_t width = (int64_t)rect->right - rect->left;
     int64_t height = (int64_t)rect->bottom - rect->top;
     size_t size;
+    uint64_t generation;
+    char path[RDP_IPC_PATH_MAX] = {0};
+    BOOL have_session;
 
+    /* Resolve before deciding whether to reuse an early private surface. */
+    have_session = rdp_get_session_path(path);
     if (previous && previous->funcs == &rdp_surface_funcs &&
-        EqualRect(&previous->rect, rect)) return TRUE;
+        EqualRect(&previous->rect, rect) &&
+        (!have_session || (rdp_surface(previous)->shared.header &&
+                           !strcmp(rdp_surface(previous)->path, path)))) return TRUE;
     if (width <= 0 || height <= 0 || width > RDP_FB_MAX_DIMENSION || height > RDP_FB_MAX_DIMENSION ||
         !(size = rdp_fb_size(width, height))) return FALSE;
 
@@ -149,6 +212,7 @@ BOOL rdp_create_window_surface(HWND hwnd, BOOL layered, const RECT *rect, struct
         return FALSE;
     }
     surface_bytes += size * 2;
+    generation = ++next_generation;
     pthread_mutex_unlock(&scene_mutex);
 
     info.bmiHeader.biSize = sizeof(info.bmiHeader);
@@ -160,7 +224,22 @@ BOOL rdp_create_window_surface(HWND hwnd, BOOL layered, const RECT *rect, struct
     info.bmiHeader.biSizeImage = size;
     if (!(created = window_surface_create(&rdp_surface_funcs, hwnd, rect, &info, 0))) goto failed;
     ws = rdp_surface(created);
-    if (!rdp_fb_init(&ws->fb, width, height))
+    rdp_shared_init(&ws->shared);
+    if (have_session)
+    {
+        if (!rdp_shared_create(&ws->shared, path, HandleToULong(hwnd),
+                               HandleToULong(NtCurrentTeb()->ClientId.UniqueProcess),
+                               generation, width, height))
+        {
+            WARN("Unable to allocate shared RDP surface for hwnd %p\n", hwnd);
+            window_surface_release(created);
+            goto failed;
+        }
+        /* The mmap is the retained cache, not a third copy of the DIB. */
+        ws->fb = ws->shared.fb;
+        strcpy(ws->path, path);
+    }
+    else if (!rdp_fb_init(&ws->fb, width, height))
     {
         window_surface_release(created);
         goto failed;
@@ -193,7 +272,11 @@ void rdp_window_pos_changed(HWND hwnd, HWND insert_after, HWND owner_hint, UINT 
         if (ws->header.hwnd == hwnd)
         {
             if (&ws->header == surface) current = ws;
-            else ws->visible = FALSE;
+            else if (ws->visible)
+            {
+                ws->visible = FALSE;
+                publish_geometry(ws);
+            }
         }
         if (ws->header.hwnd == insert_after && ws->visible) after = ws;
     }
@@ -211,6 +294,7 @@ void rdp_window_pos_changed(HWND hwnd, HWND insert_after, HWND owner_hint, UINT 
             else if (after && after != current) list_add_before(&after->entry, &current->entry);
             else list_add_tail(&surfaces, &current->entry);
         }
+        publish_geometry(current);
     }
     pthread_mutex_unlock(&scene_mutex);
 }
@@ -221,7 +305,11 @@ void rdp_destroy_window(HWND hwnd)
 
     pthread_mutex_lock(&scene_mutex);
     LIST_FOR_EACH_ENTRY(ws, &surfaces, struct rdp_window_surface, entry)
-        if (ws->header.hwnd == hwnd) ws->visible = FALSE;
+        if (ws->header.hwnd == hwnd)
+        {
+            ws->visible = FALSE;
+            publish_geometry(ws);
+        }
     pthread_mutex_unlock(&scene_mutex);
 }
 

@@ -189,7 +189,7 @@ static int commit_frame(struct rdp_compositor *comp)
 
 int rdp_compositor_tick(struct rdp_compositor *comp)
 {
-    HWND windows[RDP_MAX_WINDOWS], first, hwnd;
+    HWND windows[RDP_MAX_WINDOWS], hwnd;
     struct rdp_shared_surface *surface;
     struct rdp_shared_header *header;
     struct rdp_rect src;
@@ -203,32 +203,28 @@ int rdp_compositor_tick(struct rdp_compositor *comp)
 
     /* Ask wineserver for the top-level sibling list, in top-to-bottom order.
      * Its last slot is HWND_BOTTOM; composite in reverse order. */
-    first = NtUserGetWindowRelative(comp->desktop, GW_CHILD);
-    if (first)
+    if (NtUserBuildHwndList(0, NULL, FALSE, TRUE, 0, RDP_MAX_WINDOWS, windows, &count) ||
+        !count || count > RDP_MAX_WINDOWS) return 0;
+    while (--count)
     {
-        if (NtUserBuildHwndList(0, first, FALSE, TRUE, 0, RDP_MAX_WINDOWS, windows, &count) ||
-            !count || count > RDP_MAX_WINDOWS) return 0;
-        while (--count)
+        hwnd = windows[count - 1];
+        if (!(surface = find_surface(comp, hwnd))) continue;
+        style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
+        if (!(style & WS_VISIBLE) || (style & WS_MINIMIZE)) continue;
+        /* Never call Wine while holding a shared surface lock. If a
+         * writer is busy, retain the previous complete desktop frame. */
+        if (!rdp_shared_lock(surface, 0)) return 0;
+        header = surface->header;
+        width = (int64_t)header->rect.right - header->rect.left;
+        height = (int64_t)header->rect.bottom - header->rect.top;
+        if (header->visible && header->initialized && !header->destroyed && width > 0 && height > 0)
         {
-            hwnd = windows[count - 1];
-            if (!(surface = find_surface(comp, hwnd))) continue;
-            style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
-            if (!(style & WS_VISIBLE) || (style & WS_MINIMIZE)) continue;
-            /* Never call Wine while holding a shared surface lock. If a
-             * writer is busy, retain the previous complete desktop frame. */
-            if (!rdp_shared_lock(surface, 0)) return 0;
-            header = surface->header;
-            width = (int64_t)header->rect.right - header->rect.left;
-            height = (int64_t)header->rect.bottom - header->rect.top;
-            if (header->visible && header->initialized && !header->destroyed && width > 0 && height > 0)
-            {
-                src.left = src.top = 0;
-                src.right = min(width, surface->fb.width);
-                src.bottom = min(height, surface->fb.height);
-                rdp_fb_blit(&comp->scratch, &surface->fb, src, header->rect.left, header->rect.top);
-            }
-            rdp_shared_unlock(surface);
+            src.left = src.top = 0;
+            src.right = min(width, surface->fb.width);
+            src.bottom = min(height, surface->fb.height);
+            rdp_fb_blit(&comp->scratch, &surface->fb, src, header->rect.left, header->rect.top);
         }
+        rdp_shared_unlock(surface);
     }
     return commit_frame(comp);
 }

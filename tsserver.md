@@ -2,12 +2,13 @@
 
 ## Status and scope
 
-This branch now registers an experimental software graphics backend after
-probing the native FreeRDP listener API. A synthetic monitor and per-window
-framebuffer caches are implemented. The process-local compositor is an
-internal hook; there is no cross-process desktop composition or RDP listener,
-input injection, authentication, termsrv.exe program, or winecfg control.
-No socket is opened. Select the driver explicitly for headless testing.
+This branch registers an experimental software graphics backend after
+probing the native FreeRDP listener API. Explorer now owns a desktop
+compositor, and application processes publish software DIB surfaces via
+private local descriptor IPC. Cross-process top-level window composition
+is implemented for development testing. No TCP or RDP listener is opened;
+input injection, authentication, termsrv.exe and winecfg control remain
+pending. A Unix-domain socket is opened only for local surface registration.
 
 The objective is to run a Wine Explorer virtual desktop without an X server,
 Wayland compositor, macOS WindowServer/Quartz graphics driver, Xvfb or xrdp.
@@ -176,7 +177,7 @@ Use FREERDP3_CFLAGS/FREERDP3_LIBS or FREERDP2_CFLAGS/FREERDP2_LIBS for
 target-specific dependency overrides. Native cross builds must use target
 Unix pkg-config paths and libraries, never MinGW or host-architecture libs.
 
-The generated configure script is not changed by this initial source
+The generated configure script was not changed by the initial source
 changeset. Regenerate it from configure.ac with the repository's Autoconf
 version (2.73 at the time of writing), then configure in a separate build
 directory. For example on Debian, install the matching FreeRDP development
@@ -189,7 +190,7 @@ package and pkg-config (freerdp3-dev or freerdp2-dev, depending on distro).
     make -j2
 
 Adapt the source path and architecture-specific flags to your build.
-This scaffold is deliberately NOT counted as a usable graphics driver by
+This experimental backend is deliberately NOT counted as a usable graphics driver by
 the existing X11/Wayland/macOS configuration checks. For a headless
 experimental build, explicitly pass --without-x --without-wayland if needed;
 the existing Wine prerequisites and other optional dependencies still apply.
@@ -215,12 +216,11 @@ holds the surface lock. A separate scene mutex serializes the snapshot
 and geometry lifetime. The process-local memory budget is 128 MiB for
 DIBs and retained color buffers, excluding Wine's own ancillary allocations.
 The per-image bound is 64 MiB / 8192 pixels per dimension. The process-local
-composition hook rebuilds an opaque target on demand, bottom-to-top using
-the locally observed window ordering, so moves and hides cannot leave
-persistent stale pixels. It is not yet connected to a transport or a
-desktop-wide frame consumer. Desktop background, exact visible regions,
-cross-process z-order, layered child windows, screen DCs, and display mode
-synchronization require more work. Driver display enumeration advertises
+composition hook remains useful for isolated development. Shared surfaces
+now use the mapped pixels as the retained cache rather than allocating a
+third copy. Explorer assembles the desktop-wide image using wineserver's
+top-level ordering. Desktop wallpaper, exact visible regions, layered
+child windows, screen DCs, and display mode synchronization require more work. Driver display enumeration advertises
 one 32-bit synthetic monitor; CreateDesktop records the requested dimensions
 in the creating process, and win32u's virtual source machinery supplies
 the virtual desktop mode. Other processes have a 1024x768 bootstrap mode
@@ -239,9 +239,75 @@ Development smoke test (use a disposable prefix; no remote listener):
         env -u DISPLAY -u WAYLAND_DISPLAY ./wine explorer /desktop=shell,1024x768,rdp notepad.exe
 
 Look for driver registration, display and surface trace output. Do not
-expect an RDP client to connect. The next milestone is a desktop-owned
-IPC compositor that collects the per-process surface snapshots and
-authoritative geometry from Wine.
+expect an RDP client to connect.
+
+## 7.2 Desktop owner and shared surface protocol
+
+Explorer explicitly starts winerdp.drv's owner after creating a named
+virtual desktop and before starting its shell or child command. The PE
+exports use pointer-free Unix-call parameters (native and WoW64).
+Explorer publishes a global atom containing the private socket pathname
+on its desktop window, and invokes a compositor tick on its own thread
+every 50 ms. It removes the property and stops the owner on normal exit.
+An explicit rdp selection that cannot load or start fails before launching
+the requested application. No listener is created in DllMain.
+
+ipc.c creates a random per-desktop 0700 directory under /tmp and a 0600
+Unix datagram socket. The versioned fixed-width message contains HWND,
+Wine PID, producer generation and dimensions; SCM_RIGHTS passes a
+read-only descriptor. shared_surface.c creates a private 0600 backing file
+inside that directory, opens independent writer/reader descriptions,
+unlinks the file, and maps it MAP_SHARED. The pixel mapping contains a
+fixed-size metadata header followed by premultiplied BGRA pixels. No
+bitmap pixels travel through the socket. File-backed mappings can be
+paged to the host filesystem; the design assumes the Unix user is
+trusted (not a sandbox boundary against processes of the same UID).
+A crash may leave the empty private endpoint directory/socket, but normal
+shutdown removes it and anonymous mappings are reclaimed on last close.
+
+A writer holds the process scene lock and an exclusive flock while
+publishing pixels and geometry; the owner takes a nonblocking shared
+flock and never calls Wine with a surface lock held. Independent open
+descriptions make this work even for Explorer's own surfaces. A busy
+writer postpones a desktop frame rather than displaying a partial image.
+Each producer sends a registration once the surface is visible and has
+pixels; socket queue pressure is retried by subsequent flush/position
+callbacks. The owner validates dimensions, file type, owner, permissions,
+length, link count, descriptor access, HWND/PID and desktop parent,
+limits registrations to 256 surfaces and mapped bytes to 256 MiB, and
+replaces older generations. There is not yet an acceptance ACK or recovery
+from owner capacity rejection; add these before production.
+
+compositor.c takes a wineserver top-level window-list snapshot each
+tick and composites from bottom to top into an opaque scratch framebuffer.
+It checks live window ownership and visibility, skips minimized windows,
+and retires destroyed/dead surfaces. The retained final image is swapped
+only after successful composition and tracks a bounding rectangle of
+changed pixels. The full redraw guarantees old positions are cleared.
+The initial background is black: desktop wallpaper and launcher painting
+are not yet captured. Per-window position comes from win32u callbacks;
+mixed DPI, clipping/child surfaces and races during window-tree changes
+need integration testing. The owner frame is valid on its thread only;
+a future FreeRDP worker must take an immutable snapshot or add a
+publication lock. No RDP transport is wired to this frame yet.
+
+Standalone descriptor/mapping regression test (POSIX host):
+
+    cc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror \\
+        -DRDP_FRAMEBUFFER_STANDALONE -Idlls/winerdp.drv \\
+        dlls/winerdp.drv/framebuffer.c dlls/winerdp.drv/ipc.c \\
+        dlls/winerdp.drv/shared_surface.c dlls/winerdp.drv/tests/shared_surface.c \\
+        -o /tmp/rdp-shared-surface-test
+    /tmp/rdp-shared-surface-test
+
+For a visual smoke test, set WINE_RDP_FRAME_DUMP to a private output
+prefix, e.g. /tmp/rdp-frame. Explorer writes up to 16 numbered PPM
+files when the desktop image changes (0600, create-only).
+These files can contain sensitive application content; remove them
+after testing. Open Notepad and another application, move/overlap/minimize
+their windows and inspect the frames. A subsequent test should validate
+the same operations after different processes terminate unexpectedly.
+Use a new dump prefix on each run.
 
 ## 8. Implementation milestones and validation
 
@@ -251,7 +317,7 @@ authoritative geometry from Wine.
 2. Synthetic display and per-desktop driver selection; winecfg checkbox;
    verify metrics and basic window creation with DISPLAY and
    WAYLAND_DISPLAY unset. Make explicit selection fail closed.
-3. Cross-process software compositor; verify Explorer, Notepad, menus,
+3. Cross-process software compositor (initial implementation); verify Explorer, Notepad, menus,
    overlapping windows, invalidation, movement and resource cleanup.
 4. Authenticated loopback RDP transport; bitmap updates and input, test
    with FreeRDP, mstsc and macOS Windows App. Verify auth rejection,

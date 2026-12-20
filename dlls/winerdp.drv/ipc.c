@@ -16,7 +16,9 @@
 #pragma makedep unix
 #endif
 
+#ifndef RDP_FRAMEBUFFER_STANDALONE
 #include "config.h"
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -48,7 +50,7 @@ int rdp_ipc_valid_path(const char *path)
     char prefix[48], dir[RDP_IPC_PATH_MAX];
     struct stat st;
     size_t len, n;
-    int i;
+    unsigned int i;
 
     snprintf(prefix, sizeof(prefix), "/tmp/wine-rdp-%lu-", (unsigned long)geteuid());
     n = strlen(prefix);
@@ -174,7 +176,7 @@ int rdp_ipc_receive(struct rdp_ipc *ipc, struct rdp_surface_message *message, in
             else close(value);
         }
     }
-    if (ret != sizeof(*message) || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
+    if (ret != (ssize_t)sizeof(*message) || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
         count != 1 || message->magic != RDP_IPC_MAGIC ||
         message->version != RDP_IPC_VERSION || !message->hwnd || !message->pid ||
         !message->generation || fcntl(*fd, F_SETFD, FD_CLOEXEC) == -1)

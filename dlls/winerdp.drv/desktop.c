@@ -52,7 +52,7 @@ static void dump_frame(const struct rdp_framebuffer *frame)
     /* Bound disk use during a development run. */
     if (!prefix || !*prefix || dumps >= 16) return;
     n = snprintf(path, sizeof(path), "%s-%03u.ppm", prefix, dumps++);
-    if (n < 0 || n >= sizeof(path)) return;
+    if (n < 0 || (size_t)n >= sizeof(path)) return;
     if (!(row = malloc((size_t)frame->width * 3))) return;
     if ((fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600)) == -1)
     {
@@ -67,7 +67,7 @@ static void dump_frame(const struct rdp_framebuffer *frame)
         return;
     }
     n = snprintf(ppm, sizeof(ppm), "P6\n%u %u\n255\n", frame->width, frame->height);
-    if (fwrite(ppm, 1, n, file) != n) ok = FALSE;
+    if (fwrite(ppm, 1, n, file) != (size_t)n) ok = FALSE;
     for (y = 0; ok && y < frame->height; ++y)
     {
         pixel = frame->pixels + y * frame->stride;

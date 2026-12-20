@@ -16,7 +16,9 @@
 #pragma makedep unix
 #endif
 
+#ifndef RDP_FRAMEBUFFER_STANDALONE
 #include "config.h"
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -100,7 +102,7 @@ int rdp_shared_open(struct rdp_shared_surface *surface, const struct rdp_surface
     surface->fd = fd;
     surface->message = *message;
     if (!size || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
-        st.st_nlink || (st.st_mode & 0077) || st.st_size != sizeof(*surface->header) + size ||
+        st.st_nlink || (st.st_mode & 0077) || st.st_size != (off_t)(sizeof(*surface->header) + size) ||
         (fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDONLY || !map_surface(surface, 0))
     {
         rdp_shared_close(surface);
