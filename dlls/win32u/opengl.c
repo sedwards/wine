@@ -1372,7 +1372,12 @@ static UINT egldrv_init_pixel_formats( UINT *onscreen_count )
     EGLConfig *configs;
     EGLint i, j, render, count;
 
-    funcs->p_eglGetConfigs( egl->display, NULL, 0, &count );
+    if (!egl->display || !funcs->p_eglGetConfigs( egl->display, NULL, 0, &count ) || count <= 0)
+    {
+        ERR( "Failed to enumerate EGL pixel formats, display %p, error %#x\n",
+             egl->display, funcs->p_eglGetError() );
+        return 0;
+    }
     if (!(configs = malloc( count * sizeof(*configs) ))) return 0;
     if (!funcs->p_eglGetConfigs( egl->display, configs, count, &count ) || !count)
     {
@@ -1383,10 +1388,17 @@ static UINT egldrv_init_pixel_formats( UINT *onscreen_count )
 
     for (i = 0, j = 0; i < count; i++)
     {
-        funcs->p_eglGetConfigAttrib( egl->display, configs[i], EGL_RENDERABLE_TYPE, &render );
-        if (render & EGL_OPENGL_BIT) configs[j++] = configs[i];
+        if (funcs->p_eglGetConfigAttrib( egl->display, configs[i], EGL_RENDERABLE_TYPE, &render ) &&
+            (render & EGL_OPENGL_BIT)) configs[j++] = configs[i];
     }
     count = j;
+    if (!count)
+    {
+        ERR( "Host EGL display exposes no desktop OpenGL configurations\n" );
+        free( configs );
+        return 0;
+    }
+    TRACE( "Found %d desktop OpenGL EGL configurations\n", count );
 
     if (TRACE_ON(wgl)) for (i = 0; i < count; i++)
     {
@@ -1925,7 +1937,12 @@ static BOOL init_egl_platform( struct egl_platform *egl, const struct opengl_fun
         return FALSE;
     }
 
-    if (!funcs->p_eglInitialize( egl->display, &major, &minor )) return FALSE;
+    if (!funcs->p_eglInitialize( egl->display, &major, &minor ))
+    {
+        WARN( "Failed to initialize EGL display %p, platform %#x, error %#x\n",
+              egl->display, egl->type, funcs->p_eglGetError() );
+        return FALSE;
+    }
     TRACE( "Initialized EGL display %p, version %d.%d\n", egl->display, major, minor );
 
     if (!(str = funcs->p_eglQueryString( egl->display, EGL_EXTENSIONS ))) return FALSE;

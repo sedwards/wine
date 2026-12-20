@@ -661,6 +661,44 @@ VideoToolbox encoding; DXVK/vkd3d game tests, pointer lock, relative
 input, audio and dynamic resolution. Do not treat any of these as
 implemented by the readback or encoder-request prototypes.
 
+## 11. DirectDraw / Winetest follow-up
+
+The developer reported progress through DirectX Winetest modules, with
+intermittent white test windows and timeout recovery. The supplied trace
+shows repeated ChoosePixelFormat and WineD3D GL adapter initialization
+failures; DirectDraw subsequently falls back to non-3D capabilities.
+These messages do not establish a compositor deadlock or a particular
+failing subtest. Capture Winetest's individual subtest name and the
+application-side log as well as the desktop log.
+
+For a shell-only session, use the developer-validated invocation:
+
+    ./wine explorer /desktop=shell,1024x768,rdp null.exe
+
+For Direct3D / OpenGL testing, export WINE_RDP_GPU=1 before launching
+the desktop and child processes. The default remains software GDI.
+Use WINEDEBUG=+rdpdrv,+wgl,+d3d for a targeted test, and WINEDEBUG=-all
+with WINE_RDP_STATS=1 for performance measurements. Start with classic
+bitmaps (unset WINE_RDP_GFX) to isolate rendering from codec negotiation.
+Check the actual EGL renderer with the GPU probe; a software EGL
+renderer is useful for correctness comparison, not hardware benchmarking.
+
+Commit 37b59aa adds an opaque DIB fast path, bulk copies of contiguous
+opaque spans and regression cases for mixed-alpha pixels. The compositor
+no longer discards candidate regions solely because a producer's pixel
+serial advanced between metadata collection and the locked blit; geometry
+changes still invalidate the candidate and later pixel changes remain
+eligible for the next tick. EGL initialization and pixel-format diagnostics
+are also tightened. These changes do not implement missing DirectDraw
+or Direct3D functionality and require runtime validation.
+
+Next: isolate ddraw/d3d, ddraw/ddraw7, ddraw/ddrawmodes and opengl32/opengl
+tests; validate EGL configuration and window pixel formats before
+investigating surface flip/present, cooperative levels, mode restoration
+and any reproducible timeout. Compare with non-RDP and software-renderer
+runs. Optimize asynchronous readback and damage publication only after
+the rendering and test lifecycle are correct.
+
 ## References
 
 - Wine: programs/explorer/desktop.c, programs/winecfg/x11drvdlg.c,
