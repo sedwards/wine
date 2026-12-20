@@ -93,7 +93,7 @@ struct rdp_transport
     time_t handshake_start;
     int active, stats_enabled;
 #ifdef HAVE_FREERDP_GFX
-    int gfx_requested, avc_requested, hw_requested;
+    int gfx_requested, avc_requested, hw_requested, async_requested;
     unsigned int fps, bitrate, gfx_max_inflight;
     uint64_t gfx_rate_limit;
 #endif
@@ -105,6 +105,20 @@ struct rdp_transport
     struct rdp_framebuffer latest;
     struct rdp_input_event events[INPUT_LIMIT];
 };
+
+#ifdef HAVE_FREERDP_GFX
+/* One immutable snapshot and one encoded result. The network worker
+ * never overwrites the snapshot or frees the codec while a job owns it. */
+struct gfx_encode_job
+{
+    const struct rdp_framebuffer *snapshot;
+    RECTANGLE_16 rect;
+    int full, reset, result;
+    uint64_t elapsed;
+    RDPGFX_AVC420_BITMAP_STREAM avc;
+};
+enum gfx_job_state { GFX_JOB_IDLE, GFX_JOB_WORK, GFX_JOB_READY };
+#endif
 
 struct peer_context
 {
@@ -124,6 +138,13 @@ struct peer_context
     uint64_t gfx_serial, gfx_started, gfx_rtt_ns;
     uint64_t gfx_next_ns, gfx_budget_ns;
     unsigned int gfx_empty_retries;
+    int gfx_reset_encoder, gfx_thread_started, gfx_thread_stop;
+    pthread_t gfx_thread;
+    pthread_mutex_t gfx_mutex;
+    pthread_cond_t gfx_cond;
+    HANDLE gfx_done;
+    enum gfx_job_state gfx_job_state;
+    struct gfx_encode_job gfx_job;
     struct { UINT32 id; uint64_t sent_at; } gfx_pending[4];
     unsigned int gfx_head, gfx_window;
 #ifdef HAVE_FREERDP_AUDIO
@@ -500,6 +521,108 @@ static H264_CONTEXT *gfx_new_encoder(struct rdp_transport *t)
     return encoder;
 }
 
+/* The codec is exclusively owned by the encoder thread during WORK.
+ * The encoded buffer belongs to the codec until the next encode/reset.
+ * Do not discard an encoded reference frame without forcing a reset. */
+static void gfx_encode(struct peer_context *ctx)
+{
+    struct rdp_transport *t = ctx->context.peer->ContextExtra;
+    struct gfx_encode_job *job = &ctx->gfx_job;
+    const struct rdp_framebuffer *snapshot = job->snapshot;
+    uint64_t start = monotonic_ns();
+    INT32 encoded;
+
+    job->result = -1;
+    if (job->reset)
+    {
+        h264_context_free(ctx->encoder);
+        if (!(ctx->encoder = gfx_new_encoder(t))) goto done;
+    }
+    encoded = avc420_compress(ctx->encoder, snapshot->pixels, PIXEL_FORMAT_BGRX32,
+                              snapshot->stride, snapshot->width, snapshot->height, &job->rect,
+                              &job->avc.data, &job->avc.length, &job->avc.meta);
+    if (encoded < 0) goto done;
+    if (!encoded && !job->avc.meta.numRegionRects && !job->full) job->result = 0;
+    else if (!encoded || !job->avc.length || !job->avc.data) job->result = 2;
+    else job->result = 1;
+done:
+    job->elapsed = monotonic_ns() - start;
+}
+
+static void *gfx_encode_thread(void *arg)
+{
+    struct peer_context *ctx = arg;
+
+    pthread_mutex_lock(&ctx->gfx_mutex);
+    while (!ctx->gfx_thread_stop)
+    {
+        while (!ctx->gfx_thread_stop && ctx->gfx_job_state != GFX_JOB_WORK)
+            pthread_cond_wait(&ctx->gfx_cond, &ctx->gfx_mutex);
+        if (ctx->gfx_thread_stop) break;
+        pthread_mutex_unlock(&ctx->gfx_mutex);
+        gfx_encode(ctx);
+        pthread_mutex_lock(&ctx->gfx_mutex);
+        ctx->gfx_job_state = GFX_JOB_READY;
+        SetEvent(ctx->gfx_done);
+    }
+    pthread_mutex_unlock(&ctx->gfx_mutex);
+    return NULL;
+}
+
+static int gfx_start_encoder_thread(struct peer_context *ctx)
+{
+    if (pthread_mutex_init(&ctx->gfx_mutex, NULL)) return 0;
+    if (pthread_cond_init(&ctx->gfx_cond, NULL)) goto failed_mutex;
+    if (!(ctx->gfx_done = CreateEvent(NULL, FALSE, FALSE, NULL))) goto failed_cond;
+    if (pthread_create(&ctx->gfx_thread, NULL, gfx_encode_thread, ctx)) goto failed_event;
+    ctx->gfx_thread_started = 1;
+    return 1;
+failed_event:
+    CloseHandle(ctx->gfx_done);
+    ctx->gfx_done = NULL;
+failed_cond:
+    pthread_cond_destroy(&ctx->gfx_cond);
+failed_mutex:
+    pthread_mutex_destroy(&ctx->gfx_mutex);
+    return 0;
+}
+
+static void gfx_stop_encoder_thread(struct peer_context *ctx)
+{
+    if (!ctx->gfx_thread_started) return;
+    pthread_mutex_lock(&ctx->gfx_mutex);
+    ctx->gfx_thread_stop = 1;
+    pthread_cond_signal(&ctx->gfx_cond);
+    pthread_mutex_unlock(&ctx->gfx_mutex);
+    pthread_join(ctx->gfx_thread, NULL);
+    CloseHandle(ctx->gfx_done);
+    pthread_cond_destroy(&ctx->gfx_cond);
+    pthread_mutex_destroy(&ctx->gfx_mutex);
+    ctx->gfx_done = NULL;
+    ctx->gfx_thread_started = 0;
+}
+
+static enum gfx_job_state gfx_state(struct peer_context *ctx)
+{
+    enum gfx_job_state state;
+
+    if (!ctx->gfx_thread_started) return ctx->gfx_job_state;
+    pthread_mutex_lock(&ctx->gfx_mutex);
+    state = ctx->gfx_job_state;
+    pthread_mutex_unlock(&ctx->gfx_mutex);
+    return state;
+}
+
+static void gfx_release_job(struct peer_context *ctx)
+{
+    /* Only after READY or after joining the thread. */
+    free_h264_metablock(&ctx->gfx_job.avc.meta);
+    memset(&ctx->gfx_job, 0, sizeof(ctx->gfx_job));
+    if (ctx->gfx_thread_started) pthread_mutex_lock(&ctx->gfx_mutex);
+    ctx->gfx_job_state = GFX_JOB_IDLE;
+    if (ctx->gfx_thread_started) pthread_mutex_unlock(&ctx->gfx_mutex);
+}
+
 static UINT gfx_caps(RdpgfxServerContext *gfx, const RDPGFX_CAPS_ADVERTISE_PDU *advertise)
 {
     struct peer_context *ctx = gfx->custom;
@@ -566,6 +689,11 @@ static UINT gfx_caps(RdpgfxServerContext *gfx, const RDPGFX_CAPS_ADVERTISE_PDU *
     if ((rc = gfx->ResetGraphics(gfx, &reset)) ||
         (rc = gfx->CreateSurface(gfx, &create)) ||
         (rc = gfx->MapSurfaceToOutput(gfx, &map))) return rc;
+    if (ctx->encoder && t->async_requested)
+    {
+        if (gfx_start_encoder_thread(ctx)) fprintf(stderr, "winerdp: asynchronous encoder worker enabled\n");
+        else fprintf(stderr, "winerdp: asynchronous encoder unavailable, using synchronous encoding\n");
+    }
     ctx->gfx_ready = 1;
     ctx->gfx_window = 1;
     fprintf(stderr, "winerdp: RDPGFX surface ready, codec %s, max in-flight %u\n",
@@ -758,6 +886,8 @@ static void audio_tick(freerdp_peer *peer)
 
 static void gfx_destroy(struct peer_context *ctx)
 {
+    gfx_stop_encoder_thread(ctx);
+    gfx_release_job(ctx);
     if (ctx->encoder) h264_context_free(ctx->encoder);
     if (ctx->gfx) rdpgfx_server_context_free(ctx->gfx);
     ctx->encoder = NULL;
@@ -816,26 +946,107 @@ static int gfx_prepare(freerdp_peer *peer)
     return 1;
 }
 
+static BOOL gfx_emit(freerdp_peer *peer, struct rdp_framebuffer *snapshot,
+                     RDPGFX_SURFACE_COMMAND *command, size_t payload)
+{
+    struct peer_context *ctx = (struct peer_context *)peer->context;
+    struct rdp_transport *t = peer->ContextExtra;
+    RDPGFX_START_FRAME_PDU start = {0};
+    RDPGFX_END_FRAME_PDU end = {0};
+    UINT rc;
+    unsigned int slot;
+    uint64_t now = monotonic_ns();
+
+    start.frameId = end.frameId = ++ctx->gfx_frame;
+    start.timestamp = (UINT32)((now / 1000000) % 86400000);
+    rc = ctx->gfx->SurfaceFrameCommand(ctx->gfx, command, &start, &end);
+    if (rc) return FALSE;
+    ++ctx->stats_frames;
+    ctx->stats_bytes += payload;
+    if (t->gfx_rate_limit)
+    {
+        /* Optional payload pacing (not a wire-rate or codec guarantee).
+         * Bound the debt to one second so a large keyframe cannot stall
+         * updates indefinitely. ACKs, input and audio continue to run. */
+        uint64_t delay = (payload) * 8000000000ULL / t->gfx_rate_limit;
+        ctx->gfx_budget_ns = monotonic_ns() + (delay > 1000000000ULL ? 1000000000ULL : delay);
+    }
+    if (!ctx->gfx_have_frame)
+        fprintf(stderr, "winerdp: first RDPGFX frame submitted (hardware encoder %u)\n",
+                ctx->encoder ? h264_context_get_option(ctx->encoder, H264_CONTEXT_OPTION_HW_ACCEL) : 0);
+    ctx->gfx_have_frame = 1;
+    ctx->gfx_serial = snapshot->serial;
+    slot = (ctx->gfx_head + ctx->gfx_inflight) % 4;
+    ctx->gfx_pending[slot].id = ctx->gfx_frame;
+    ctx->gfx_pending[slot].sent_at = monotonic_ns();
+    ++ctx->gfx_inflight;
+    return WTSVirtualChannelManagerCheckFileDescriptor(ctx->vcm);
+}
+
+static BOOL gfx_finish_encode(freerdp_peer *peer, struct rdp_framebuffer *snapshot)
+{
+    struct peer_context *ctx = (struct peer_context *)peer->context;
+    struct gfx_encode_job *job = &ctx->gfx_job;
+    RDPGFX_SURFACE_COMMAND cmd = {0};
+    BOOL ok = TRUE;
+
+    if (ctx->suppress || ctx->refresh)
+    {
+        /* A refresh/suppress arrived during encoding. Do not send a
+         * stale reference frame after resumption. */
+        ctx->refresh = ctx->gfx_reset_encoder = 1;
+        gfx_release_job(ctx);
+        return TRUE;
+    }
+    if (job->result == 1)
+    {
+        if (ctx->gfx_inflight >= ctx->gfx_window) return TRUE;
+        if (peer->IsWriteBlocked(peer))
+        {
+            ++ctx->stats_blocked;
+            return peer->DrainOutputBuffer(peer) >= 0;
+        }
+        cmd.surfaceId = 1;
+        cmd.format = PIXEL_FORMAT_BGRX32;
+        cmd.width = cmd.right = snapshot->width;
+        cmd.height = cmd.bottom = snapshot->height;
+        cmd.codecId = RDPGFX_CODECID_AVC420;
+        cmd.extra = &job->avc;
+        ok = gfx_emit(peer, snapshot, &cmd, job->avc.length);
+        ctx->gfx_empty_retries = 0;
+    }
+    else if (job->result == 0) ++ctx->stats_nochange;
+    else if (job->result == 2)
+    {
+        /* Codec history advanced without sending a changed frame. */
+        ctx->refresh = ctx->gfx_reset_encoder = 1;
+        ok = ++ctx->gfx_empty_retries <= 3;
+    }
+    else ok = FALSE;
+    ctx->stats_encode_ns += job->elapsed;
+    ++ctx->stats_encode_count;
+    gfx_release_job(ctx);
+    return ok;
+}
+
 static BOOL gfx_send(freerdp_peer *peer, struct rdp_framebuffer *snapshot)
 {
     struct peer_context *ctx = (struct peer_context *)peer->context;
     struct rdp_transport *t = peer->ContextExtra;
     RDPGFX_SURFACE_COMMAND cmd = {0};
-    RDPGFX_START_FRAME_PDU start = {0};
-    RDPGFX_END_FRAME_PDU end = {0};
-    RDPGFX_AVC420_BITMAP_STREAM avc = {0};
     struct rdp_rect full = {0, 0, snapshot->width, snapshot->height}, dirty;
-    RECTANGLE_16 rect;
-    int force_full, nochange;
-    UINT rc;
-    INT32 encoded;
-    unsigned int slot;
+    enum gfx_job_state state;
+    int force_full;
     uint64_t now = monotonic_ns();
 
-    if (!ctx->gfx_ready || !peer->authenticated || ctx->suppress) return TRUE;
-    if (ctx->gfx_inflight && now - ctx->gfx_pending[ctx->gfx_head].sent_at >= 5000000000ULL)
-        return FALSE;
-    if (ctx->gfx_inflight >= ctx->gfx_window || (ctx->refresh && ctx->gfx_inflight)) return TRUE;
+    if (!ctx->gfx_ready || !peer->authenticated) return TRUE;
+    if (!ctx->suppress && ctx->gfx_inflight &&
+        now - ctx->gfx_pending[ctx->gfx_head].sent_at >= 5000000000ULL) return FALSE;
+    state = gfx_state(ctx);
+    if (state == GFX_JOB_WORK) return TRUE;
+    if (state == GFX_JOB_READY) return gfx_finish_encode(peer, snapshot);
+    if (ctx->suppress || ctx->gfx_inflight >= ctx->gfx_window ||
+        (ctx->refresh && ctx->gfx_inflight)) return TRUE;
     if (now < ctx->gfx_next_ns || now < ctx->gfx_budget_ns) return TRUE;
     if (peer->IsWriteBlocked(peer))
     {
@@ -873,10 +1084,28 @@ static BOOL gfx_send(freerdp_peer *peer, struct rdp_framebuffer *snapshot)
     }
     ctx->stats_copy_bytes += (uint64_t)(dirty.right - dirty.left) * (dirty.bottom - dirty.top) * 4;
     ctx->stats_dirty_pixels += (uint64_t)(dirty.right - dirty.left) * (dirty.bottom - dirty.top);
-    rect.left = dirty.left;
-    rect.top = dirty.top;
-    rect.right = dirty.right;
-    rect.bottom = dirty.bottom;
+    ctx->refresh = 0;
+    if (ctx->encoder)
+    {
+        struct gfx_encode_job *job = &ctx->gfx_job;
+
+        job->snapshot = snapshot;
+        job->rect = (RECTANGLE_16){dirty.left, dirty.top, dirty.right, dirty.bottom};
+        job->full = force_full;
+        job->reset = ctx->gfx_reset_encoder || (force_full && (ctx->gfx_have_frame || ctx->gfx_empty_retries));
+        ctx->gfx_reset_encoder = 0;
+        if (ctx->gfx_thread_started)
+        {
+            pthread_mutex_lock(&ctx->gfx_mutex);
+            ctx->gfx_job_state = GFX_JOB_WORK;
+            pthread_cond_signal(&ctx->gfx_cond);
+            pthread_mutex_unlock(&ctx->gfx_mutex);
+            return TRUE;
+        }
+        gfx_encode(ctx);
+        ctx->gfx_job_state = GFX_JOB_READY;
+        return gfx_finish_encode(peer, snapshot);
+    }
     cmd.surfaceId = 1;
     cmd.format = PIXEL_FORMAT_BGRX32;
     cmd.width = cmd.right = snapshot->width;
@@ -884,70 +1113,7 @@ static BOOL gfx_send(freerdp_peer *peer, struct rdp_framebuffer *snapshot)
     cmd.codecId = RDPGFX_CODECID_UNCOMPRESSED;
     cmd.length = snapshot->size;
     cmd.data = snapshot->pixels;
-    if (ctx->encoder)
-    {
-        uint64_t encode_start = monotonic_ns();
-
-        /* Reset on a requested refresh to regenerate a decoder entry
-         * point; never reuse encoded data after a failed submission. */
-        if (force_full && (ctx->gfx_have_frame || ctx->gfx_empty_retries))
-        {
-            h264_context_free(ctx->encoder);
-            if (!(ctx->encoder = gfx_new_encoder(t))) return FALSE;
-        }
-        encoded = avc420_compress(ctx->encoder, snapshot->pixels, PIXEL_FORMAT_BGRX32,
-                                 snapshot->stride, snapshot->width, snapshot->height, &rect,
-                                 &avc.data, &avc.length, &avc.meta);
-        ctx->stats_encode_ns += monotonic_ns() - encode_start;
-        ++ctx->stats_encode_count;
-        if (encoded <= 0 || !avc.length || !avc.data)
-        {
-            nochange = encoded == 0 && !avc.meta.numRegionRects && !force_full;
-            free_h264_metablock(&avc.meta);
-            if (encoded < 0) return FALSE;
-            if (nochange)
-            {
-                ++ctx->stats_nochange;
-                return TRUE; /* do not encode the same unchanged serial again */
-            }
-            /* A codec can skip a changed frame (including a zero-byte
-             * OpenH264 result). Its YUV history advanced, but the client
-             * did not receive it. Rebuild a full decoder entry point. */
-            ctx->refresh = 1;
-            return ++ctx->gfx_empty_retries <= 3;
-        }
-        ctx->gfx_empty_retries = 0;
-        cmd.codecId = RDPGFX_CODECID_AVC420;
-        cmd.extra = &avc;
-        cmd.data = NULL;
-        cmd.length = 0;
-    }
-    start.frameId = end.frameId = ++ctx->gfx_frame;
-    start.timestamp = (UINT32)((now / 1000000) % 86400000);
-    rc = ctx->gfx->SurfaceFrameCommand(ctx->gfx, &cmd, &start, &end);
-    free_h264_metablock(&avc.meta);
-    if (rc) return FALSE;
-    ++ctx->stats_frames;
-    ctx->stats_bytes += ctx->encoder ? avc.length : snapshot->size;
-    if (t->gfx_rate_limit)
-    {
-        /* Optional payload pacing (not a wire-rate or codec guarantee).
-         * Bound the debt to one second so a large keyframe cannot stall
-         * updates indefinitely. ACKs, input and audio continue to run. */
-        uint64_t delay = (ctx->encoder ? avc.length : snapshot->size) * 8000000000ULL / t->gfx_rate_limit;
-        ctx->gfx_budget_ns = monotonic_ns() + (delay > 1000000000ULL ? 1000000000ULL : delay);
-    }
-    if (!ctx->gfx_have_frame)
-        fprintf(stderr, "winerdp: first RDPGFX frame submitted (hardware encoder %u)\n",
-                ctx->encoder ? h264_context_get_option(ctx->encoder, H264_CONTEXT_OPTION_HW_ACCEL) : 0);
-    ctx->gfx_have_frame = 1;
-    ctx->gfx_serial = snapshot->serial;
-    slot = (ctx->gfx_head + ctx->gfx_inflight) % 4;
-    ctx->gfx_pending[slot].id = ctx->gfx_frame;
-    ctx->gfx_pending[slot].sent_at = monotonic_ns();
-    ++ctx->gfx_inflight;
-    ctx->refresh = 0;
-    return WTSVirtualChannelManagerCheckFileDescriptor(ctx->vcm);
+    return gfx_emit(peer, snapshot, &cmd, snapshot->size);
 }
 #endif
 
@@ -960,7 +1126,10 @@ static DWORD gfx_wait_timeout(struct peer_context *ctx, DWORD timeout)
     struct rdp_transport *t = ctx->context.peer->ContextExtra;
     uint64_t now, deadline, delay;
     int pending;
+    enum gfx_job_state state = gfx_state(ctx);
 
+    if (state == GFX_JOB_WORK) return timeout;
+    if (state == GFX_JOB_READY && ctx->gfx_inflight < ctx->gfx_window) return timeout > 2 ? 2 : timeout;
     if (!ctx->gfx_ready || ctx->suppress || ctx->gfx_inflight >= ctx->gfx_window ||
         (ctx->refresh && ctx->gfx_inflight)) return timeout;
     pthread_mutex_lock(&t->mutex);
@@ -1213,7 +1382,7 @@ static void serve_peer(struct rdp_transport *t, int fd)
     freerdp_peer *peer = NULL;
     struct rdp_framebuffer snapshot = {0}, sent = {0};
     struct timeval timeout = {10, 0};
-    HANDLE handles[36];
+    HANDLE handles[37];
     DWORD count, result, network_count, wait_ms;
 #ifdef HAVE_FREERDP_GFX
     int gfx_mode;
@@ -1268,6 +1437,7 @@ static void serve_peer(struct rdp_transport *t, int fd)
 #endif
                   50;
 #ifdef HAVE_FREERDP_GFX
+        if (ctx->gfx_done) handles[count++] = ctx->gfx_done;
         wait_ms = gfx_wait_timeout(ctx, wait_ms);
 #endif
         result = WaitForMultipleObjects(count, handles, FALSE, wait_ms);
@@ -1464,11 +1634,13 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
         const char *inflight = getenv("WINE_RDP_GFX_INFLIGHT");
         const char *gfx_fps = getenv("WINE_RDP_GFX_FPS");
         const char *rate = getenv("WINE_RDP_GFX_MAX_MBPS");
+        const char *async = getenv("WINE_RDP_GFX_ASYNC");
         unsigned long parsed;
 
         t->gfx_requested = gfx && (!strcmp(gfx, "raw") || !strcmp(gfx, "avc420") || !strcmp(gfx, "hw"));
         t->avc_requested = gfx && strcmp(gfx, "raw");
         t->hw_requested = gfx && !strcmp(gfx, "hw");
+        t->async_requested = async && !strcmp(async, "1");
         t->fps = 60;
         t->bitrate = 10000000;
         t->gfx_max_inflight = 1;
