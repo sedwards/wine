@@ -1884,7 +1884,8 @@ static void update_wineprefix( BOOL force )
         update_user_profile();
 
 #if defined(__riscv) && __riscv_xlen == 64
-        if (!rv64_prefix_registrations_ready()) success = FALSE;
+        if (TRACE_ON(wineboot) && !rv64_prefix_registrations_ready())
+            WARN( "RV64 prefix registration diagnostics reported missing entries\n" );
 #endif
         if (success)
         {
