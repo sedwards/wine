@@ -740,7 +740,51 @@ NTSTATUS WINAPI DbgUiIssueRemoteBreakin( HANDLE process )
     NTSTATUS status;
     OBJECT_ATTRIBUTES attr = { sizeof(attr) };
 
-    status = NtCreateThreadEx( &handle, THREAD_ALL_ACCESS, &attr, process, DbgUiRemoteBreakin, NULL,
+    void *entry = DbgUiRemoteBreakin;
+
+#if defined(__riscv) && __riscv_xlen == 64
+    if (!RtlIsCurrentProcess( process ))
+    {
+        PROCESS_BASIC_INFORMATION info;
+        PEB peb;
+        PEB_LDR_DATA ldr;
+        LDR_DATA_TABLE_ENTRY module;
+        LIST_ENTRY *head, *link;
+        WCHAR name[32];
+        unsigned int count;
+        HMODULE local = NULL;
+        UNICODE_STRING ntdll_name;
+
+        RtlInitUnicodeString( &ntdll_name, L"ntdll.dll" );
+        if ((status = LdrGetDllHandle( NULL, 0, &ntdll_name, &local ))) return status;
+        if ((status = NtQueryInformationProcess( process, ProcessBasicInformation, &info, sizeof(info), NULL )))
+            return status;
+        if ((status = NtReadVirtualMemory( process, info.PebBaseAddress, &peb, sizeof(peb), NULL ))) return status;
+        if (!peb.Ldr) return STATUS_DLL_NOT_FOUND;
+        if ((status = NtReadVirtualMemory( process, peb.Ldr, &ldr, sizeof(ldr), NULL ))) return status;
+        head = (LIST_ENTRY *)((ULONG_PTR)peb.Ldr + offsetof(PEB_LDR_DATA, InLoadOrderModuleList));
+        link = ldr.InLoadOrderModuleList.Flink;
+        for (count = 0; link && link != head && count < 1024; count++)
+        {
+            if ((status = NtReadVirtualMemory( process, CONTAINING_RECORD(link, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks),
+                                               &module, sizeof(module), NULL ))) return status;
+            if (module.BaseDllName.Length == ntdll_name.Length)
+            {
+                UNICODE_STRING remote_name = { module.BaseDllName.Length, sizeof(name), name };
+                if ((status = NtReadVirtualMemory( process, module.BaseDllName.Buffer, name,
+                                                   remote_name.Length, NULL ))) return status;
+                if (RtlEqualUnicodeString( &remote_name, &ntdll_name, TRUE ))
+                {
+                    entry = (void *)((ULONG_PTR)module.DllBase + (ULONG_PTR)DbgUiRemoteBreakin - (ULONG_PTR)local);
+                    break;
+                }
+            }
+            link = module.InLoadOrderLinks.Flink;
+        }
+        if (!link || link == head || count == 1024) return STATUS_DLL_NOT_FOUND;
+    }
+#endif
+    status = NtCreateThreadEx( &handle, THREAD_ALL_ACCESS, &attr, process, entry, NULL,
                                THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH, 0, 0, 0, NULL );
 #ifdef _WIN64
     /* FIXME: hack for debugging 32-bit wow64 process without a 64-bit ntdll */
