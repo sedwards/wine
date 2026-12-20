@@ -155,6 +155,8 @@ struct swapchain
     struct vulkan_swapchain obj;
     struct surface *surface;
     VkExtent2D extents;
+    BOOL readback;
+    VkExtent2D readback_extent;
 };
 
 static struct swapchain *swapchain_from_handle( VkSwapchainKHR handle )
@@ -1957,6 +1959,19 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
 
     if (!(swapchain = calloc( 1, sizeof(*swapchain) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
 
+    /* Only enable capture for ordinary single-layer BGRA swapchains
+     * whose host WSI explicitly supports transfer-source usage. */
+    if (surface->client && surface->client->readback &&
+        !create_info_host.flags && create_info_host.imageArrayLayers == 1 &&
+        (create_info_host.imageFormat == VK_FORMAT_B8G8R8A8_UNORM ||
+         create_info_host.imageFormat == VK_FORMAT_B8G8R8A8_SRGB) &&
+        (capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
+    {
+        create_info_host.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        swapchain->readback = TRUE;
+        swapchain->readback_extent = create_info_host.imageExtent;
+    }
+
     if ((res = device->p_vkCreateSwapchainKHR( device->host.device, &create_info_host, NULL, &host_swapchain )))
     {
         free( swapchain );
@@ -2042,6 +2057,140 @@ static VkResult win32u_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchai
     return res;
 }
 
+/* Initial headless Vulkan capture. The caller has already translated
+ * the binary wait semaphores to host handles. We consume them exactly
+ * once in a transfer submit, wait for its fence, then present without
+ * those waits. Unsupported configurations retain ordinary presentation.
+ * This synchronous fallback intentionally does not promise gaming FPS. */
+static VkResult capture_swapchain_frame( struct vulkan_queue *queue, struct swapchain *swapchain,
+                                        VkPresentInfoKHR *present_info )
+{
+    struct vulkan_device *device = queue->device;
+    struct vulkan_physical_device *physical = device->physical_device;
+    struct vulkan_instance *instance = physical->instance;
+    VkDevice host = device->host.device;
+    VkExtent2D extent = swapchain->readback_extent;
+    VkBufferCreateInfo buffer_info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                      .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    VkMemoryAllocateInfo memory_info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    VkCommandPoolCreateInfo pool_info = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                         .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT};
+    VkCommandBufferAllocateInfo command_info = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                                .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                                .commandBufferCount = 1};
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkImageMemoryBarrier image_barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    VkBufferMemoryBarrier buffer_barrier = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .size = VK_WHOLE_SIZE};
+    VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}};
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1};
+    VkPipelineStageFlags stages[64];
+    VkQueueFamilyProperties *families = NULL;
+    VkMemoryRequirements requirements;
+    VkImage images[64];
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer command = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    void *bits = NULL;
+    uint32_t count = ARRAY_SIZE(images), family_count = 0, i;
+    VkResult res = VK_SUCCESS, submit_result;
+
+    if (!swapchain->readback || present_info->swapchainCount != 1 ||
+        present_info->waitSemaphoreCount > ARRAY_SIZE(stages) || queue->info.flags ||
+        !extent.width || !extent.height || extent.width > 8192 || extent.height > 8192 ||
+        extent.height > 64u * 1024 * 1024 / 4 / extent.width) return VK_SUCCESS;
+
+    instance->p_vkGetPhysicalDeviceQueueFamilyProperties( physical->host.physical_device, &family_count, NULL );
+    if (!family_count || family_count > 1024 || queue->info.queueFamilyIndex >= family_count ||
+        !(families = calloc( family_count, sizeof(*families) ))) return VK_SUCCESS;
+    instance->p_vkGetPhysicalDeviceQueueFamilyProperties( physical->host.physical_device, &family_count, families );
+    if (queue->info.queueFamilyIndex >= family_count ||
+        !(families[queue->info.queueFamilyIndex].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT)))
+        goto done;
+    if (device->p_vkGetSwapchainImagesKHR( host, swapchain->obj.host.swapchain, &count, images ) ||
+        present_info->pImageIndices[0] >= count) goto done;
+
+    buffer_info.size = (VkDeviceSize)extent.width * extent.height * 4;
+    if (device->p_vkCreateBuffer( host, &buffer_info, NULL, &buffer )) goto done;
+    device->p_vkGetBufferMemoryRequirements( host, buffer, &requirements );
+    for (i = 0; i < physical->memory_properties.memoryTypeCount; ++i)
+    {
+        VkMemoryPropertyFlags flags = physical->memory_properties.memoryTypes[i].propertyFlags;
+        if ((requirements.memoryTypeBits & (1u << i)) &&
+            (flags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+                     (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) break;
+    }
+    if (i == physical->memory_properties.memoryTypeCount) goto done;
+    memory_info.allocationSize = requirements.size;
+    memory_info.memoryTypeIndex = i;
+    if (device->p_vkAllocateMemory( host, &memory_info, NULL, &memory ) ||
+        device->p_vkBindBufferMemory( host, buffer, memory, 0 ) ||
+        device->p_vkMapMemory( host, memory, 0, buffer_info.size, 0, &bits )) goto done;
+    pool_info.queueFamilyIndex = queue->info.queueFamilyIndex;
+    if (device->p_vkCreateCommandPool( host, &pool_info, NULL, &pool )) goto done;
+    command_info.commandPool = pool;
+    if (device->p_vkAllocateCommandBuffers( host, &command_info, &command ) ||
+        device->p_vkCreateFence( host, &fence_info, NULL, &fence ) ||
+        device->p_vkBeginCommandBuffer( command, &begin )) goto done;
+
+    image_barrier.image = images[present_info->pImageIndices[0]];
+    image_barrier.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    image_barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    image_barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    image_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    device->p_vkCmdPipelineBarrier( command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    0, 0, NULL, 0, NULL, 1, &image_barrier );
+    copy.imageExtent.width = extent.width;
+    copy.imageExtent.height = extent.height;
+    copy.imageExtent.depth = 1;
+    device->p_vkCmdCopyImageToBuffer( command, image_barrier.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy );
+    image_barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    image_barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    image_barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    image_barrier.dstAccessMask = 0;
+    buffer_barrier.buffer = buffer;
+    device->p_vkCmdPipelineBarrier( command, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                    0, 0, NULL, 1, &buffer_barrier, 1, &image_barrier );
+    if (device->p_vkEndCommandBuffer( command )) goto done;
+
+    for (i = 0; i < present_info->waitSemaphoreCount; ++i) stages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    submit.waitSemaphoreCount = present_info->waitSemaphoreCount;
+    submit.pWaitSemaphores = present_info->pWaitSemaphores;
+    submit.pWaitDstStageMask = stages;
+    submit.pCommandBuffers = &command;
+    submit_result = device->p_vkQueueSubmit( queue->host.queue, 1, &submit, fence );
+    if (submit_result)
+    {
+        res = submit_result;
+        goto done;
+    }
+    /* From here the original wait semaphores have been consumed. */
+    present_info->waitSemaphoreCount = 0;
+    present_info->pWaitSemaphores = NULL;
+    res = device->p_vkWaitForFences( host, 1, &fence, VK_TRUE, UINT64_MAX );
+    if (!res)
+        client_surface_readback( swapchain->surface->client, bits, extent.width, extent.height, FALSE );
+
+done:
+    if (bits) device->p_vkUnmapMemory( host, memory );
+    if (fence) device->p_vkDestroyFence( host, fence, NULL );
+    if (pool) device->p_vkDestroyCommandPool( host, pool, NULL );
+    if (buffer) device->p_vkDestroyBuffer( host, buffer, NULL );
+    if (memory) device->p_vkFreeMemory( host, memory, NULL );
+    free( families );
+    return res;
+}
+
 static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentInfoKHR *client_present_info )
 {
     VkPresentInfoKHR *present_info = (VkPresentInfoKHR *)client_present_info; /* cast away const, it has been copied in the thunks */
@@ -2080,7 +2229,11 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
         client_surface_update( surface->client );
     }
 
-    res = device->p_vkQueuePresentKHR( queue->host.queue, present_info );
+    res = VK_SUCCESS;
+    if (present_info->swapchainCount == 1)
+        res = capture_swapchain_frame( queue, swapchain_from_handle( client_swapchains[0] ), present_info );
+    if (!res) res = device->p_vkQueuePresentKHR( queue->host.queue, present_info );
+    else if (present_info->pResults) present_info->pResults[0] = res;
 
     for (uint32_t i = 0; i < present_info->swapchainCount; i++)
     {
