@@ -1,0 +1,32 @@
+/*
+ * Experimental Wine RDP driver
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ * Lesser General Public License for more details.
+ */
+
+#ifndef __WINE_RDPDRV_H
+#define __WINE_RDPDRV_H
+
+#include "wine/gdi_driver.h"
+#include "framebuffer.h"
+
+BOOL rdp_create_desktop(const WCHAR *name, UINT width, UINT height);
+UINT rdp_update_display_devices(const struct gdi_device_manager *manager, void *param);
+BOOL rdp_create_window_surface(HWND hwnd, BOOL layered, const RECT *rect, struct window_surface **surface);
+void rdp_window_pos_changed(HWND hwnd, HWND insert_after, HWND owner_hint, UINT flags,
+                            const struct window_rects *rects, struct window_surface *surface);
+void rdp_destroy_window(HWND hwnd);
+
+/* Internal compositor hook, not a complete desktop until IPC is added.
+ * Caller owns the initialized target and must not share it concurrently. */
+void rdp_compose_process_frame(struct rdp_framebuffer *target);
+
+#endif

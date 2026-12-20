@@ -1,0 +1,69 @@
+/*
+ * Experimental Wine RDP driver
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ * Lesser General Public License for more details.
+ */
+
+#if 0
+#pragma makedep unix
+#endif
+
+#include "config.h"
+#include "ntstatus.h"
+#include "rdpdrv.h"
+
+WINE_DEFAULT_DEBUG_CHANNEL(rdpdrv);
+
+static pthread_mutex_t display_mutex = PTHREAD_MUTEX_INITIALIZER;
+static UINT display_width = 1024, display_height = 768;
+
+BOOL rdp_create_desktop(const WCHAR *name, UINT width, UINT height)
+{
+    if (!rdp_fb_size(width, height))
+    {
+        WARN("Unsupported RDP desktop size %ux%u\n", width, height);
+        RtlSetLastWin32Error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    pthread_mutex_lock(&display_mutex);
+    display_width = width;
+    display_height = height;
+    pthread_mutex_unlock(&display_mutex);
+    TRACE("RDP desktop %s %ux%u\n", debugstr_w(name), width, height);
+    return TRUE;
+}
+
+UINT rdp_update_display_devices(const struct gdi_device_manager *manager, void *param)
+{
+    struct pci_id pci_id = {0};
+    struct gdi_monitor monitor = {0};
+    DEVMODEW mode = {.dmSize = sizeof(mode)};
+
+    pthread_mutex_lock(&display_mutex);
+    mode.dmPelsWidth = display_width;
+    mode.dmPelsHeight = display_height;
+    pthread_mutex_unlock(&display_mutex);
+
+    mode.dmFields = DM_DISPLAYORIENTATION | DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT |
+                    DM_DISPLAYFLAGS | DM_DISPLAYFREQUENCY | DM_POSITION;
+    mode.dmBitsPerPel = 32;
+    mode.dmDisplayFrequency = 60;
+    monitor.rc_monitor.right = mode.dmPelsWidth;
+    monitor.rc_monitor.bottom = mode.dmPelsHeight;
+    monitor.rc_work = monitor.rc_monitor;
+
+    manager->add_gpu(NULL, &pci_id, NULL, param);
+    manager->add_source("RDP", DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE,
+                        96, param);
+    manager->add_monitor(&monitor, param);
+    manager->add_modes(&mode, 1, &mode, param);
+    return STATUS_SUCCESS;
+}

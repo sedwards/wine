@@ -20,16 +20,27 @@
 
 #include "ntstatus.h"
 #include "unixlib.h"
+#include "rdpdrv.h"
 #include "rdp_transport.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(rdpdrv);
 
+static const struct user_driver_funcs rdpdrv_funcs =
+{
+    .pCreateDesktop = rdp_create_desktop,
+    .pUpdateDisplayDevices = rdp_update_display_devices,
+    .pCreateWindowSurface = rdp_create_window_surface,
+    .pWindowPosChanged = rdp_window_pos_changed,
+    .pDestroyWindow = rdp_destroy_window,
+};
+
 static NTSTATUS rdpdrv_unix_probe(void *args)
 {
     if (!rdp_transport_probe()) return STATUS_NO_MEMORY;
 
-    TRACE("FreeRDP listener allocation succeeded\n");
+    __wine_set_user_driver(&rdpdrv_funcs, WINE_GDI_DRIVER_VERSION);
+    TRACE("RDP software surface driver registered; transport remains disabled\n");
     return STATUS_SUCCESS;
 }
 

@@ -39,8 +39,6 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void *reserved)
         return FALSE;
     }
 
-    /* Do not publish a nonfunctional graphics driver or start a listener.
-     * This becomes a successful attach when the desktop backend is ready. */
-    FIXME("FreeRDP is available, but the RDP graphics driver is not implemented\n");
-    return FALSE;
+    /* Explicitly selected experimental software backend; no listener yet. */
+    return TRUE;
 }

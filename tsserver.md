@@ -2,11 +2,12 @@
 
 ## Status and scope
 
-This branch introduces an experimental FreeRDP-backed graphics driver scaffold.
-It does not yet implement a working RDP server, virtual monitor, composition,
-input injection, authentication, a termsrv.exe program, or a winecfg control.
-The initial DLL deliberately fails initialization after probing the native
-FreeRDP listener API. No socket is opened and no graphics driver is registered.
+This branch now registers an experimental software graphics backend after
+probing the native FreeRDP listener API. A synthetic monitor and per-window
+framebuffer caches are implemented. The process-local compositor is an
+internal hook; there is no cross-process desktop composition or RDP listener,
+input injection, authentication, termsrv.exe program, or winecfg control.
+No socket is opened. Select the driver explicitly for headless testing.
 
 The objective is to run a Wine Explorer virtual desktop without an X server,
 Wayland compositor, macOS WindowServer/Quartz graphics driver, Xvfb or xrdp.
@@ -22,7 +23,7 @@ manage_desktop() passes the optional driver name to load_graphics_driver(),
 which loads wine<name>.drv and publishes GraphicsDriver under the desktop's
 volatile video GUID. Other processes load that driver via win32u/driver.c.
 
-Proposed explicit invocation (not functional in the scaffold):
+Explicit driver selection for development (no RDP connection yet):
 
     ./wine explorer /desktop=shell,1024x768,rdp termsrv.exe
 
@@ -117,7 +118,7 @@ are not promises for the first milestone.
 Use the native FreeRDP listener/peer API, not the RDP client API or mstsc.
 freerdp_listener_new/free, listener Open and event-handle operations,
 freerdp_peer and its server-side callbacks are the starting points.
-The initial allocation probe is implemented; opening sockets is not.
+The allocation probe is implemented; opening sockets is not.
 
 The owner starts a worker only after the synthetic desktop is ready.
 Listener accepts one peer, creates peer context and installs callbacks.
@@ -195,14 +196,56 @@ the existing Wine prerequisites and other optional dependencies still apply.
 Use --without-freerdp to verify that normal Wine builds are unaffected.
 
 After building, with an isolated Wine prefix, select rdp explicitly and
-enable WINEDEBUG=+rdpdrv,+explorer to observe the probe and intentional
-DLL initialization failure. Explorer's existing failure handling may still
-attempt to continue without a driver; the future integration must fail
-early and not launch the child on failure.
+enable WINEDEBUG=+rdpdrv,+explorer to observe driver registration, monitor
+setup, surface creation and flushes. Explorer's existing failure handling
+may still attempt to continue without a driver; the future integration must
+fail early and not launch the child on failure.
+
+## 7.1 Software framebuffer implementation
+
+framebuffer.c provides a bounded native BGRA image, dirty rectangle union,
+generation tracking, 32-bit DIB updates (including bottom-up conversion),
+1-bit MSB-first shape masks, constant/per-pixel premultiplied alpha and
+clipped source-over composition. No FreeRDP or Wine headers are required
+for the pixel implementation itself.
+
+window_surface.c uses Wine's window_surface_create() to allocate DIBs and
+publishes a private copy of dirty pixels from the flush callback while Wine
+holds the surface lock. A separate scene mutex serializes the snapshot
+and geometry lifetime. The process-local memory budget is 128 MiB for
+DIBs and retained color buffers, excluding Wine's own ancillary allocations.
+The per-image bound is 64 MiB / 8192 pixels per dimension. The process-local
+composition hook rebuilds an opaque target on demand, bottom-to-top using
+the locally observed window ordering, so moves and hides cannot leave
+persistent stale pixels. It is not yet connected to a transport or a
+desktop-wide frame consumer. Desktop background, exact visible regions,
+cross-process z-order, layered child windows, screen DCs, and display mode
+synchronization require more work. Driver display enumeration advertises
+one 32-bit synthetic monitor; CreateDesktop records the requested dimensions
+in the creating process, and win32u's virtual source machinery supplies
+the virtual desktop mode. Other processes have a 1024x768 bootstrap mode
+until shared desktop metadata is implemented. Dynamic resize is not supported.
+
+Standalone pixel regression test from the source root:
+
+    cc -std=c99 -Wall -Wextra -Werror -DRDP_FRAMEBUFFER_STANDALONE \\
+        -Idlls/winerdp.drv dlls/winerdp.drv/framebuffer.c \\
+        dlls/winerdp.drv/tests/framebuffer.c -o /tmp/rdp-framebuffer-test
+    /tmp/rdp-framebuffer-test
+
+Development smoke test (use a disposable prefix; no remote listener):
+
+    WINEPREFIX=/tmp/wine-rdp-test WINEDEBUG=+rdpdrv,+explorer \\
+        env -u DISPLAY -u WAYLAND_DISPLAY ./wine explorer /desktop=shell,1024x768,rdp notepad.exe
+
+Look for driver registration, display and surface trace output. Do not
+expect an RDP client to connect. The next milestone is a desktop-owned
+IPC compositor that collects the per-process surface snapshots and
+authoritative geometry from Wine.
 
 ## 8. Implementation milestones and validation
 
-1. Build-only scaffold and dependency probe (this changeset). Test FreeRDP
+1. Build-only scaffold and dependency probe (implemented). Test FreeRDP
    3, FreeRDP 2, no dependencies, explicit disable, explicit missing
    dependency and native/WoW64 builds. No TCP listeners should appear.
 2. Synthetic display and per-desktop driver selection; winecfg checkbox;

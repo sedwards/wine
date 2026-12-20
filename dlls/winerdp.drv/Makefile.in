@@ -1,11 +1,14 @@
 MODULE = winerdp.drv
 UNIXLIB = winerdp.so
 UNIX_CFLAGS = $(FREERDP_CFLAGS)
-UNIX_LIBS = $(FREERDP_LIBS)
+UNIX_LIBS = -lwin32u $(FREERDP_LIBS) $(PTHREAD_LIBS)
 
 VER_FILEDESCRIPTION_STR = "Wine experimental RDP driver"
 
 SOURCES = \
+	display.c \
 	dllmain.c \
+	framebuffer.c \
 	rdp_transport.c \
-	rdpdrv_main.c
+	rdpdrv_main.c \
+	window_surface.c
