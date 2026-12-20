@@ -33,6 +33,7 @@ AC_ARG_WITH(cups,      AS_HELP_STRING([--without-cups],[do not use CUPS]))
 AC_ARG_WITH(dbus,      AS_HELP_STRING([--without-dbus],[do not use DBus (dynamic device support)]))
 AC_ARG_WITH(ffmpeg,    AS_HELP_STRING([--without-ffmpeg],[do not use the FFmpeg library]))
 AC_ARG_WITH(fontconfig,AS_HELP_STRING([--without-fontconfig],[do not use fontconfig]))
+AC_ARG_WITH(freerdp,   AS_HELP_STRING([--without-freerdp],[do not build the experimental RDP driver]))
 AC_ARG_WITH(freetype,  AS_HELP_STRING([--without-freetype],[do not use the FreeType library]))
 AC_ARG_WITH(gettext,   AS_HELP_STRING([--without-gettext],[do not use gettext]))
 AC_ARG_WITH(gettextpo, AS_HELP_STRING([--with-gettextpo],[use the GetTextPO library to rebuild po files]),
@@ -1502,6 +1503,44 @@ else
                      [X ${notice_platform}development files not found, the X11 driver won't be supported.],
                      [enable_winex11_drv])
 fi
+
+dnl **** Check for the FreeRDP server-side listener API ****
+FREERDP_CFLAGS=""
+FREERDP_LIBS=""
+if test "x$with_freerdp" != "xno"
+then
+    WINE_PACKAGE_FLAGS(FREERDP3,[freerdp3 winpr3],,,,
+        [AC_MSG_CHECKING([whether the FreeRDP 3 listener API links])
+         AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <freerdp/listener.h>]],
+            [[freerdp_listener *listener = freerdp_listener_new();
+              if (listener) freerdp_listener_free(listener);]])],
+            [AC_MSG_RESULT([yes])
+             FREERDP_CFLAGS="$FREERDP3_CFLAGS"
+             FREERDP_LIBS="$FREERDP3_LIBS"],
+            [AC_MSG_RESULT([no])])])
+    if test -z "$FREERDP_LIBS"
+    then
+        WINE_PACKAGE_FLAGS(FREERDP2,[freerdp2 winpr2],,,,
+            [AC_MSG_CHECKING([whether the FreeRDP 2 listener API links])
+             AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <freerdp/listener.h>]],
+                [[freerdp_listener *listener = freerdp_listener_new();
+                  if (listener) freerdp_listener_free(listener);]])],
+                [AC_MSG_RESULT([yes])
+                 FREERDP_CFLAGS="$FREERDP2_CFLAGS"
+                 FREERDP_LIBS="$FREERDP2_LIBS"],
+                [AC_MSG_RESULT([no])])])
+    fi
+else
+    FREERDP_CFLAGS=""
+    FREERDP_LIBS=""
+fi
+AC_SUBST(FREERDP_CFLAGS)
+AC_SUBST(FREERDP_LIBS)
+WINE_NOTICE_WITH(freerdp, [test -z "$FREERDP_LIBS"],
+                 [FreeRDP 3 or 2 ${notice_platform}development files not found, the experimental RDP driver won't be built.],
+                 [enable_winerdp_drv])
+dnl Do not let --enable-winerdp.drv override an unavailable dependency.
+if test -z "$FREERDP_LIBS"; then enable_winerdp_drv=no; fi
 
 dnl **** Check for OpenCL ****
 if test "x$with_opencl" != "xno"
@@ -3351,6 +3390,7 @@ WINE_CONFIG_MAKEFILE(dlls/wineoss.drv)
 WINE_CONFIG_MAKEFILE(dlls/wineps.drv)
 WINE_CONFIG_MAKEFILE(dlls/wineps16.drv16)
 WINE_CONFIG_MAKEFILE(dlls/winepulse.drv)
+WINE_CONFIG_MAKEFILE(dlls/winerdp.drv)
 WINE_CONFIG_MAKEFILE(dlls/wineusb.sys)
 WINE_CONFIG_MAKEFILE(dlls/winevulkan)
 WINE_CONFIG_MAKEFILE(dlls/winewayland.drv)
