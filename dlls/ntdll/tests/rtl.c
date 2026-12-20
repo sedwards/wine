@@ -3602,6 +3602,22 @@ static LONG CALLBACK test_heap_destroy_except_handler( EXCEPTION_POINTERS *eptrs
         eptrs->ContextRecord->Pc += 4;
         test_heap_destroy_break = TRUE;
         return (LONG)EXCEPTION_CONTINUE_EXECUTION;
+#elif defined(__riscv) && __riscv_xlen == 64
+        WORD opcode;
+        DWORD instruction;
+        const void *pc = (const void *)(ULONG_PTR)eptrs->ContextRecord->Pc;
+
+        memcpy( &opcode, pc, sizeof(opcode) );
+        if (opcode == 0x9002) eptrs->ContextRecord->Pc += 2;
+        else if (opcode == 0x0073)
+        {
+            memcpy( &instruction, pc, sizeof(instruction) );
+            if (instruction != 0x00100073) return EXCEPTION_CONTINUE_SEARCH;
+            eptrs->ContextRecord->Pc += 4;
+        }
+        else return EXCEPTION_CONTINUE_SEARCH;
+        test_heap_destroy_break = TRUE;
+        return EXCEPTION_CONTINUE_EXECUTION;
 #endif
     }
 
