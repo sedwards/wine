@@ -1504,16 +1504,54 @@ else
                      [enable_winex11_drv])
 fi
 
-dnl **** Check for the FreeRDP server-side listener API ****
+dnl **** Check for the FreeRDP server APIs ****
 FREERDP_CFLAGS=""
 FREERDP_LIBS=""
 if test "x$with_freerdp" != "xno"
 then
     WINE_PACKAGE_FLAGS(FREERDP3,[freerdp3 winpr3],,,,
-        [AC_MSG_CHECKING([whether the FreeRDP 3 listener API links])
-         AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <freerdp/listener.h>]],
-            [[freerdp_listener *listener = freerdp_listener_new();
-              if (listener) freerdp_listener_free(listener);]])],
+        [AC_MSG_CHECKING([whether the FreeRDP 3 server APIs link])
+         AC_LINK_IFELSE([AC_LANG_PROGRAM([[
+#include <freerdp/freerdp.h>
+#include <freerdp/listener.h>
+#include <freerdp/peer.h>
+#include <freerdp/version.h>
+#include <winpr/sam.h>
+#include <winpr/synch.h>
+#include <winpr/winsock.h>
+#if FREERDP_VERSION_MAJOR != 3
+#error Unexpected FreeRDP major version
+#endif
+#include <freerdp/crypto/certificate.h>
+#include <freerdp/crypto/privatekey.h>
+]], [[
+            freerdp_listener *listener = freerdp_listener_new();
+            freerdp_peer *peer = freerdp_peer_new(-1);
+            WINPR_SAM *sam = SamOpen(0, TRUE);
+            BITMAP_UPDATE update = {0};
+            WSADATA wsa;
+            update.number = 1;
+            if (listener) freerdp_listener_free(listener);
+            if (sam) SamClose(sam);
+            if (peer)
+            {
+                if (freerdp_peer_context_new(peer))
+                {
+                    freerdp_settings_set_string(peer->context->settings, FreeRDP_NtlmSamFile, "SAM");
+                    freerdp_settings_set_bool(peer->context->settings, FreeRDP_NlaSecurity, TRUE);
+                    freerdp_settings_set_string(peer->context->settings, FreeRDP_AuthenticationPackageList, "NTLM");
+                    freerdp_settings_set_bool(peer->context->settings, FreeRDP_RdstlsSecurity, FALSE);
+                    freerdp_settings_set_bool(peer->context->settings, FreeRDP_AadSecurity, FALSE);
+                    freerdp_settings_set_pointer_len(peer->context->settings, FreeRDP_RdpServerCertificate, 0, 1);
+                    freerdp_peer_context_free(peer);
+                }
+                freerdp_peer_free(peer);
+            }
+            freerdp_key_free(freerdp_key_new_from_file("key"));
+            freerdp_certificate_free(freerdp_certificate_new_from_file("cert"));
+            if (!WSAStartup(MAKEWORD(2, 2), &wsa)) WSACleanup();
+            WaitForMultipleObjects(0, 0, FALSE, 0);
+         ]])],
             [AC_MSG_RESULT([yes])
              FREERDP_CFLAGS="$FREERDP3_CFLAGS"
              FREERDP_LIBS="$FREERDP3_LIBS"],
@@ -1521,18 +1559,49 @@ then
     if test -z "$FREERDP_LIBS"
     then
         WINE_PACKAGE_FLAGS(FREERDP2,[freerdp2 winpr2],,,,
-            [AC_MSG_CHECKING([whether the FreeRDP 2 listener API links])
-             AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <freerdp/listener.h>]],
-                [[freerdp_listener *listener = freerdp_listener_new();
-                  if (listener) freerdp_listener_free(listener);]])],
+            [AC_MSG_CHECKING([whether the FreeRDP 2 server APIs link])
+             AC_LINK_IFELSE([AC_LANG_PROGRAM([[
+    #include <freerdp/freerdp.h>
+    #include <freerdp/listener.h>
+    #include <freerdp/peer.h>
+    #include <freerdp/version.h>
+    #include <winpr/sam.h>
+    #include <winpr/synch.h>
+    #include <winpr/winsock.h>
+    #if FREERDP_VERSION_MAJOR != 2
+    #error Unexpected FreeRDP major version
+    #endif
+    
+    ]], [[
+                freerdp_listener *listener = freerdp_listener_new();
+                freerdp_peer *peer = freerdp_peer_new(-1);
+                WINPR_SAM *sam = SamOpen(0, TRUE);
+                BITMAP_UPDATE update = {0};
+                WSADATA wsa;
+                update.number = 1;
+                if (listener) freerdp_listener_free(listener);
+                if (sam) SamClose(sam);
+                if (peer)
+                {
+                    if (freerdp_peer_context_new(peer))
+                    {
+                        freerdp_settings_set_string(peer->context->settings, FreeRDP_NtlmSamFile, "SAM");
+                        freerdp_settings_set_bool(peer->context->settings, FreeRDP_NlaSecurity, TRUE);
+                        freerdp_settings_set_string(peer->context->settings, FreeRDP_CertificateFile, "cert");
+                        freerdp_settings_set_string(peer->context->settings, FreeRDP_PrivateKeyFile, "key");
+                        freerdp_peer_context_free(peer);
+                    }
+                    freerdp_peer_free(peer);
+                }
+                
+                if (!WSAStartup(MAKEWORD(2, 2), &wsa)) WSACleanup();
+                WaitForMultipleObjects(0, 0, FALSE, 0);
+             ]])],
                 [AC_MSG_RESULT([yes])
                  FREERDP_CFLAGS="$FREERDP2_CFLAGS"
                  FREERDP_LIBS="$FREERDP2_LIBS"],
                 [AC_MSG_RESULT([no])])])
     fi
-else
-    FREERDP_CFLAGS=""
-    FREERDP_LIBS=""
 fi
 AC_SUBST(FREERDP_CFLAGS)
 AC_SUBST(FREERDP_LIBS)

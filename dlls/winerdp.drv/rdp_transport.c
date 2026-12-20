@@ -46,10 +46,9 @@
 #endif
 
 #include "rdp_transport.h"
+#include "bitmap.h"
 
 #define INPUT_LIMIT 512
-#define TILE_WIDTH 64
-#define TILE_HEIGHT 32
 #define TILE_LIMIT 128
 
 struct rdp_transport
@@ -94,6 +93,23 @@ static int valid_file(const char *path, int secret)
            st.st_size > 0 && st.st_size <= 1024 * 1024 &&
            (secret ? st.st_uid == geteuid() && !(st.st_mode & 0077) :
                      (st.st_uid == geteuid() || !st.st_uid) && !(st.st_mode & 0022));
+}
+
+static int valid_tls_credentials(const char *cert, const char *key)
+{
+#if FREERDP_VERSION_MAJOR >= 3
+    rdpPrivateKey *private_key = freerdp_key_new_from_file(key);
+    rdpCertificate *certificate = freerdp_certificate_new_from_file(cert);
+    int ret = private_key && certificate && freerdp_key_is_rsa(private_key) &&
+              freerdp_certificate_is_rsa(certificate);
+
+    if (private_key) freerdp_key_free(private_key);
+    if (certificate) freerdp_certificate_free(certificate);
+    return ret;
+#else
+    /* FreeRDP 2 loads the PEM key and cert during its TLS handshake. */
+    return 1;
+#endif
 }
 
 static int valid_account(struct rdp_transport *t)
@@ -229,6 +245,7 @@ static BOOL activate(freerdp_peer *peer)
 
     if (!post_connect(peer)) return FALSE;
     ctx->active = ctx->refresh = 1;
+    fprintf(stderr, "winerdp: authenticated peer activated (%ux%u)\n", t->width, t->height);
     pthread_mutex_lock(&t->mutex);
     t->active = 1;
     pthread_mutex_unlock(&t->mutex);
@@ -311,23 +328,13 @@ static BOOL setup_peer(freerdp_peer *peer, struct rdp_transport *t)
     return peer->Initialize(peer);
 }
 
-static int tile_changed(const struct rdp_framebuffer *a, const struct rdp_framebuffer *b,
-                        unsigned int x, unsigned int y, unsigned int w, unsigned int h)
-{
-    unsigned int row;
-    size_t offset = (size_t)y * a->stride + x * 4;
-    for (row = 0; row < h; ++row, offset += a->stride)
-        if (memcmp(a->pixels + offset, b->pixels + offset, w * 4)) return 1;
-    return 0;
-}
-
 static BOOL send_tiles(freerdp_peer *peer, struct rdp_framebuffer *snapshot,
                        struct rdp_framebuffer *sent)
 {
     struct peer_context *ctx = (struct peer_context *)peer->context;
     struct rdp_transport *t = peer->ContextExtra;
     unsigned int x, y, w, h, row, count = 0;
-    uint8_t tile[TILE_WIDTH * TILE_HEIGHT * 4];
+    uint8_t tile[RDP_TILE_WIDTH * RDP_TILE_HEIGHT * 4];
     BITMAP_DATA bitmap = {0};
     BITMAP_UPDATE update = {0};
     size_t offset;
@@ -345,33 +352,29 @@ static BOOL send_tiles(freerdp_peer *peer, struct rdp_framebuffer *snapshot,
         memset(sent->pixels, 0, sent->size);
         ctx->refresh = 0;
     }
-    update.count = update.number = 1;
+    update.number = 1;
     update.rectangles = &bitmap;
     update.skipCompression = TRUE;
     bitmap.bitsPerPixel = 32;
     bitmap.bitmapDataStream = tile;
 
-    for (y = 0; y < snapshot->height; y += TILE_HEIGHT)
+    for (y = 0; y < snapshot->height; y += RDP_TILE_HEIGHT)
     {
-        h = snapshot->height - y < TILE_HEIGHT ? snapshot->height - y : TILE_HEIGHT;
-        for (x = 0; x < snapshot->width; x += TILE_WIDTH)
+        h = snapshot->height - y < RDP_TILE_HEIGHT ? snapshot->height - y : RDP_TILE_HEIGHT;
+        for (x = 0; x < snapshot->width; x += RDP_TILE_WIDTH)
         {
-            w = snapshot->width - x < TILE_WIDTH ? snapshot->width - x : TILE_WIDTH;
-            if (!tile_changed(snapshot, sent, x, y, w, h)) continue;
+            w = snapshot->width - x < RDP_TILE_WIDTH ? snapshot->width - x : RDP_TILE_WIDTH;
+            if (!rdp_bitmap_tile_changed(snapshot, sent, x, y, w, h)) continue;
             if (count++ == TILE_LIMIT || peer->IsWriteBlocked(peer)) return TRUE;
             if (is_stopping(t)) return FALSE;
-            for (row = 0; row < h; ++row)
-            {
-                offset = (size_t)(y + h - 1 - row) * snapshot->stride + x * 4;
-                memcpy(tile + row * w * 4, snapshot->pixels + offset, w * 4);
-            }
+            bitmap.bitmapLength = rdp_bitmap_pack_tile(snapshot, x, y, w, h, tile, sizeof(tile));
+            if (!bitmap.bitmapLength) return FALSE;
             bitmap.destLeft = x;
             bitmap.destTop = y;
             bitmap.destRight = x + w - 1;
             bitmap.destBottom = y + h - 1;
             bitmap.width = w;
             bitmap.height = h;
-            bitmap.bitmapLength = w * h * 4;
             if (!peer->context->update->BitmapUpdate(peer->context, &update)) return FALSE;
             for (row = 0; row < h; ++row)
             {
@@ -502,7 +505,8 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
     char *end;
     WSADATA wsa;
 
-    if (!geteuid() || !valid_file(cert, 0) || !valid_file(key, 1) || !valid_file(sam, 1) || !user)
+    if (!geteuid() || !valid_file(cert, 0) || !valid_file(key, 1) || !valid_file(sam, 1) || !user ||
+        !valid_tls_credentials(cert, key))
         return NULL;
     if (port)
     {

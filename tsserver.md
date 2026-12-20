@@ -2,13 +2,14 @@
 
 ## Status and scope
 
-This branch registers an experimental software graphics backend after
-probing the native FreeRDP listener API. Explorer now owns a desktop
-compositor, and application processes publish software DIB surfaces via
-private local descriptor IPC. Cross-process top-level window composition
-is implemented for development testing. No TCP or RDP listener is opened;
-input injection, authentication, termsrv.exe and winecfg control remain
-pending. A Unix-domain socket is opened only for local surface registration.
+This branch implements an experimental headless RDP graphics backend,
+including cross-process DIB composition, Explorer background capture,
+fixed display metadata, an opt-in loopback-only FreeRDP peer worker,
+NLA credential configuration, uncompressed bitmap tiles, remote input,
+reconnect, winecfg selection and termsrv.exe control. These are initial
+source implementations, not a validated end-to-end RDP server. The full
+Wine build and authenticated client tests must pass before deployment.
+Without explicit transport configuration only local composition is enabled.
 
 The objective is to run a Wine Explorer virtual desktop without an X server,
 Wayland compositor, macOS WindowServer/Quartz graphics driver, Xvfb or xrdp.
@@ -24,11 +25,11 @@ manage_desktop() passes the optional driver name to load_graphics_driver(),
 which loads wine<name>.drv and publishes GraphicsDriver under the desktop's
 volatile video GUID. Other processes load that driver via win32u/driver.c.
 
-Explicit driver selection for development (no RDP connection yet):
+Explicit driver selection (configure NLA credentials first, see section 6):
 
     ./wine explorer /desktop=shell,1024x768,rdp termsrv.exe
 
-The requested shorter form should work after winecfg selects RDP for the
+The shorter form selects RDP when the registry enables it for the
 named virtual desktop:
 
     ./wine explorer /desktop=shell,1024x768 termsrv.exe
@@ -37,19 +38,19 @@ The last argument is a Windows command that Explorer starts AFTER selecting
 the driver and creating the desktop; termsrv.exe cannot by itself select a
 driver early enough. Do not infer a graphics backend from executable names.
 
-Proposed winecfg Graphics checkbox: "Serve this virtual desktop over RDP".
-Store an opt-in driver value under HKCU\\Software\\Wine\\Explorer\\DesktopDrivers
-with the desktop name as the value name and "rdp" as REG_SZ data. Resolve it
-in manage_desktop() after parsing the name but before load_graphics_driver().
-Explicit driver arguments override the registry. Reuse Explorer\\Desktops
-for dimensions. Disable the option unless virtual desktop mode is selected;
-make the option available even on a local macOS driver if starting a separate
-RDP desktop is supported. Clear the per-desktop value when unchecked. Avoid
-changing HKCU\\Software\\Wine\\Drivers\\Graphics globally or adding rdp to
-default_driver. Keep current local desktops unchanged. An explicitly requested
-RDP desktop must fail with a useful error if initialization fails, without
-falling back to another display backend or starting the child application.
-Changes to settings apply when starting a new desktop, not a running one.
+The winecfg Graphics checkbox "Serve this virtual desktop over RDP" stores
+an opt-in REG_SZ value "rdp" under HKCU\\Software\\Wine\\Explorer\\DesktopDrivers
+using the selected desktop name (Default or application name). Explicit
+driver arguments override it. The existing virtual-desktop availability
+check is retained, including the macOS restriction. No global Graphics
+value is changed. Unchecking RDP or disabling virtual desktop mode clears
+the named preference. For the explicitly named shell desktop, use:
+
+    ./wine reg add 'HKCU\\Software\\Wine\\Explorer\\DesktopDrivers' /v shell /t REG_SZ /d rdp /f
+
+This enables the original /desktop=shell,1024x768 termsrv.exe syntax.
+The selected driver and startup configuration apply to a new desktop.
+Explicit RDP load or owner startup failures stop before the child command.
 
 ## 2. Components
 
@@ -80,11 +81,10 @@ Explorer is the initial desktop owner. Each application may load
 winerdp.drv, but applications must never create their own TCP listeners.
 Use the desktop GUID and a per-user, private IPC endpoint to identify
 the owner, enforce permissions and avoid cross-prefix/desktop collisions.
-A later programs/termsrv executable can provide explicit start/stop/status
-and session administration, but should delegate to the unique owner.
-Initially the transport may live in a dedicated owner worker thread;
-isolate it in a native helper process if crash containment or privilege
-separation warrants it. Never start network workers in DllMain.
+programs/termsrv delegates start, stop, status and disconnect to Explorer
+using a private integer-only window message. The transport uses a native
+owner worker thread. A helper process may later provide stronger crash
+isolation. No network workers are started in DllMain.
 
 ## 3. Headless display and software composition
 
@@ -116,20 +116,20 @@ are not promises for the first milestone.
 
 ## 4. FreeRDP transport
 
-Use the native FreeRDP listener/peer API, not the RDP client API or mstsc.
-freerdp_listener_new/free, listener Open and event-handle operations,
-freerdp_peer and its server-side callbacks are the starting points.
-The allocation probe is implemented; opening sockets is not.
-
-The owner starts a worker only after the synthetic desktop is ready.
-Listener accepts one peer, creates peer context and installs callbacks.
-Integrate listener and peer event handles with a stop event and a bounded
-frame/input queue. Keep network IO outside Wine user/server locks and
-avoid calling Wine UI functions on the transport thread. On activation,
-negotiate resolution/capabilities, initially send bounded bitmap updates
-and later add optional surface commands, codecs and RDPGFX. Convert
-stride, pixel layout and orientation explicitly. Cap frame rate, coalesce
-damage and avoid unbounded buffering when the client is slow.
+rdp_transport.c uses a native IPv4 TCP listener and FreeRDP's server-side
+peer API (freerdp_peer_new, context, initialization, event handles,
+callbacks and BitmapUpdate). The native listener is hard-coded to
+127.0.0.1 and accepts one active peer at a time. Only the worker operates
+the peer. The owner publishes a latest-frame copy under a short mutex;
+the worker keeps a separate snapshot and a last-sent image. It compares
+64x32 tiles, packs changed rectangles as bottom-up 32-bit BGRA raw
+bitmaps, and sends at most 128 tiles per iteration. A blocked peer drains
+its output buffer before new updates. Activation, refresh and reconnect
+force complete refreshes; intermediate frames may be skipped. The
+client must request the fixed desktop resolution, 32-bit color and
+fast-path output. No codecs, RDPGFX or dynamic virtual channels are used.
+A duplicate socket descriptor permits shutdown to interrupt an active
+handshake/peer, and the owner checks a 30-second handshake deadline.
 
 Prefer FreeRDP 3 with FreeRDP 2 as a build-time fallback for the common
 listener API; maintain any incompatible server APIs in the transport
@@ -149,27 +149,93 @@ on a network interruption. On desktop shutdown signal the worker, close
 listener/peer, join threads, release IPC/surfaces and unregister state
 in dependency order. Never wait for a worker under the loader lock.
 
-## 6. Security requirements before opening a TCP socket
+## 6. Security and experimental connection setup
 
-Default to disabled; initial operational milestone binds to loopback only
-(e.g. 127.0.0.1:3389, configurable to avoid conflicts). Require explicitly
-configured authentication and TLS with certificate/private-key validation;
-prefer NLA/CredSSP when supported by the selected FreeRDP version and
-credential backend. Never accept arbitrary credentials, silently fall back
-to legacy security, store plaintext credentials in the registry, or expose a
-desktop merely because a client connected. An SSH tunnel may be used for
-additional access control, not as a substitute for the designed auth checks.
-Require explicit opt-in for non-loopback binds. Run without root privileges;
-do not expose the Unix account or Wine prefix to unauthenticated users.
-Limit peer count, input rate, dimensions, allocations and handshake time.
-Disable drive, clipboard, printer, audio and other virtual channels by default.
-Document credential provisioning, session ownership and threat model.
+The network transport is opt-in and refuses root execution. It binds
+only 127.0.0.1, never a public interface. All of the following owner
+environment variables must be configured to start a listener:
+
+    WINE_RDP_CERT=/absolute/path/server.crt
+    WINE_RDP_KEY=/absolute/path/server.key
+    WINE_RDP_SAM=/absolute/path/SAM
+    WINE_RDP_USER=rdpuser
+
+WINE_RDP_PORT is optional (default 3389; accepted range 1024-65535).
+The paths must be regular files and not symbolic links. Key/SAM must be
+owned by the Unix user and inaccessible to group/other. The certificate
+must be owned by the user or root and not group/other writable. The
+configured username must have a nonempty NT hash in the SAM. FreeRDP 3
+also parses the RSA certificate and key at startup; FreeRDP 2 checks
+their usability during the TLS handshake. Use a matching RSA pair.
+
+NLA/CredSSP is required: plain TLS-only and legacy RDP negotiation are
+disabled. The Logon callback requires automatic NLA authentication and
+the exact configured username. Activation and input require that
+FreeRDP marks the peer authenticated. No password is stored in Wine's
+registry. The SAM contains password-equivalent hashes; protect it like
+a private key. The service is not an OS account login system: an
+authenticated peer controls the owning Wine desktop and its Unix user's
+applications. Do not expose this unvalidated implementation directly
+to a LAN or the Internet.
+
+Example development setup on a POSIX host, using a disposable prefix.
+The following generates a self-signed test certificate and SAM; use
+a trusted certificate for deployment and verify the certificate on
+the client rather than disabling certificate checks.
+
+    umask 077
+    mkdir -p "$HOME/.config/wine-rdp"
+    openssl req -x509 -newkey rsa:3072 -nodes -days 30 \\
+        -subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' \\
+        -keyout "$HOME/.config/wine-rdp/server.key" \\
+        -out "$HOME/.config/wine-rdp/server.crt"
+    chmod 600 "$HOME/.config/wine-rdp/server.key"
+    python3 programs/termsrv/create-sam.py rdpuser "$HOME/.config/wine-rdp/SAM"
+    export WINE_RDP_CERT="$HOME/.config/wine-rdp/server.crt"
+    export WINE_RDP_KEY="$HOME/.config/wine-rdp/server.key"
+    export WINE_RDP_SAM="$HOME/.config/wine-rdp/SAM"
+    export WINE_RDP_USER=rdpuser
+    export WINE_RDP_PORT=3390
+    export WINEPREFIX=/tmp/wine-rdp-test
+    export WINEDEBUG=+rdpdrv,+explorer
+    env -u DISPLAY -u WAYLAND_DISPLAY ./wine explorer /desktop=shell,1024x768,rdp termsrv.exe
+
+The provisioning helper prompts for a dedicated password (at least
+12 characters), hashes it with OpenSSL via stdin, and creates the SAM
+without printing the password/hash or overwriting an existing file.
+Python and OpenSSL are provisioning tools, not runtime requirements.
+
+From a remote workstation use an SSH tunnel to the host:
+
+    ssh -N -L 3390:127.0.0.1:3390 user@wine-host
+
+Then connect an RDP client to 127.0.0.1:3390 as rdpuser, using NLA,
+1024x768, 32-bit color and the verified server certificate. For a
+FreeRDP client (the executable name may be xfreerdp3 or xfreerdp):
+
+    xfreerdp /v:127.0.0.1:3390 /u:rdpuser /size:1024x768 /bpp:32 /sec:nla
+
+Do not put passwords in command-line arguments. The first connection
+must be validated using a disposable account and prefix; also verify
+wrong passwords, unknown users and TLS-only/RDP-only clients are rejected.
+
+The termsrv.exe command is an owner control client, not a second listener.
+Run it inside the existing RDP desktop:
+  /start (also default) starts/reuses the listener with the owner's env
+  /status reports the loopback port or compositor-only state
+  /disconnect disconnects the current peer without closing applications
+  /stop stops the TCP listener without closing the compositor
+
+With all WINE_RDP_* variables unset, explicit RDP desktop selection
+continues to support local framebuffer dumps with no TCP listener.
+Partial credential configuration or a bind failure aborts owner startup.
+No clipboard, drive, printer, audio or other virtual channel is forwarded.
 
 ## 7. Build integration
 
 configure.ac adds --without-freerdp / --with-freerdp. The automatic
 probe prefers matching freerdp3 and winpr3 pkg-config modules and falls back
-to freerdp2 and winpr2 if the headers and listener symbols cannot link.
+to freerdp2 and winpr2 if the required listener, peer, NLA, WinPR and settings APIs cannot link.
 No FreeRDP headers are included in the PE DLL.
 Optional missing dependencies disable the module; an explicitly requested
 dependency fails configure if neither version works.
@@ -177,8 +243,8 @@ Use FREERDP3_CFLAGS/FREERDP3_LIBS or FREERDP2_CFLAGS/FREERDP2_LIBS for
 target-specific dependency overrides. Native cross builds must use target
 Unix pkg-config paths and libraries, never MinGW or host-architecture libs.
 
-The generated configure script was not changed by the initial source
-changeset. Regenerate it from configure.ac with the repository's Autoconf
+The generated configure script has not been regenerated after these
+source changes; termsrv.exe also requires the updated configure.ac. Regenerate it from configure.ac with the repository's Autoconf
 version (2.73 at the time of writing), then configure in a separate build
 directory. For example on Debian, install the matching FreeRDP development
 package and pkg-config (freerdp3-dev or freerdp2-dev, depending on distro).
@@ -198,9 +264,8 @@ Use --without-freerdp to verify that normal Wine builds are unaffected.
 
 After building, with an isolated Wine prefix, select rdp explicitly and
 enable WINEDEBUG=+rdpdrv,+explorer to observe driver registration, monitor
-setup, surface creation and flushes. Explorer's existing failure handling
-may still attempt to continue without a driver; the future integration must
-fail early and not launch the child on failure.
+setup, surface creation and flushes. Explicit RDP selection fails early
+when the graphics driver or owner cannot start.
 
 ## 7.1 Software framebuffer implementation
 
@@ -219,12 +284,14 @@ The per-image bound is 64 MiB / 8192 pixels per dimension. The process-local
 composition hook remains useful for isolated development. Shared surfaces
 now use the mapped pixels as the retained cache rather than allocating a
 third copy. Explorer assembles the desktop-wide image using wineserver's
-top-level ordering. Desktop wallpaper, exact visible regions, layered
-child windows, screen DCs, and display mode synchronization require more work. Driver display enumeration advertises
-one 32-bit synthetic monitor; CreateDesktop records the requested dimensions
-in the creating process, and win32u's virtual source machinery supplies
-the virtual desktop mode. Other processes have a 1024x768 bootstrap mode
-until shared desktop metadata is implemented. Dynamic resize is not supported.
+top-level ordering. Explorer now paints wallpaper and launchers into
+a 32-bit memory DIB and passes it to the compositor as its background.
+Direct arbitrary screen DC readback/drawing, exact visible regions and
+layered child windows still need separate work. The driver advertises
+one synthetic monitor; the creator records its mode and Explorer
+publishes dimensions on the desktop window for other processes. The
+1024x768 bootstrap mode is used only when no size is published.
+Dynamic resize and non-96-DPI behavior still need validation.
 
 Standalone pixel regression test from the source root:
 
@@ -233,7 +300,7 @@ Standalone pixel regression test from the source root:
         dlls/winerdp.drv/tests/framebuffer.c -o /tmp/rdp-framebuffer-test
     /tmp/rdp-framebuffer-test
 
-Development smoke test (use a disposable prefix; no remote listener):
+Development smoke test (unset WINE_RDP_* credentials/port; no remote listener):
 
     WINEPREFIX=/tmp/wine-rdp-test WINEDEBUG=+rdpdrv,+explorer \\
         env -u DISPLAY -u WAYLAND_DISPLAY ./wine explorer /desktop=shell,1024x768,rdp notepad.exe
@@ -245,7 +312,8 @@ expect an RDP client to connect.
 
 Explorer explicitly starts winerdp.drv's owner after creating a named
 virtual desktop and before starting its shell or child command. The PE
-exports use pointer-free Unix-call parameters (native and WoW64).
+exports use fixed-width Unix-call parameters (native and WoW64), with
+a 64-bit integer encoding the synchronous background DIB pointer.
 Explorer publishes a global atom containing the private socket pathname
 on its desktop window, and invokes a compositor tick on its own thread
 every 50 ms. It removes the property and stops the owner on normal exit.
@@ -284,12 +352,27 @@ It checks live window ownership and visibility, skips minimized windows,
 and retires destroyed/dead surfaces. The retained final image is swapped
 only after successful composition and tracks a bounding rectangle of
 changed pixels. The full redraw guarantees old positions are cleared.
-The initial background is black: desktop wallpaper and launcher painting
-are not yet captured. Per-window position comes from win32u callbacks;
-mixed DPI, clipping/child surfaces and races during window-tree changes
-need integration testing. The owner frame is valid on its thread only;
-a future FreeRDP worker must take an immutable snapshot or add a
-publication lock. No RDP transport is wired to this frame yet.
+The background comes from Explorer's offscreen DIB. Per-window position
+comes from win32u callbacks; mixed DPI, clipping/child surfaces and races
+during window-tree changes need integration testing. The owner frame is
+valid on its thread only; the transport copies it into worker-owned
+snapshots before transmission.
+
+rdp_input.c drains a bounded 512-event native queue on the desktop
+thread and injects Wine INPUT records with NtUserSendInput. It handles
+scancodes, extended keys, Unicode, absolute mouse motion, buttons,
+horizontal/vertical wheel and keyboard toggle synchronization.
+On disconnect or queue overflow it discards outstanding events and
+releases tracked keys/buttons before processing a new peer. Remote cursor
+shapes, uncommon E1 sequences, keyboard layouts, focus and SendInput
+behavior across virtual desktops need testing.
+
+Standalone bitmap tile test (no Wine or FreeRDP needed):
+
+    cc -std=c99 -Wall -Wextra -Werror -DRDP_FRAMEBUFFER_STANDALONE \\
+        -Idlls/winerdp.drv dlls/winerdp.drv/bitmap.c \\
+        dlls/winerdp.drv/tests/bitmap.c -o /tmp/rdp-bitmap-test
+    /tmp/rdp-bitmap-test
 
 Standalone descriptor/mapping regression test (POSIX host):
 
@@ -319,11 +402,15 @@ Use a new dump prefix on each run.
    WAYLAND_DISPLAY unset. Make explicit selection fail closed.
 3. Cross-process software compositor (initial implementation); verify Explorer, Notepad, menus,
    overlapping windows, invalidation, movement and resource cleanup.
-4. Authenticated loopback RDP transport; bitmap updates and input, test
+4. Authenticated loopback transport, bitmap updates and input (initial
+   source implementation); compile with FreeRDP 2 and 3, then test
    with FreeRDP, mstsc and macOS Windows App. Verify auth rejection,
-   disconnect/reconnect and deterministic teardown.
-5. termsrv.exe control utility, configuration, lifecycle and secure
-   non-loopback deployment. Add regression tests and documentation.
+   disconnect/reconnect, output throttling and deterministic teardown.
+5. termsrv.exe control utility, named winecfg configuration and lifecycle
+   (initial source implementation). Direct non-loopback deployment remains
+   deliberately disabled pending security and integration review. Add
+   screen DC readback/drawing, surface registration acknowledgement,
+   fixed-mode enforcement, exact clipping, and broader regression tests.
 6. Optional clipboard, audio, dynamic resolution, RDPGFX and GPU paths,
    only after baseline security and correctness.
 

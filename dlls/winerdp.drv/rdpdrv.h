@@ -27,8 +27,7 @@ void rdp_window_pos_changed(HWND hwnd, HWND insert_after, HWND owner_hint, UINT 
                             const struct window_rects *rects, struct window_surface *surface);
 void rdp_destroy_window(HWND hwnd);
 
-/* Internal compositor hook, not a complete desktop until IPC is added.
- * Caller owns the initialized target and must not share it concurrently. */
+/* Process-local diagnostic compositor. Desktop-wide composition lives in compositor.c. */
 void rdp_compose_process_frame(struct rdp_framebuffer *target);
 
 NTSTATUS rdp_desktop_start(void *args);

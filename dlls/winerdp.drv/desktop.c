@@ -213,8 +213,7 @@ BOOL rdp_get_session_path(char path[RDP_IPC_PATH_MAX])
     return FALSE;
 }
 
-/* Future FreeRDP consumer must either run on the owner thread or copy the
- * pixels under a separate publication lock before using them asynchronously. */
+/* Owner-thread-only view. The FreeRDP worker uses its own copied snapshot. */
 const struct rdp_framebuffer *rdp_desktop_get_frame(void)
 {
     return running ? &compositor.frame : NULL;
