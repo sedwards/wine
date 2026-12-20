@@ -90,6 +90,7 @@ static BOOL riscv_fetch_next_frame(struct cpu_stack_walk *csw,
     CONTEXT *ctx = &pcontext->ctx;
     DWORD64 cfa;
     DWORD64 old_return = ctx->Gpr.X[1]; /* ra */
+    DWORD64 old_pc = ctx->Pc, old_sp = ctx->Gpr.X[2];
 
     /*
      * RISC-V instructions can be 2 or 4 bytes long. Use the current
@@ -99,8 +100,8 @@ static BOOL riscv_fetch_next_frame(struct cpu_stack_walk *csw,
     if (dwarf2_virtual_unwind(csw, curr_pc, pcontext, &cfa))
     {
         ctx->Gpr.X[2] = cfa;
-        ctx->Pc = old_return;
-        return TRUE;
+        ctx->Pc = ctx->Gpr.X[1];
+        return ctx->Pc && (ctx->Pc != old_pc || ctx->Gpr.X[2] > old_sp);
     }
 
     /* Without unwind information, allow a limited return-address fallback. */
@@ -108,6 +109,7 @@ static BOOL riscv_fetch_next_frame(struct cpu_stack_walk *csw,
         return FALSE;
 
     ctx->Pc = old_return;
+    ctx->Gpr.X[1] = 0; /* Do not reuse an unverified return address. */
     return TRUE;
 }
 
