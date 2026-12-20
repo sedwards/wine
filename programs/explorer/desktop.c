@@ -1246,6 +1246,26 @@ static void update_rdp_background(void)
     DeleteDC( dc );
 }
 
+/* WM_TIMER is a compatibility scheduler, not a guaranteed refresh rate.
+ * Windows timers clamp below USER_TIMER_MINIMUM (10 ms). */
+static UINT rdp_timer_period(void)
+{
+    WCHAR value[16];
+    DWORD len = GetEnvironmentVariableW( L"WINE_RDP_FPS", value, ARRAY_SIZE(value) );
+    UINT fps = 60, i, parsed = 0;
+
+    if (len && len < ARRAY_SIZE(value))
+    {
+        for (i = 0; i < len && value[i] >= '0' && value[i] <= '9' && parsed <= 240; ++i)
+            parsed = parsed * 10 + value[i] - '0';
+        if (i == len && parsed >= 15 && parsed <= 240) fps = parsed;
+        else WARN( "invalid WINE_RDP_FPS, using 60\n" );
+    }
+    else if (len) WARN( "invalid WINE_RDP_FPS, using 60\n" );
+    TRACE( "RDP requested %u fps, WM_TIMER period %u ms\n", fps, max(USER_TIMER_MINIMUM, (1000 + fps - 1) / fps) );
+    return max(USER_TIMER_MINIMUM, (1000 + fps - 1) / fps);
+}
+
 static void CALLBACK rdp_desktop_timer( HWND hwnd, UINT msg, UINT_PTR id, DWORD time )
 {
     update_rdp_background();
@@ -1307,7 +1327,7 @@ static BOOL start_rdp_desktop( HMODULE module, HWND hwnd, UINT width, UINT heigh
         ERR( "publishing RDP size property failed, error %lu\n", GetLastError() );
         goto failed;
     }
-    if (!(rdp_timer = SetTimer( hwnd, 0x524450, 50, rdp_desktop_timer )))
+    if (!(rdp_timer = SetTimer( hwnd, 0x524450, rdp_timer_period(), rdp_desktop_timer )))
     {
         ERR( "creating RDP compositor timer failed, error %lu\n", GetLastError() );
         goto failed;

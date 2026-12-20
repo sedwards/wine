@@ -73,7 +73,7 @@ struct rdp_transport
     unsigned int port, head, count;
     uint32_t width, height;
     time_t handshake_start;
-    int active;
+    int active, stats_enabled;
     char *cert, *key, *sam, *user;
     struct rdp_framebuffer latest;
     struct rdp_input_event events[INPUT_LIMIT];
@@ -84,10 +84,33 @@ struct peer_context
     rdpContext context;
     int active, suppress, refresh, refreshing, write_blocked;
     unsigned int refresh_tiles;
+    uint64_t stats_since, stats_tiles, stats_bytes, stats_blocked;
 #ifdef RDP_NTLM_IDENTITY_CALLBACK
     int account_key_supplied;
 #endif
 };
+
+static uint64_t monotonic_ns(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+static void report_transport_stats(struct peer_context *ctx)
+{
+    uint64_t now = monotonic_ns();
+    double seconds;
+
+    if (!ctx->stats_since || now < ctx->stats_since) { ctx->stats_since = now; return; }
+    if (now - ctx->stats_since < 1000000000) return;
+    seconds = (now - ctx->stats_since) / 1e9;
+    fprintf(stderr, "winerdp: transport stats tiles/s %.1f payload_mbps %.3f blocked_iterations %llu\n",
+            ctx->stats_tiles / seconds, ctx->stats_bytes * 8 / (seconds * 1e6),
+            (unsigned long long)ctx->stats_blocked);
+    ctx->stats_since = now;
+    ctx->stats_tiles = ctx->stats_bytes = ctx->stats_blocked = 0;
+}
 
 int rdp_transport_probe(void)
 {
@@ -184,11 +207,12 @@ static BOOL queue_input(rdpInput *input, uint16_t kind, uint16_t flags, uint16_t
     freerdp_peer *peer = input->context->peer;
     struct rdp_transport *t = peer->ContextExtra;
     struct peer_context *ctx = (struct peer_context *)peer->context;
-    struct rdp_input_event event = {kind, flags, code, x, y};
+    struct rdp_input_event event = {kind, flags, code, x, y, 0};
     BOOL ret = TRUE;
 
     /* Synchronization PDUs may precede activation; never inject those. */
     if (!ctx->active || !peer->authenticated) return TRUE;
+    if (t->stats_enabled) event.queued_ns = monotonic_ns();
     pthread_mutex_lock(&t->mutex);
     if (t->count == INPUT_LIMIT || t->stopping)
     {
@@ -443,6 +467,7 @@ static BOOL send_tiles(freerdp_peer *peer, struct rdp_framebuffer *snapshot,
     {
         if (!ctx->write_blocked) fprintf(stderr, "winerdp: bitmap transport write blocked\n");
         ctx->write_blocked = 1;
+        ++ctx->stats_blocked;
         return peer->DrainOutputBuffer(peer) >= 0;
     }
     if (ctx->write_blocked) fprintf(stderr, "winerdp: bitmap transport writable again\n");
@@ -491,6 +516,8 @@ static BOOL send_tiles(freerdp_peer *peer, struct rdp_framebuffer *snapshot,
                 return FALSE;
             }
             ++count;
+            ++ctx->stats_tiles;
+            ctx->stats_bytes += bitmap.bitmapLength;
             if (ctx->refreshing && !ctx->refresh_tiles++)
                 fprintf(stderr, "winerdp: first bitmap tile submitted (%u bytes)\n", bitmap.bitmapLength);
             for (row = 0; row < h; ++row)
@@ -552,6 +579,7 @@ static void serve_peer(struct rdp_transport *t, int fd)
         if (!((struct peer_context *)peer->context)->active && time(NULL) - t->handshake_start > 30)
             break;
         if (!send_tiles(peer, &snapshot, &sent)) break;
+        if (t->stats_enabled) report_transport_stats((struct peer_context *)peer->context);
     }
 
 done:
@@ -684,6 +712,7 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
     t->width = width;
     t->height = height;
     t->port = value;
+    t->stats_enabled = getenv("WINE_RDP_STATS") && !strcmp(getenv("WINE_RDP_STATS"), "1");
     if ((error = pthread_mutex_init(&t->mutex, NULL)))
     {
         fprintf(stderr, "winerdp: transport mutex initialization failed: %s\n", strerror(error));

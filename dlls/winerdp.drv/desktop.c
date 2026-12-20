@@ -18,12 +18,10 @@
 
 #include "config.h"
 
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include <time.h>
 
 #include "ntstatus.h"
 #include "unixlib.h"
@@ -37,54 +35,30 @@ static struct rdp_compositor compositor;
 static BOOL running;
 static struct rdp_transport *transport;
 
-/* Explicit debug opt-in. Create only a new private file, never overwrite.
- * A sequence of numbered files makes it possible to inspect actual frames. */
-static void dump_frame(const struct rdp_framebuffer *frame)
-{
-    const char *prefix = getenv("WINE_RDP_FRAME_DUMP");
-    static unsigned int dumps;
-    char path[1024], ppm[64];
-    unsigned int x, y;
-    int fd, n;
-    FILE *file;
-    const uint8_t *pixel;
-    uint8_t *row;
-    BOOL ok = TRUE;
+static BOOL stats_enabled;
+static uint64_t stats_since, stats_ticks, stats_frames, stats_input, stats_comp_ns, stats_input_ns, stats_input_max;
 
-    /* Bound disk use during a development run. */
-    if (!prefix || !*prefix || dumps >= 16) return;
-    n = snprintf(path, sizeof(path), "%s-%03u.ppm", prefix, dumps++);
-    if (n < 0 || (size_t)n >= sizeof(path)) return;
-    if (!(row = malloc((size_t)frame->width * 3))) return;
-    if ((fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600)) == -1)
-    {
-        free(row);
-        return;
-    }
-    if (!(file = fdopen(fd, "wb")))
-    {
-        close(fd);
-        unlink(path);
-        free(row);
-        return;
-    }
-    n = snprintf(ppm, sizeof(ppm), "P6\n%u %u\n255\n", frame->width, frame->height);
-    if (fwrite(ppm, 1, n, file) != (size_t)n) ok = FALSE;
-    for (y = 0; ok && y < frame->height; ++y)
-    {
-        pixel = frame->pixels + y * frame->stride;
-        for (x = 0; x < frame->width; ++x, pixel += 4)
-        {
-            row[x * 3] = pixel[2];
-            row[x * 3 + 1] = pixel[1];
-            row[x * 3 + 2] = pixel[0];
-        }
-        if (fwrite(row, 3, frame->width, file) != frame->width) ok = FALSE;
-    }
-    if (fclose(file)) ok = FALSE;
-    if (!ok) unlink(path);
-    else TRACE("wrote debug desktop frame %s\n", debugstr_a(path));
-    free(row);
+static uint64_t monotonic_ns(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+static void report_stats(uint64_t now)
+{
+    double seconds;
+
+    if (!stats_since || now < stats_since) { stats_since = now; return; }
+    if (now - stats_since < 1000000000) return;
+    seconds = (now - stats_since) / 1e9;
+    fprintf(stderr, "winerdp: stats ticks/s %.1f changed/s %.1f composition_ms %.3f input_events %llu input_queue_ms %.3f max_ms %.3f\n",
+            stats_ticks / seconds, stats_frames / seconds,
+            stats_ticks ? stats_comp_ns / (1e6 * stats_ticks) : 0.0,
+            (unsigned long long)stats_input,
+            stats_input ? stats_input_ns / (1e6 * stats_input) : 0.0, stats_input_max / 1e6);
+    stats_since = now;
+    stats_ticks = stats_frames = stats_input = stats_comp_ns = stats_input_ns = stats_input_max = 0;
 }
 
 NTSTATUS rdp_desktop_start(void *args)
@@ -113,6 +87,9 @@ NTSTATUS rdp_desktop_start(void *args)
     else TRACE("compositor-only mode: no WINE_RDP listener settings supplied\n");
     strcpy(params->path, compositor.ipc.path);
     running = TRUE;
+    stats_enabled = getenv("WINE_RDP_STATS") && !strcmp(getenv("WINE_RDP_STATS"), "1");
+    stats_since = stats_enabled ? monotonic_ns() : 0;
+    stats_ticks = stats_frames = stats_input = stats_comp_ns = stats_input_ns = stats_input_max = 0;
     TRACE("desktop compositor ready %ux%u\n", params->width, params->height);
     return STATUS_SUCCESS;
 }
@@ -121,11 +98,31 @@ NTSTATUS rdp_desktop_tick(void *args)
 {
     struct rdp_input_event event;
     unsigned int i;
+    uint64_t start = 0, now, age;
+    int changed;
 
     if (!running) return STATUS_UNSUCCESSFUL;
     for (i = 0; i < 512 && rdp_transport_next_input(transport, &event); ++i)
+    {
+        if (stats_enabled && event.queued_ns && (now = monotonic_ns()) >= event.queued_ns)
+        {
+            age = now - event.queued_ns;
+            stats_input_ns += age;
+            if (age > stats_input_max) stats_input_max = age;
+            ++stats_input;
+        }
         rdp_dispatch_input(&event, compositor.frame.width, compositor.frame.height);
-    if (rdp_compositor_tick(&compositor)) dump_frame(&compositor.frame);
+    }
+    if (stats_enabled) start = monotonic_ns();
+    changed = rdp_compositor_tick(&compositor);
+    if (stats_enabled)
+    {
+        now = monotonic_ns();
+        if (now >= start) stats_comp_ns += now - start;
+        ++stats_ticks;
+        stats_frames += !!changed;
+        report_stats(now);
+    }
     /* Retry publication even on unchanged ticks if the worker held the lock. */
     rdp_transport_publish(transport, &compositor.frame);
     return STATUS_SUCCESS;

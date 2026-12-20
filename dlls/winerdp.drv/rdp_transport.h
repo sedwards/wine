@@ -24,6 +24,7 @@ enum rdp_input_kind { RDP_INPUT_RESET, RDP_INPUT_SCAN, RDP_INPUT_UNICODE,
 struct rdp_input_event
 {
     uint16_t kind, flags, code, x, y;
+    uint64_t queued_ns;
 };
 
 int rdp_transport_probe(void);
