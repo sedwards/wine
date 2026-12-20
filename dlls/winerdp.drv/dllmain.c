@@ -42,3 +42,23 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void *reserved)
     /* Explicitly selected experimental software backend; no listener yet. */
     return TRUE;
 }
+
+BOOL WINAPI RdpDesktopStart(HWND hwnd, UINT width, UINT height, WCHAR *path)
+{
+    struct rdp_desktop_start_params params = {HandleToULong(hwnd), width, height, {0}};
+    unsigned int i;
+
+    if (WINE_UNIX_CALL(rdpdrv_unix_func_desktop_start, &params)) return FALSE;
+    for (i = 0; i < RDP_IPC_PATH_MAX; ++i) path[i] = (unsigned char)params.path[i];
+    return TRUE;
+}
+
+void WINAPI RdpDesktopTick(void)
+{
+    WINE_UNIX_CALL(rdpdrv_unix_func_desktop_tick, NULL);
+}
+
+void WINAPI RdpDesktopStop(void)
+{
+    WINE_UNIX_CALL(rdpdrv_unix_func_desktop_stop, NULL);
+}

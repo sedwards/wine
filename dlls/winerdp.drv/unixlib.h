@@ -19,9 +19,20 @@
 #include "winternl.h"
 #include "wine/unixlib.h"
 
+#include "ipc.h"
+
+struct rdp_desktop_start_params
+{
+    UINT hwnd, width, height;
+    char path[RDP_IPC_PATH_MAX];
+};
+
 enum rdpdrv_unix_func
 {
     rdpdrv_unix_func_probe,
+    rdpdrv_unix_func_desktop_start,
+    rdpdrv_unix_func_desktop_tick,
+    rdpdrv_unix_func_desktop_stop,
     rdpdrv_unix_func_count,
 };
 

@@ -17,6 +17,7 @@
 
 #include "wine/gdi_driver.h"
 #include "framebuffer.h"
+#include "ipc.h"
 
 BOOL rdp_create_desktop(const WCHAR *name, UINT width, UINT height);
 UINT rdp_update_display_devices(const struct gdi_device_manager *manager, void *param);
@@ -28,5 +29,11 @@ void rdp_destroy_window(HWND hwnd);
 /* Internal compositor hook, not a complete desktop until IPC is added.
  * Caller owns the initialized target and must not share it concurrently. */
 void rdp_compose_process_frame(struct rdp_framebuffer *target);
+
+NTSTATUS rdp_desktop_start(void *args);
+NTSTATUS rdp_desktop_tick(void *args);
+NTSTATUS rdp_desktop_stop(void *args);
+BOOL rdp_get_session_path(char path[RDP_IPC_PATH_MAX]);
+const struct rdp_framebuffer *rdp_desktop_get_frame(void);
 
 #endif

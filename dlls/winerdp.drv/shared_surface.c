@@ -18,6 +18,7 @@
 
 #include "config.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
@@ -110,7 +111,11 @@ int rdp_shared_open(struct rdp_shared_surface *surface, const struct rdp_surface
 
 int rdp_shared_lock(struct rdp_shared_surface *surface, int write)
 {
-    return surface->fd != -1 && !flock(surface->fd, (write ? LOCK_EX : LOCK_SH) | LOCK_NB);
+    int ret;
+    if (surface->fd == -1) return 0;
+    do ret = flock(surface->fd, write ? LOCK_EX : LOCK_SH | LOCK_NB);
+    while (ret == -1 && errno == EINTR);
+    return !ret;
 }
 
 void rdp_shared_unlock(struct rdp_shared_surface *surface)

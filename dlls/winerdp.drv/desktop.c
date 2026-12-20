@@ -1,0 +1,148 @@
+/*
+ * Experimental Wine RDP driver
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ * Lesser General Public License for more details.
+ */
+
+#if 0
+#pragma makedep unix
+#endif
+
+#include "config.h"
+
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "ntstatus.h"
+#include "unixlib.h"
+#include "compositor.h"
+
+WINE_DEFAULT_DEBUG_CHANNEL(rdpdrv);
+
+/* Only the Explorer desktop thread calls the owner entry points. */
+static struct rdp_compositor compositor;
+static BOOL running;
+
+/* Explicit debug opt-in. Create only a new private file, never overwrite.
+ * A sequence of numbered files makes it possible to inspect actual frames. */
+static void dump_frame(const struct rdp_framebuffer *frame)
+{
+    const char *prefix = getenv("WINE_RDP_FRAME_DUMP");
+    static unsigned int dumps;
+    char path[1024], ppm[64];
+    unsigned int x, y;
+    int fd, n;
+    FILE *file;
+    const uint8_t *pixel;
+    uint8_t *row;
+    BOOL ok = TRUE;
+
+    /* Bound disk use during a development run. */
+    if (!prefix || !*prefix || dumps >= 16) return;
+    n = snprintf(path, sizeof(path), "%s-%03u.ppm", prefix, dumps++);
+    if (n < 0 || n >= sizeof(path)) return;
+    if (!(row = malloc((size_t)frame->width * 3))) return;
+    if ((fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600)) == -1)
+    {
+        free(row);
+        return;
+    }
+    if (!(file = fdopen(fd, "wb")))
+    {
+        close(fd);
+        unlink(path);
+        free(row);
+        return;
+    }
+    n = snprintf(ppm, sizeof(ppm), "P6\n%u %u\n255\n", frame->width, frame->height);
+    if (fwrite(ppm, 1, n, file) != n) ok = FALSE;
+    for (y = 0; ok && y < frame->height; ++y)
+    {
+        pixel = frame->pixels + y * frame->stride;
+        for (x = 0; x < frame->width; ++x, pixel += 4)
+        {
+            row[x * 3] = pixel[2];
+            row[x * 3 + 1] = pixel[1];
+            row[x * 3 + 2] = pixel[0];
+        }
+        if (fwrite(row, 3, frame->width, file) != frame->width) ok = FALSE;
+    }
+    if (fclose(file)) ok = FALSE;
+    if (!ok) unlink(path);
+    else TRACE("wrote debug desktop frame %s\n", debugstr_a(path));
+    free(row);
+}
+
+NTSTATUS rdp_desktop_start(void *args)
+{
+    struct rdp_desktop_start_params *params = args;
+
+    if (running || !params->hwnd || !rdp_fb_size(params->width, params->height))
+        return STATUS_INVALID_PARAMETER;
+    if (!rdp_compositor_start(&compositor, ULongToHandle(params->hwnd), params->width, params->height))
+        return STATUS_UNSUCCESSFUL;
+    strcpy(params->path, compositor.ipc.path);
+    running = TRUE;
+    TRACE("desktop compositor ready %ux%u\n", params->width, params->height);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS rdp_desktop_tick(void *args)
+{
+    if (!running) return STATUS_UNSUCCESSFUL;
+    if (rdp_compositor_tick(&compositor)) dump_frame(&compositor.frame);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS rdp_desktop_stop(void *args)
+{
+    if (running) rdp_compositor_stop(&compositor);
+    running = FALSE;
+    return STATUS_SUCCESS;
+}
+
+/* Resolve the endpoint published by Explorer for this Wine desktop.
+ * Called outside the scene mutex and never from DllMain. */
+BOOL rdp_get_session_path(char path[RDP_IPC_PATH_MAX])
+{
+    static const WCHAR prop[] = L"__wine_rdp_session";
+    union { ATOM_BASIC_INFORMATION align; char bytes[512]; } buffer;
+    ATOM_BASIC_INFORMATION *info = (void *)buffer.bytes;
+    unsigned int i, len;
+    HWND desktop = NtUserGetDesktopWindow();
+    ATOM atom = HandleToULong(NtUserGetProp(desktop, prop));
+
+    path[0] = 0;
+    if (!atom || NtQueryInformationAtom(atom, AtomBasicInformation, info, sizeof(buffer), NULL))
+        return FALSE;
+    len = info->NameLength / sizeof(WCHAR);
+    if (!len || len >= RDP_IPC_PATH_MAX) return FALSE;
+    for (i = 0; i < len; ++i)
+    {
+        if (!info->Name[i] || info->Name[i] > 127) return FALSE;
+        path[i] = info->Name[i];
+    }
+    path[len] = 0;
+    if (rdp_ipc_valid_path(path)) return TRUE;
+    path[0] = 0;
+    return FALSE;
+}
+
+/* Future FreeRDP consumer must either run on the owner thread or copy the
+ * pixels under a separate publication lock before using them asynchronously. */
+const struct rdp_framebuffer *rdp_desktop_get_frame(void)
+{
+    return running ? &compositor.frame : NULL;
+}

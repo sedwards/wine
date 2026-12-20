@@ -47,15 +47,21 @@ static NTSTATUS rdpdrv_unix_probe(void *args)
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {
     rdpdrv_unix_probe,
+    rdp_desktop_start,
+    rdp_desktop_tick,
+    rdp_desktop_stop,
 };
 
 C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == rdpdrv_unix_func_count);
 
 #ifdef _WIN64
-/* The probe accepts no arguments or pointers, so the native ABI is sufficient. */
+/* All calls use pointer-free, fixed-width parameters or no parameters. */
 const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
 {
     rdpdrv_unix_probe,
+    rdp_desktop_start,
+    rdp_desktop_tick,
+    rdp_desktop_stop,
 };
 
 C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == rdpdrv_unix_func_count);

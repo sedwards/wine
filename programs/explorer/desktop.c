@@ -993,7 +993,7 @@ static BOOL get_no_tray_items_display(void)
     return FALSE;
 }
 
-static void load_graphics_driver( const WCHAR *driver, GUID *guid )
+static HMODULE load_graphics_driver( const WCHAR *driver, GUID *guid )
 {
     static const WCHAR device_keyW[] = L"System\\CurrentControlSet\\Control\\Video\\{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}\\0000";
 
@@ -1066,6 +1066,7 @@ static void load_graphics_driver( const WCHAR *driver, GUID *guid )
             RegSetValueExA( hkey, "DriverError", 0, REG_SZ, (BYTE *)error, strlen(error) + 1 );
         RegCloseKey( hkey );
     }
+    return module;
 }
 
 static const char *debugstr_devmodew( const DEVMODEW *devmode )
@@ -1193,6 +1194,53 @@ static void set_shell_window( HWND hwnd )
     SetShellWindow( hwnd );
 }
 
+/* RDP is optional; keep its owner lifecycle outside the driver loader lock. */
+static void (WINAPI *rdp_desktop_tick)(void);
+static void (WINAPI *rdp_desktop_stop)(void);
+static ATOM rdp_session_atom;
+static UINT_PTR rdp_timer;
+static const WCHAR rdp_session_prop[] = L"__wine_rdp_session";
+
+static void CALLBACK rdp_desktop_timer( HWND hwnd, UINT msg, UINT_PTR id, DWORD time )
+{
+    if (rdp_desktop_tick) rdp_desktop_tick();
+}
+
+static void stop_rdp_desktop( HWND hwnd )
+{
+    if (rdp_timer) KillTimer( hwnd, rdp_timer );
+    rdp_timer = 0;
+    if (rdp_session_atom)
+    {
+        RemovePropW( hwnd, rdp_session_prop );
+        GlobalDeleteAtom( rdp_session_atom );
+        rdp_session_atom = 0;
+    }
+    if (rdp_desktop_stop) rdp_desktop_stop();
+    rdp_desktop_tick = NULL;
+    rdp_desktop_stop = NULL;
+}
+
+static BOOL start_rdp_desktop( HMODULE module, HWND hwnd, UINT width, UINT height )
+{
+    BOOL (WINAPI *start)(HWND, UINT, UINT, WCHAR *);
+    WCHAR path[104]; /* fixed RDP IPC ABI */
+
+    start = (void *)GetProcAddress( module, "RdpDesktopStart" );
+    rdp_desktop_tick = (void *)GetProcAddress( module, "RdpDesktopTick" );
+    rdp_desktop_stop = (void *)GetProcAddress( module, "RdpDesktopStop" );
+    if (!start || !rdp_desktop_tick || !rdp_desktop_stop) return FALSE;
+    if (!start( hwnd, width, height, path )) return FALSE;
+    if (!(rdp_session_atom = GlobalAddAtomW( path )) ||
+        !SetPropW( hwnd, rdp_session_prop, ULongToHandle( rdp_session_atom )) ||
+        !(rdp_timer = SetTimer( hwnd, 0x524450, 50, rdp_desktop_timer )))
+    {
+        stop_rdp_desktop( hwnd );
+        return FALSE;
+    }
+    return TRUE;
+}
+
 /* main desktop management function */
 void manage_desktop( WCHAR *arg )
 {
@@ -1206,7 +1254,8 @@ void manage_desktop( WCHAR *arg )
     const WCHAR *name = NULL;
     BOOL enable_shell, enable_launchers, show_systray, no_tray_items;
     void (WINAPI *pShellDDEInit)( BOOL ) = NULL;
-    HMODULE shell32;
+    HMODULE shell32, graphics;
+    BOOL rdp;
     HANDLE thread;
     DWORD id;
     NTSTATUS status;
@@ -1246,7 +1295,14 @@ void manage_desktop( WCHAR *arg )
 
     UuidCreate( &guid );
     TRACE( "display guid %s\n", debugstr_guid(&guid) );
-    load_graphics_driver( driver, &guid );
+    graphics = load_graphics_driver( driver, &guid );
+    rdp = graphics && graphics == GetModuleHandleW( L"winerdp.drv" );
+    if ((driver && !wcsicmp( driver, L"rdp" ) && !rdp) ||
+        (rdp && (!name || !width || !height || !wcsicmp( name, L"root" ))))
+    {
+        ERR( "RDP requires a usable driver and a named virtual desktop with a valid size\n" );
+        ExitProcess( 1 );
+    }
 
     if (name && width && height)
     {
@@ -1259,7 +1315,7 @@ void manage_desktop( WCHAR *arg )
             ERR( "failed to create desktop %s error %ld\n", debugstr_w(name), GetLastError() );
             ExitProcess( 1 );
         }
-        SetThreadDesktop( desktop );
+        if (!SetThreadDesktop( desktop ) && rdp) ExitProcess( 1 );
     }
 
     /* the desktop process should always have an admin token */
@@ -1288,6 +1344,11 @@ void manage_desktop( WCHAR *arg )
         SystemParametersInfoW( SPI_SETDESKWALLPAPER, 0, NULL, FALSE );
         ClipCursor( NULL );
         initialize_display_settings( width, height );
+        if (rdp && !start_rdp_desktop( graphics, hwnd, width, height ))
+        {
+            ERR( "failed to start RDP desktop compositor\n" );
+            ExitProcess( 1 );
+        }
         initialize_appbar();
 
         initialize_systray( using_root, enable_shell, show_systray, no_tray_items );
@@ -1299,6 +1360,8 @@ void manage_desktop( WCHAR *arg )
             pShellDDEInit( TRUE );
         }
     }
+
+    if (rdp && !hwnd) ExitProcess( 1 );
 
     /* if we have a command line, execute it */
     if (cmdline)
@@ -1331,6 +1394,7 @@ void manage_desktop( WCHAR *arg )
         TRACE( "desktop message loop exiting for hwnd %p\n", hwnd );
     }
 
+    if (rdp) stop_rdp_desktop( hwnd );
     if (pShellDDEInit) pShellDDEInit( FALSE );
 
     ExitProcess( 0 );

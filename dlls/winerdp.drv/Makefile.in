@@ -6,9 +6,13 @@ UNIX_LIBS = -lwin32u $(FREERDP_LIBS) $(PTHREAD_LIBS)
 VER_FILEDESCRIPTION_STR = "Wine experimental RDP driver"
 
 SOURCES = \
+	compositor.c \
+	desktop.c \
 	display.c \
 	dllmain.c \
 	framebuffer.c \
+	ipc.c \
 	rdp_transport.c \
 	rdpdrv_main.c \
+	shared_surface.c \
 	window_surface.c
