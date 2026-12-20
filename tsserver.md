@@ -17,8 +17,9 @@ compatibility qualification. Redraw lag remains; no measured FPS or
 latency baseline has yet been collected. Wrong-password and wrong-user
 rejection, reconnect, sustained load and other platforms remain to be
 validated. Without explicit transport configuration only local
-composition is enabled. The next phase targets low-latency graphics
-and accelerated application presentation.
+composition is enabled. The next phase implements low-latency graphics and experimental
+accelerated application presentation. The changes below are source
+implementations awaiting build and runtime validation.
 
 The objective is to run a Wine Explorer virtual desktop without an X server,
 Wayland compositor, macOS WindowServer/Quartz graphics driver, Xvfb or xrdp.
@@ -136,7 +137,8 @@ bitmaps, and sends at most 128 tiles per iteration. A blocked peer drains
 its output buffer before new updates. Activation, refresh and reconnect
 force complete refreshes; intermediate frames may be skipped. The
 client must request the fixed desktop resolution, 32-bit color and
-fast-path output. No codecs, RDPGFX or dynamic virtual channels are used.
+fast-path output. Classic bitmap output remains the default. Optional
+RDPGFX uses drdynvc exclusively for graphics, with raw or AVC420 output.
 A duplicate socket descriptor permits shutdown to interrupt an active
 handshake/peer, and the owner checks a 30-second handshake deadline.
 
@@ -334,7 +336,9 @@ exports use fixed-width Unix-call parameters (native and WoW64), with
 a 64-bit integer encoding the synchronous background DIB pointer.
 Explorer publishes a global atom containing the private socket pathname
 on its desktop window, and invokes a compositor tick on its own thread
-every 50 ms. It removes the property and stops the owner on normal exit.
+on a performance-counter deadline (60 Hz target by default, configurable
+15–240 Hz). WM_TIMER remains a recovery path for nested message loops.
+It removes the property and stops the owner on normal exit.
 An explicit rdp selection that cannot load or start fails before launching
 the requested application. No listener is created in DllMain.
 
@@ -408,10 +412,9 @@ Standalone descriptor/mapping regression test (POSIX host):
 
 The previous PPM capture facility was useful for the pre-transport
 milestone. It is no longer needed for ordinary integration tests.
-Leave WINE_RDP_FRAME_DUMP unset and use the RDP client and numeric
-performance counters instead. Existing captures can contain sensitive
-application content; remove them when no longer needed. Retire the
-debug file writer in the first performance changeset. Retain the
+The PPM writer and WINE_RDP_FRAME_DUMP have been removed. Use the RDP
+client and numeric performance counters instead. Existing captures can
+contain sensitive application content; remove them when no longer needed. Retain the
 in-memory framebuffer, shared window surfaces and last-sent state
 needed for composition, damage detection and reconnect.
 
@@ -443,7 +446,7 @@ prefix and verify no X11/Wayland/Quartz driver is loaded for RDP desktops.
 Run existing user32/gdi32 tests and ordinary graphics-driver regressions
 with RDP disabled.
 
-## 9. Next changesets: performance and gaming
+## 9. Performance and gaming roadmap
 
 The existing software path is the correctness fallback. Work in
 reviewable changesets and do not equate a nominal timer frequency
@@ -551,8 +554,96 @@ Direct3D, and rendering offscreen alone cannot deliver frames over RDP.
 Do not claim support for a game/API until visible remote presentation
 and input are verified. Prioritize Linux x86-64 and the existing
 FreeRDP 3.33.1 environment; keep Linux ARM64/RISC-V and macOS portable
-through optional backends. No new GPU or codec features are implemented
-by this documentation update.
+through optional backends. The implementation status and test sequence
+for the current changesets follow.
+
+## 10. Performance and accelerated graphics implementation status
+
+Source changesets (not yet independently compiled or runtime-tested):
+
+- 031c227: remove disk captures, add numeric stats and requested FPS.
+- c7c4e59: frame-publication wake event, damage copies, fair tile continuation.
+- 95d4dc3: incremental scene composition; conservative old/new window bounds.
+- 7a8312c: deadline-driven owner loop with message timer recovery.
+- 6adf359: bounded bitmap batches with a time budget.
+- fe4e31c: optional RDPGFX negotiation, uncompressed and AVC420 surfaces.
+- 63ee374: fixed virtual display source and requested refresh metadata.
+- c2ec73e: opt-in surfaceless EGL/OpenGL framebuffer readback.
+- 2dec43d: opt-in pre-present Vulkan swapchain readback.
+- 682323e: optional API/configuration hardening and graphics frame stats.
+
+### Rebuild and test in order
+
+Regenerate configure with autoconf, reconfigure with the existing build
+options, and rebuild. The generated config.h template includes the
+optional graphics definition. RDPGFX requires matching FreeRDP 3.33+
+server, core and WinPR development libraries and a successful link probe.
+FreeRDP 2 and builds without the optional graphics API retain classic
+bitmaps. Enable Wine's EGL and Vulkan development dependencies for GPU
+tests; inspect configure output to confirm those features were built.
+
+Use the existing NLA credentials from section 6 and an isolated prefix.
+Restart Wine processes in that prefix after rebuilding.
+
+    unset WINE_RDP_GFX WINE_RDP_GPU WINE_RDP_FRAME_DUMP
+    export WINE_RDP_FPS=120
+    export WINE_RDP_STATS=1
+    env -u DISPLAY -u WAYLAND_DISPLAY ./wine explorer /desktop=rdptest,1024x768,rdp notepad.exe
+
+First repeat the interactive Notepad test. Test 60, 120 and 144 Hz and
+measure owner ticks, changed frames, composition and input queue latency,
+tile throughput, payload bandwidth and write blocking. Check display
+geometry, overlap, movement, minimize, resize and reconnect. The FPS
+setting accepts 15–240, defaults to 60, and is a target rather than a
+guarantee or a client-negotiated limit. Input is still drained on owner
+ticks; input/surface-triggered owner wakes remain future work.
+
+Next restart the desktop with one of:
+
+    export WINE_RDP_GFX=raw
+    export WINE_RDP_GFX=avc420
+    export WINE_RDP_GFX=hw
+    export WINE_RDP_BITRATE=10000000
+
+These are separate alternatives, not cumulative settings. Request GFX
+support on the RDP client. raw uses a top-down BGRX surface; avc420 requests
+FreeRDP's H.264 encoder; hw requests its hardware acceleration option
+(the library and installed encoder determine actual availability).
+The bitrate is a requested encoder setting in bits/s (1–100 million);
+no measured bitrate guarantee. If an encoder cannot initialize, the
+graphics surface can use raw output instead. Unsupported GFX negotiation
+before channel open falls back to classic; failures after opening can
+disconnect, so reconnect with WINE_RDP_GFX unset. Graphics frames are
+bounded to 16 MiB uncompressed and one outstanding acknowledgement.
+The current five-second ACK timeout deliberately fails closed instead
+of buffering stale frames. No AVC444, automatic bitrate tuning,
+clipboard, drive or audio redirection is implemented. Frame submission
+and ACK rates are not necessarily client display FPS.
+
+For headless GPU capability diagnostics (Linux):
+
+    python3 programs/termsrv/probe-gpu.py
+
+Then set WINE_RDP_GPU=1 before launching the desktop and application.
+First test a known windowed OpenGL sample, then a simple windowed
+Vulkan sample. The OpenGL path reuses the existing Wine EGL backend
+and reads its framebuffer into the ordinary GDI surface. Vulkan
+requires host headless WSI, transfer-source support, a single graphics
+queue family, a supported BGRA8 single-layer swapchain, and a simple
+single-swapchain present without pNext extensions. Both readback paths
+are synchronous correctness prototypes, not zero-copy acceleration.
+Unsupported Vulkan configurations retain ordinary presentation, which
+may not produce visible RDP content. Check the renderer is hardware,
+not llvmpipe/lavapipe. Test with Vulkan validation enabled.
+
+Remaining: build/runtime regression tests; exact per-surface dirty tiles;
+input/surface wakeups; adaptive multi-frame GFX pacing and bitrate;
+AVC444; asynchronous staging and reusable GPU transfer resources;
+explicit physical-device mapping and headless swapchain emulation;
+DMA-BUF/fence sharing and GPU composition; verified VA-API/NVENC/
+VideoToolbox encoding; DXVK/vkd3d game tests, pointer lock, relative
+input, audio and dynamic resolution. Do not treat any of these as
+implemented by the readback or encoder-request prototypes.
 
 ## References
 
