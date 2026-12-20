@@ -121,6 +121,8 @@ fail:
 static BOOL WINAPI init_driver(INIT_ONCE *once, void *param, void **context)
 {
     static WCHAR default_list[] = L"pulse,alsa,oss,coreaudio";
+    static WCHAR rdp_list[] = L"rdpaudio";
+    WCHAR native_audio[2];
     DriverFuncs driver;
     HKEY key;
     WCHAR reg_list[256], *p, *next, *driver_list = default_list;
@@ -140,6 +142,13 @@ static BOOL WINAPI init_driver(INIT_ONCE *once, void *param, void **context)
 
         RegCloseKey(key);
     }
+
+    /* The session launcher explicitly requests a private RDP endpoint.
+     * Do not select or fall back to local hardware in that session. An
+     * explicitly empty Audio registry value still disables audio above. */
+    if (GetEnvironmentVariableW(L"WINE_RDP_AUDIO_NATIVE", native_audio, ARRAY_SIZE(native_audio)) == 1
+            && native_audio[0] == '1')
+        driver_list = rdp_list;
 
     TRACE("Loading driver list %s\n", wine_dbgstr_w(driver_list));
     for(next = p = driver_list; next; p = next + 1){
@@ -179,7 +188,7 @@ static BOOL WINAPI init_driver(INIT_ONCE *once, void *param, void **context)
             else
                TRACE( "failed to load MIDI driver %s\n", wine_dbgstr_w(midi_drvname) );
         }
-        else midi_driver = drvs;
+        else if (wcscmp(drvs.module_name, L"winerdpaudio.drv")) midi_driver = drvs;
 
         load_devices_from_reg();
         load_driver_devices(eRender);
@@ -207,7 +216,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
             if (drvs.module_unixlib)
             {
                 wine_unix_call( process_detach, NULL );
-                if (midi_driver.module != drvs.module) MIDI_CALL( process_detach, NULL );
+                if (midi_driver.module_unixlib && midi_driver.module != drvs.module) MIDI_CALL( process_detach, NULL );
             }
             if (lpvReserved) break;
 
@@ -215,7 +224,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
             if (drvs.module_unixlib)
             {
                 __wine_unload_unix_lib( drvs.module );
-                if (midi_driver.module != drvs.module) __wine_unload_unix_lib( midi_driver.module );
+                if (midi_driver.module && midi_driver.module != drvs.module) __wine_unload_unix_lib( midi_driver.module );
             }
             MMDevEnum_Free();
             break;
@@ -418,6 +427,7 @@ DWORD WINAPI midMessage( UINT id, UINT msg, DWORD_PTR user, DWORD_PTR param1, DW
     params.err     = &err;
     params.notify  = &notify;
 
+    if (!midi_driver.module_unixlib) return msg == MIDM_GETNUMDEVS ? 0 : MMSYSERR_NOTSUPPORTED;
     do
     {
         MIDI_CALL( midi_in_message, &params );
@@ -443,6 +453,7 @@ DWORD WINAPI modMessage( UINT id, UINT msg, DWORD_PTR user, DWORD_PTR param1, DW
     params.err     = &err;
     params.notify  = &notify;
 
+    if (!midi_driver.module_unixlib) return msg == MODM_GETNUMDEVS ? 0 : MMSYSERR_NOTSUPPORTED;
     MIDI_CALL( midi_out_message, &params );
     if (!err && notify.send_notify) notify_client( &notify );
     return err;
@@ -461,6 +472,7 @@ DWORD WINAPI auxMessage( UINT id, UINT msg, DWORD_PTR user, DWORD_PTR param1, DW
     params.param_1 = param1;
     params.param_2 = param2;
     params.err     = &err;
+    if (!wcscmp(drvs.module_name, L"winerdpaudio.drv")) return msg == AUXDM_GETNUMDEVS ? 0 : MMSYSERR_NOTSUPPORTED;
     wine_unix_call( aux_message, &params );
     return err;
 }

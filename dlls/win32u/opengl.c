@@ -1215,7 +1215,7 @@ static void framebuffer_surface_readback( struct opengl_drawable *drawable, BOOL
         surface->readback_bits = bits;
         surface->readback_size = bytes;
         framebuffer_readback_reset( surface );
-        TRACE( "headless OpenGL readback %ldx%ld\n", size.cx, size.cy );
+        TRACE( "headless OpenGL readback %dx%d\n", size.cx, size.cy );
     }
     if (drawable->draw_fbo != drawable->read_fbo)
     {

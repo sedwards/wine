@@ -1,0 +1,5 @@
+UNIXLIB = winerdpaudio.so
+UNIX_LIBS = $(PTHREAD_LIBS)
+
+SOURCES = \
+	audio.c
