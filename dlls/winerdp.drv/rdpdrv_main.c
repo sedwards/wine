@@ -18,19 +18,62 @@
 
 #include "config.h"
 
+#include <stdlib.h>
+#include <string.h>
 #include "ntstatus.h"
 #include "unixlib.h"
 #include "rdpdrv.h"
 #include "rdp_transport.h"
 #include "wine/debug.h"
+#include "wine/opengl_driver.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(rdpdrv);
+
+static BOOL gpu_requested(void)
+{
+    const char *value = getenv("WINE_RDP_GPU");
+    return value && !strcmp(value, "1");
+}
+
+static void rdp_client_destroy(struct client_surface *surface) {}
+static void rdp_client_detach(struct client_surface *surface) {}
+static void rdp_client_update(struct client_surface *surface) {}
+static void rdp_client_present(struct client_surface *surface, HDC hdc) {}
+
+static const struct client_surface_funcs rdp_client_funcs =
+{
+    .size = sizeof(struct client_surface),
+    .destroy = rdp_client_destroy,
+    .detach = rdp_client_detach,
+    .update = rdp_client_update,
+    .present = rdp_client_present,
+};
+
+static struct client_surface *rdp_create_client_surface(HWND hwnd, int format, BOOL raw)
+{
+    struct client_surface *surface = client_surface_create(&rdp_client_funcs, hwnd, format, raw);
+
+    if (surface) surface->readback = gpu_requested();
+    return surface;
+}
+
+static UINT rdp_opengl_init(UINT version, const struct opengl_funcs *funcs,
+                            const struct opengl_driver_funcs **driver)
+{
+    if (!gpu_requested() || !funcs->egl_handle || !*driver) return STATUS_NOT_IMPLEMENTED;
+    if (version != WINE_OPENGL_DRIVER_VERSION) return STATUS_REVISION_MISMATCH;
+    /* Keep the EGL surfaceless backend that win32u has already loaded. */
+    TRACE("RDP experimental surfaceless EGL enabled\n");
+    return STATUS_SUCCESS;
+}
 
 static const struct user_driver_funcs rdpdrv_funcs =
 {
     .pCreateDesktop = rdp_create_desktop,
     .pUpdateDisplayDevices = rdp_update_display_devices,
     .pCreateWindowSurface = rdp_create_window_surface,
+    .pCreateClientSurface = rdp_create_client_surface,
+    .pOpenGLInit = rdp_opengl_init,
     .pWindowPosChanged = rdp_window_pos_changed,
     .pDestroyWindow = rdp_destroy_window,
 };

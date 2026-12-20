@@ -670,6 +670,8 @@ struct framebuffer_surface
     LONG                    gamma_serial;   /* serial of the last gamma ramp update */
     GLuint                  program;        /* shader program for gamma or multisampled blits */
     D3DKMT_HANDLE           swapchain;      /* target swapchain for cross-process rendering */
+    void                   *readback_bits;
+    size_t                  readback_size;
 };
 
 static const struct opengl_drawable_funcs framebuffer_surface_funcs;
@@ -955,6 +957,7 @@ static void framebuffer_surface_destroy( struct opengl_drawable *drawable )
     }
     if (surface->swapchain) d3dkmt_swapchain_destroy_remote( surface->swapchain );
     if (surface->target) opengl_drawable_release( surface->target );
+    free( surface->readback_bits );
 }
 
 static NTSTATUS framebuffer_swapchain_acquire_image( struct opengl_drawable *drawable, UINT *index )
@@ -1100,6 +1103,50 @@ static void blit_framebuffer_surface( struct opengl_drawable *drawable )
     }
 }
 
+/* Reuse Wine's surfaceless EGL FBOs. This deliberately synchronous
+ * readback is a correctness prototype, not the final low-latency path.
+ * Work in Wine's internal context, never change application GL state. */
+static void framebuffer_surface_readback( struct opengl_drawable *drawable )
+{
+    struct framebuffer_surface *surface = framebuffer_from_opengl_drawable( drawable );
+    struct client_surface *client = drawable->client;
+    SIZE size = drawable->virtual_size;
+    size_t bytes;
+    void *bits;
+
+    if (!client || !client->readback || !surface->root_context || !drawable->read_fbo ||
+        size.cx <= 0 || size.cy <= 0 || size.cx > 8192 || size.cy > 8192 ||
+        size.cy > 64u * 1024 * 1024 / 4 / size.cx) return;
+    bytes = (size_t)size.cx * size.cy * 4;
+    if (bytes != surface->readback_size)
+    {
+        if (!(bits = realloc( surface->readback_bits, bytes ))) return;
+        surface->readback_bits = bits;
+        surface->readback_size = bytes;
+        TRACE( "headless OpenGL readback %ldx%ld\n", size.cx, size.cy );
+    }
+    if (!make_thread_context_current( surface->root_context, NULL )) return;
+    if (drawable->draw_fbo != drawable->read_fbo)
+    {
+        funcs->p_glBindFramebuffer( GL_READ_FRAMEBUFFER, drawable->draw_fbo );
+        funcs->p_glReadBuffer( GL_COLOR_ATTACHMENT0 );
+        funcs->p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, drawable->read_fbo );
+        funcs->p_glDrawBuffer( GL_COLOR_ATTACHMENT0 );
+        funcs->p_glBlitFramebuffer( 0, 0, size.cx, size.cy, 0, 0, size.cx, size.cy,
+                                    GL_COLOR_BUFFER_BIT, GL_NEAREST );
+    }
+    funcs->p_glBindFramebuffer( GL_READ_FRAMEBUFFER, drawable->read_fbo );
+    funcs->p_glReadBuffer( GL_COLOR_ATTACHMENT0 );
+    funcs->p_glBindBuffer( GL_PIXEL_PACK_BUFFER, 0 );
+    funcs->p_glPixelStorei( GL_PACK_ALIGNMENT, 4 );
+    funcs->p_glPixelStorei( GL_PACK_ROW_LENGTH, 0 );
+    funcs->p_glPixelStorei( GL_PACK_SKIP_ROWS, 0 );
+    funcs->p_glPixelStorei( GL_PACK_SKIP_PIXELS, 0 );
+    funcs->p_glReadPixels( 0, 0, size.cx, size.cy, GL_BGRA, GL_UNSIGNED_BYTE, surface->readback_bits );
+    if (funcs->p_glGetError() == GL_NO_ERROR)
+        client_surface_readback( client, surface->readback_bits, size.cx, size.cy, TRUE );
+}
+
 static void framebuffer_surface_flush( struct opengl_drawable *drawable, UINT flags )
 {
     struct framebuffer_surface *surface = framebuffer_from_opengl_drawable( drawable );
@@ -1168,6 +1215,7 @@ static void framebuffer_surface_flush( struct opengl_drawable *drawable, UINT fl
             if (!surface->swapchain) opengl_drawable_swap( surface->target );
         }
     }
+    else if (flags & GL_FLUSH_PRESENT) framebuffer_surface_readback( drawable );
 
     make_client_context_current();
 }
@@ -1222,6 +1270,7 @@ static BOOL framebuffer_surface_swap( struct opengl_drawable *drawable )
         blit_framebuffer_surface( drawable );
         if (!surface->swapchain) opengl_drawable_swap( surface->target );
     }
+    else framebuffer_surface_readback( drawable );
 
     make_client_context_current();
 
