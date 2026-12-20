@@ -5033,6 +5033,24 @@ static void load_sources( struct makefile *make )
         }
     }
 
+    /* The native RV64 software-rendered test environment lacks the GPU
+     * features required by these suites. Keep the runtime DLLs enabled.
+     * Set RV64_GRAPHICS_TESTS=1 when generating dependencies to opt in. */
+    if (make->testdll && !strcmp( archs.str[0], "riscv64" ))
+    {
+        const char *enable = getenv( "RV64_GRAPHICS_TESTS" );
+        const char *dll = make->testdll;
+
+        if ((!enable || strcmp( enable, "1" )) &&
+            (!strncmp( dll, "d3d", 3 ) || !strncmp( dll, "d2d", 3 ) ||
+             !strncmp( dll, "ddraw", 5 ) || !strcmp( dll, "dxgi.dll" ) ||
+             !strcmp( dll, "dxcore.dll" ) || !strcmp( dll, "dxva2.dll" ) ||
+             !strcmp( dll, "dcomp.dll" ) || !strcmp( dll, "opengl32.dll" ) ||
+             !strcmp( dll, "vulkan-1.dll" ) || !strcmp( dll, "winevulkan.dll" ) ||
+             !strcmp( dll, "wined3d.dll" )))
+            make->disabled[0] = true;
+    }
+
     if (make->obj_dir && strarray_exists( disabled_dirs, make->obj_dir )) make->disabled[0] = true;
     if (make->disabled[0]) for (arch = 1; arch < archs.count; arch++) make->disabled[arch] = true;
 
