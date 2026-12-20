@@ -1212,6 +1212,8 @@ static BOOL (WINAPI *rdp_desktop_background)(const void *, UINT, UINT);
 static UINT rdp_width, rdp_height;
 static ATOM rdp_session_atom;
 static UINT_PTR rdp_timer;
+static LONGLONG rdp_frequency, rdp_interval, rdp_deadline;
+static BOOL rdp_in_tick;
 static const WCHAR rdp_session_prop[] = L"__wine_rdp_session";
 
 /* Render only Explorer's background into a DIB, not the screen DC:
@@ -1251,6 +1253,7 @@ static void update_rdp_background(void)
 static UINT rdp_timer_period(void)
 {
     WCHAR value[16];
+    LARGE_INTEGER frequency, now;
     DWORD len = GetEnvironmentVariableW( L"WINE_RDP_FPS", value, ARRAY_SIZE(value) );
     UINT fps = 60, i, parsed = 0;
 
@@ -1262,14 +1265,61 @@ static UINT rdp_timer_period(void)
         else WARN( "invalid WINE_RDP_FPS, using 60\n" );
     }
     else if (len) WARN( "invalid WINE_RDP_FPS, using 60\n" );
-    TRACE( "RDP requested %u fps, WM_TIMER period %u ms\n", fps, max(USER_TIMER_MINIMUM, (1000 + fps - 1) / fps) );
+    if (QueryPerformanceFrequency( &frequency ) && frequency.QuadPart >= fps &&
+        QueryPerformanceCounter( &now ))
+    {
+        rdp_frequency = frequency.QuadPart;
+        rdp_interval = (rdp_frequency + fps - 1) / fps;
+        rdp_deadline = now.QuadPart;
+    }
+    TRACE( "RDP requested %u fps, WM_TIMER recovery period %u ms\n", fps, max(USER_TIMER_MINIMUM, (1000 + fps - 1) / fps) );
     return max(USER_TIMER_MINIMUM, (1000 + fps - 1) / fps);
 }
 
 static void CALLBACK rdp_desktop_timer( HWND hwnd, UINT msg, UINT_PTR id, DWORD time )
 {
+    LARGE_INTEGER now;
+
+    if (!rdp_desktop_tick || rdp_in_tick) return;
+    if (rdp_frequency && QueryPerformanceCounter( &now ))
+    {
+        if (now.QuadPart < rdp_deadline) return;
+        /* Drop missed deadlines rather than running a backlog of frames. */
+        rdp_deadline = now.QuadPart + rdp_interval;
+    }
+    rdp_in_tick = TRUE;
     update_rdp_background();
     if (rdp_desktop_tick) rdp_desktop_tick();
+    rdp_in_tick = FALSE;
+}
+
+/* The normal message loop is not limited by USER_TIMER_MINIMUM. Keep
+ * WM_TIMER as a recovery mechanism inside modal/nested message loops. */
+static void rdp_message_loop( HWND hwnd )
+{
+    LARGE_INTEGER now;
+    DWORD timeout, result;
+    unsigned int i;
+    MSG msg;
+
+    for (;;)
+    {
+        rdp_desktop_timer( hwnd, WM_TIMER, rdp_timer, 0 );
+        for (i = 0; i < 64 && PeekMessageW( &msg, 0, 0, 0, PM_REMOVE ); ++i)
+        {
+            if (msg.message == WM_QUIT) return;
+            DispatchMessageW( &msg );
+        }
+        if (!rdp_frequency || !QueryPerformanceCounter( &now )) timeout = 10;
+        else if (now.QuadPart >= rdp_deadline) timeout = 0;
+        else timeout = (DWORD)(((rdp_deadline - now.QuadPart) * 1000 + rdp_frequency - 1) / rdp_frequency);
+        result = MsgWaitForMultipleObjectsEx( 0, NULL, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE );
+        if (result == WAIT_FAILED)
+        {
+            ERR( "RDP message wait failed, error %lu\n", GetLastError() );
+            return;
+        }
+    }
 }
 
 static void stop_rdp_desktop( HWND hwnd )
@@ -1279,6 +1329,7 @@ static void stop_rdp_desktop( HWND hwnd )
     rdp_desktop_background = NULL;
     rdp_desktop_control = NULL;
     rdp_timer = 0;
+    rdp_frequency = rdp_interval = rdp_deadline = 0;
     if (rdp_session_atom)
     {
         RemovePropW( hwnd, rdp_session_prop );
@@ -1514,7 +1565,8 @@ void manage_desktop( WCHAR *arg )
     if (hwnd)
     {
         TRACE( "desktop message loop starting on hwnd %p\n", hwnd );
-        while (GetMessageW( &msg, 0, 0, 0 )) DispatchMessageW( &msg );
+        if (rdp) rdp_message_loop( hwnd );
+        else while (GetMessageW( &msg, 0, 0, 0 )) DispatchMessageW( &msg );
         TRACE( "desktop message loop exiting for hwnd %p\n", hwnd );
     }
 
