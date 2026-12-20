@@ -157,6 +157,14 @@ struct swapchain
     VkExtent2D extents;
     BOOL readback;
     VkExtent2D readback_extent;
+    pthread_mutex_t capture_mutex;
+    VkBuffer capture_buffer;
+    VkDeviceMemory capture_memory;
+    VkCommandPool capture_pool;
+    VkCommandBuffer capture_command;
+    VkFence capture_fence;
+    void *capture_bits;
+    BOOL capture_unsafe;
 };
 
 static struct swapchain *swapchain_from_handle( VkSwapchainKHR handle )
@@ -1968,12 +1976,13 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
         (capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
     {
         create_info_host.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-        swapchain->readback = TRUE;
+        swapchain->readback = !pthread_mutex_init( &swapchain->capture_mutex, NULL );
         swapchain->readback_extent = create_info_host.imageExtent;
     }
 
     if ((res = device->p_vkCreateSwapchainKHR( device->host.device, &create_info_host, NULL, &host_swapchain )))
     {
+        if (swapchain->readback) pthread_mutex_destroy( &swapchain->capture_mutex );
         free( swapchain );
         return res;
     }
@@ -1987,6 +1996,24 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
     return VK_SUCCESS;
 }
 
+static void destroy_capture_resources( struct vulkan_device *device, struct swapchain *swapchain )
+{
+    VkDevice host = device->host.device;
+
+    if (swapchain->capture_unsafe) return;
+    if (swapchain->capture_bits) device->p_vkUnmapMemory( host, swapchain->capture_memory );
+    if (swapchain->capture_fence) device->p_vkDestroyFence( host, swapchain->capture_fence, NULL );
+    if (swapchain->capture_pool) device->p_vkDestroyCommandPool( host, swapchain->capture_pool, NULL );
+    if (swapchain->capture_buffer) device->p_vkDestroyBuffer( host, swapchain->capture_buffer, NULL );
+    if (swapchain->capture_memory) device->p_vkFreeMemory( host, swapchain->capture_memory, NULL );
+    swapchain->capture_bits = NULL;
+    swapchain->capture_fence = VK_NULL_HANDLE;
+    swapchain->capture_pool = VK_NULL_HANDLE;
+    swapchain->capture_command = VK_NULL_HANDLE;
+    swapchain->capture_buffer = VK_NULL_HANDLE;
+    swapchain->capture_memory = VK_NULL_HANDLE;
+}
+
 static void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR client_swapchain,
                                           const VkAllocationCallbacks *allocator )
 {
@@ -1997,6 +2024,11 @@ static void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR
     if (allocator) FIXME( "Support for allocation callbacks not implemented yet\n" );
     if (!swapchain) return;
 
+    if (swapchain->readback)
+    {
+        destroy_capture_resources( device, swapchain );
+        pthread_mutex_destroy( &swapchain->capture_mutex );
+    }
     device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
     instance->p_remove_object( instance, &swapchain->obj.obj );
 
@@ -2113,16 +2145,32 @@ static VkResult capture_swapchain_frame( struct vulkan_queue *queue, struct swap
     for (i = 0; i < device->queue_count; ++i)
         if (device->queues[i].info.queueFamilyIndex != queue->info.queueFamilyIndex) return VK_SUCCESS;
 
+    pthread_mutex_lock( &swapchain->capture_mutex );
+    if (swapchain->capture_unsafe)
+    {
+        pthread_mutex_unlock( &swapchain->capture_mutex );
+        return VK_ERROR_DEVICE_LOST;
+    }
+    if (swapchain->capture_pool)
+    {
+        buffer = swapchain->capture_buffer;
+        memory = swapchain->capture_memory;
+        pool = swapchain->capture_pool;
+        command = swapchain->capture_command;
+        fence = swapchain->capture_fence;
+        bits = swapchain->capture_bits;
+        if (device->p_vkResetCommandPool( host, pool, 0 ) ||
+            device->p_vkResetFences( host, 1, &fence )) goto done;
+        goto record;
+    }
+
     instance->p_vkGetPhysicalDeviceQueueFamilyProperties( physical->host.physical_device, &family_count, NULL );
     if (!family_count || family_count > 1024 || queue->info.queueFamilyIndex >= family_count ||
-        !(families = calloc( family_count, sizeof(*families) ))) return VK_SUCCESS;
+        !(families = calloc( family_count, sizeof(*families) ))) goto done;
     instance->p_vkGetPhysicalDeviceQueueFamilyProperties( physical->host.physical_device, &family_count, families );
     if (queue->info.queueFamilyIndex >= family_count ||
         !(families[queue->info.queueFamilyIndex].queueFlags & VK_QUEUE_GRAPHICS_BIT))
         goto done;
-    if (device->p_vkGetSwapchainImagesKHR( host, swapchain->obj.host.swapchain, &count, images ) ||
-        present_info->pImageIndices[0] >= count) goto done;
-
     buffer_info.size = (VkDeviceSize)extent.width * extent.height * 4;
     if (device->p_vkCreateBuffer( host, &buffer_info, NULL, &buffer )) goto done;
     device->p_vkGetBufferMemoryRequirements( host, buffer, &requirements );
@@ -2143,8 +2191,11 @@ static VkResult capture_swapchain_frame( struct vulkan_queue *queue, struct swap
     if (device->p_vkCreateCommandPool( host, &pool_info, NULL, &pool )) goto done;
     command_info.commandPool = pool;
     if (device->p_vkAllocateCommandBuffers( host, &command_info, &command ) ||
-        device->p_vkCreateFence( host, &fence_info, NULL, &fence ) ||
-        device->p_vkBeginCommandBuffer( command, &begin )) goto done;
+        device->p_vkCreateFence( host, &fence_info, NULL, &fence )) goto done;
+
+record:
+    if (device->p_vkGetSwapchainImagesKHR( host, swapchain->obj.host.swapchain, &count, images ) ||
+        present_info->pImageIndices[0] >= count || device->p_vkBeginCommandBuffer( command, &begin )) goto done;
 
     image_barrier.image = images[present_info->pImageIndices[0]];
     image_barrier.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
@@ -2183,7 +2234,18 @@ static VkResult capture_swapchain_frame( struct vulkan_queue *queue, struct swap
     present_info->pWaitSemaphores = NULL;
     res = device->p_vkWaitForFences( host, 1, &fence, VK_TRUE, UINT64_MAX );
     if (!res)
+    {
         client_surface_readback( swapchain->surface->client, bits, extent.width, extent.height, FALSE );
+        swapchain->capture_buffer = buffer;
+        swapchain->capture_memory = memory;
+        swapchain->capture_pool = pool;
+        swapchain->capture_command = command;
+        swapchain->capture_fence = fence;
+        swapchain->capture_bits = bits;
+        free( families );
+        pthread_mutex_unlock( &swapchain->capture_mutex );
+        return res;
+    }
     else if (res != VK_ERROR_DEVICE_LOST)
     {
         VkResult idle = device->p_vkQueueWaitIdle( queue->host.queue );
@@ -2192,18 +2254,23 @@ static VkResult capture_swapchain_frame( struct vulkan_queue *queue, struct swap
         if (idle && idle != VK_ERROR_DEVICE_LOST)
         {
             WARN( "Unable to establish capture completion, retaining staging resources.\n" );
+            swapchain->capture_unsafe = TRUE;
             free( families );
+            pthread_mutex_unlock( &swapchain->capture_mutex );
             return res;
         }
     }
 
 done:
-    if (bits) device->p_vkUnmapMemory( host, memory );
-    if (fence) device->p_vkDestroyFence( host, fence, NULL );
-    if (pool) device->p_vkDestroyCommandPool( host, pool, NULL );
-    if (buffer) device->p_vkDestroyBuffer( host, buffer, NULL );
-    if (memory) device->p_vkFreeMemory( host, memory, NULL );
+    swapchain->capture_buffer = buffer;
+    swapchain->capture_memory = memory;
+    swapchain->capture_pool = pool;
+    swapchain->capture_command = command;
+    swapchain->capture_fence = fence;
+    swapchain->capture_bits = bits;
+    destroy_capture_resources( device, swapchain );
     free( families );
+    pthread_mutex_unlock( &swapchain->capture_mutex );
     return res;
 }
 
