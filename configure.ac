@@ -1616,8 +1616,8 @@ then
 #include <freerdp/server/rdpgfx.h>
 #include <freerdp/codec/h264.h>
 #include <winpr/wtsapi.h>
-#if FREERDP_VERSION_MAJOR != 3 || FREERDP_VERSION_MINOR < 11
-#error RDPGFX requires FreeRDP 3.11 or newer
+#if FREERDP_VERSION_MAJOR != 3 || FREERDP_VERSION_MINOR < 33
+#error RDPGFX requires FreeRDP 3.33 or newer
 #endif
 ]], [[
              RdpgfxServerContext *gfx = rdpgfx_server_context_new(0);
@@ -1626,7 +1626,7 @@ then
              WTSVirtualChannelManagerCheckFileDescriptor(0);
              if (gfx)
              {
-                 rdpgfx_server_set_own_thread(gfx, FALSE);
+                 gfx->Initialize(gfx, TRUE);
                  rdpgfx_server_get_event_handle(gfx);
                  rdpgfx_server_handle_messages(gfx);
                  rdpgfx_server_context_free(gfx);

@@ -2104,17 +2104,21 @@ static VkResult capture_swapchain_frame( struct vulkan_queue *queue, struct swap
     uint32_t count = ARRAY_SIZE(images), family_count = 0, i;
     VkResult res = VK_SUCCESS, submit_result;
 
-    if (!swapchain->readback || present_info->swapchainCount != 1 ||
+    if (!swapchain->readback || present_info->pNext || present_info->swapchainCount != 1 ||
         present_info->waitSemaphoreCount > ARRAY_SIZE(stages) || queue->info.flags ||
         !extent.width || !extent.height || extent.width > 8192 || extent.height > 8192 ||
         extent.height > 64u * 1024 * 1024 / 4 / extent.width) return VK_SUCCESS;
+
+    /* Do not assume queue-family ownership transfers in the prototype. */
+    for (i = 0; i < device->queue_count; ++i)
+        if (device->queues[i].info.queueFamilyIndex != queue->info.queueFamilyIndex) return VK_SUCCESS;
 
     instance->p_vkGetPhysicalDeviceQueueFamilyProperties( physical->host.physical_device, &family_count, NULL );
     if (!family_count || family_count > 1024 || queue->info.queueFamilyIndex >= family_count ||
         !(families = calloc( family_count, sizeof(*families) ))) return VK_SUCCESS;
     instance->p_vkGetPhysicalDeviceQueueFamilyProperties( physical->host.physical_device, &family_count, families );
     if (queue->info.queueFamilyIndex >= family_count ||
-        !(families[queue->info.queueFamilyIndex].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT)))
+        !(families[queue->info.queueFamilyIndex].queueFlags & VK_QUEUE_GRAPHICS_BIT))
         goto done;
     if (device->p_vkGetSwapchainImagesKHR( host, swapchain->obj.host.swapchain, &count, images ) ||
         present_info->pImageIndices[0] >= count) goto done;
@@ -2180,6 +2184,18 @@ static VkResult capture_swapchain_frame( struct vulkan_queue *queue, struct swap
     res = device->p_vkWaitForFences( host, 1, &fence, VK_TRUE, UINT64_MAX );
     if (!res)
         client_surface_readback( swapchain->surface->client, bits, extent.width, extent.height, FALSE );
+    else if (res != VK_ERROR_DEVICE_LOST)
+    {
+        VkResult idle = device->p_vkQueueWaitIdle( queue->host.queue );
+        /* If completion cannot be established, leave these resources to
+         * device destruction instead of freeing potentially live memory. */
+        if (idle && idle != VK_ERROR_DEVICE_LOST)
+        {
+            WARN( "Unable to establish capture completion, retaining staging resources.\n" );
+            free( families );
+            return res;
+        }
+    }
 
 done:
     if (bits) device->p_vkUnmapMemory( host, memory );

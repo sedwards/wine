@@ -103,6 +103,7 @@ struct peer_context
     unsigned int next_tile;
     unsigned int refresh_tiles;
     uint64_t stats_since, stats_tiles, stats_bytes, stats_blocked;
+    uint64_t stats_frames, stats_acks, stats_encode_ns, stats_encode_count;
 #ifdef HAVE_FREERDP_GFX
     HANDLE vcm;
     RdpgfxServerContext *gfx;
@@ -131,11 +132,15 @@ static void report_transport_stats(struct peer_context *ctx)
     if (!ctx->stats_since || now < ctx->stats_since) { ctx->stats_since = now; return; }
     if (now - ctx->stats_since < 1000000000) return;
     seconds = (now - ctx->stats_since) / 1e9;
-    fprintf(stderr, "winerdp: transport stats tiles/s %.1f payload_mbps %.3f blocked_iterations %llu\n",
+    fprintf(stderr, "winerdp: transport stats tiles/s %.1f payload_mbps %.3f blocked_iterations %llu "
+            "gfx_frames/s %.1f gfx_acks/s %.1f encode_ms %.3f\n",
             ctx->stats_tiles / seconds, ctx->stats_bytes * 8 / (seconds * 1e6),
-            (unsigned long long)ctx->stats_blocked);
+            (unsigned long long)ctx->stats_blocked, ctx->stats_frames / seconds,
+            ctx->stats_acks / seconds, ctx->stats_encode_count ?
+            ctx->stats_encode_ns / (ctx->stats_encode_count * 1e6) : 0.0);
     ctx->stats_since = now;
     ctx->stats_tiles = ctx->stats_bytes = ctx->stats_blocked = 0;
+    ctx->stats_frames = ctx->stats_acks = ctx->stats_encode_ns = ctx->stats_encode_count = 0;
 }
 
 int rdp_transport_probe(void)
@@ -420,7 +425,10 @@ static UINT gfx_ack(RdpgfxServerContext *gfx, const RDPGFX_FRAME_ACKNOWLEDGE_PDU
     struct peer_context *ctx = gfx->custom;
 
     if (ctx->gfx_inflight && ack->frameId == ctx->gfx_frame)
+    {
         ctx->gfx_inflight = 0;
+        ++ctx->stats_acks;
+    }
     /* Keep a single outstanding frame. If a client suspends ACKs,
      * the timeout disconnects rather than accumulating stale frames. */
     return CHANNEL_RC_OK;
@@ -597,6 +605,8 @@ static BOOL gfx_send(freerdp_peer *peer, struct rdp_framebuffer *snapshot)
     cmd.data = snapshot->pixels;
     if (ctx->encoder)
     {
+        uint64_t encode_start = monotonic_ns();
+
         /* Reset on a requested refresh to regenerate a decoder entry
          * point; never reuse encoded data after a failed submission. */
         if (ctx->refresh && ctx->gfx_have_frame &&
@@ -604,6 +614,8 @@ static BOOL gfx_send(freerdp_peer *peer, struct rdp_framebuffer *snapshot)
         encoded = avc420_compress(ctx->encoder, snapshot->pixels, PIXEL_FORMAT_BGRX32,
                                  snapshot->stride, snapshot->width, snapshot->height, &rect,
                                  &avc.data, &avc.length, &avc.meta);
+        ctx->stats_encode_ns += monotonic_ns() - encode_start;
+        ++ctx->stats_encode_count;
         if (encoded <= 0)
         {
             free_h264_metablock(&avc.meta);
@@ -619,6 +631,7 @@ static BOOL gfx_send(freerdp_peer *peer, struct rdp_framebuffer *snapshot)
     rc = ctx->gfx->SurfaceFrameCommand(ctx->gfx, &cmd, &start, &end);
     free_h264_metablock(&avc.meta);
     if (rc) return FALSE;
+    ++ctx->stats_frames;
     ctx->stats_bytes += ctx->encoder ? avc.length : snapshot->size;
     if (!ctx->gfx_have_frame)
         fprintf(stderr, "winerdp: first RDPGFX frame submitted (hardware encoder %u)\n",
@@ -645,7 +658,7 @@ static BOOL setup_peer(freerdp_peer *peer, struct rdp_transport *t)
         ctx->vcm = WTSOpenServerA((LPSTR)peer->context);
         if (ctx->vcm && ctx->vcm != INVALID_HANDLE_VALUE &&
             (ctx->gfx = rdpgfx_server_context_new(ctx->vcm)) &&
-            rdpgfx_server_set_own_thread(ctx->gfx, FALSE))
+            ctx->gfx->Initialize(ctx->gfx, TRUE))
         {
             ctx->gfx->rdpcontext = peer->context;
             ctx->gfx->custom = ctx;
@@ -897,7 +910,7 @@ static void serve_peer(struct rdp_transport *t, int fd)
         network_count = count;
         handles[count++] = t->frame_event;
 #ifdef HAVE_FREERDP_GFX
-        if (ctx->gfx && !ctx->gfx_disabled)
+        if (ctx->active && ctx->gfx && !ctx->gfx_disabled)
         {
             if ((event = WTSVirtualChannelManagerGetEventHandle(ctx->vcm))) handles[count++] = event;
             if ((event = rdpgfx_server_get_event_handle(ctx->gfx))) handles[count++] = event;
@@ -925,8 +938,17 @@ static void serve_peer(struct rdp_transport *t, int fd)
             if (!gfx_send(peer, &snapshot)) { fprintf(stderr, "winerdp: RDPGFX frame failed or ACK timed out\n"); break; }
         }
         else
-#endif
+        {
+            if (ctx->gfx_disabled && ctx->gfx)
+            {
+                gfx_destroy(ctx);
+                peer->ReceiveChannelData = NULL;
+            }
+            if (!send_tiles(peer, &snapshot, &sent)) break;
+        }
+#else
         if (!send_tiles(peer, &snapshot, &sent)) break;
+#endif
         if (t->stats_enabled) report_transport_stats((struct peer_context *)peer->context);
     }
 

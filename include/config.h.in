@@ -63,6 +63,9 @@
 /* Define to 1 if you have the FFmpeg libraries. */
 #undef HAVE_FFMPEG
 
+/* Define if FreeRDP graphics pipeline APIs are available */
+#undef HAVE_FREERDP_GFX
+
 /* Define to 1 if you have the 'fstatfs' function. */
 #undef HAVE_FSTATFS
 
