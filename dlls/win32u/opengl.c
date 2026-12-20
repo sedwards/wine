@@ -672,6 +672,10 @@ struct framebuffer_surface
     D3DKMT_HANDLE           swapchain;      /* target swapchain for cross-process rendering */
     void                   *readback_bits;
     size_t                  readback_size;
+    GLuint                  readback_pbo[2];
+    GLsync                  readback_fence[2];
+    unsigned int            readback_head, readback_count;
+    BOOL                    readback_valid, readback_async_failed;
 };
 
 static const struct opengl_drawable_funcs framebuffer_surface_funcs;
@@ -923,6 +927,23 @@ static void destroy_framebuffer( struct opengl_drawable *drawable, GLuint fbo )
     TRACE( "drawable %p destroyed framebuffer %u\n", drawable, fbo );
 }
 
+/* Called only with the surface's internal GL context current. GL object
+ * deletion is deferred by the driver while commands still reference it. */
+static void framebuffer_readback_reset( struct framebuffer_surface *surface )
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(surface->readback_pbo); ++i)
+    {
+        if (surface->readback_fence[i]) funcs->p_glDeleteSync( surface->readback_fence[i] );
+        if (surface->readback_pbo[i]) funcs->p_glDeleteBuffers( 1, &surface->readback_pbo[i] );
+        surface->readback_fence[i] = NULL;
+        surface->readback_pbo[i] = 0;
+    }
+    surface->readback_head = surface->readback_count = 0;
+    surface->readback_valid = FALSE;
+}
+
 static void framebuffer_surface_reset( struct opengl_drawable *drawable )
 {
     struct framebuffer_surface *surface = framebuffer_from_opengl_drawable( drawable );
@@ -933,6 +954,7 @@ static void framebuffer_surface_reset( struct opengl_drawable *drawable )
         destroy_framebuffer( drawable, drawable->draw_fbo );
     destroy_framebuffer( drawable, drawable->read_fbo );
     drawable->draw_fbo = drawable->read_fbo = 0;
+    framebuffer_readback_reset( surface );
 
     if (surface->program)
     {
@@ -1103,29 +1125,95 @@ static void blit_framebuffer_surface( struct opengl_drawable *drawable )
     }
 }
 
-/* Reuse Wine's surfaceless EGL FBOs. This deliberately synchronous
- * readback is a correctness prototype, not the final low-latency path.
- * Work in Wine's internal context, never change application GL state. */
-static void framebuffer_surface_readback( struct opengl_drawable *drawable )
+/* Optional two-buffer pipeline. Never wait for an unsignalled transfer;
+ * consume completed frames in order and publish only the newest ready
+ * frame. Retain synchronous capture for first frames, single-buffered
+ * drawing, and drivers without the required GL features. */
+static BOOL framebuffer_readback_async( struct framebuffer_surface *surface, SIZE size )
+{
+    unsigned int slot;
+    GLenum status;
+    void *mapped;
+    BOOL have_frame = FALSE;
+
+    if (surface->readback_async_failed ||
+        !surface->root_context->extensions[GL_ARB_sync] ||
+        !surface->root_context->extensions[GL_ARB_pixel_buffer_object] ||
+        !surface->root_context->extensions[GL_ARB_map_buffer_range] ||
+        !funcs->p_glFenceSync || !funcs->p_glClientWaitSync ||
+        !funcs->p_glDeleteSync || !funcs->p_glMapBufferRange || !funcs->p_glUnmapBuffer) return FALSE;
+
+    while (surface->readback_count)
+    {
+        slot = surface->readback_head;
+        status = funcs->p_glClientWaitSync( surface->readback_fence[slot], 0, 0 );
+        if (status == GL_TIMEOUT_EXPIRED) break;
+        if (status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED) goto failed;
+        funcs->p_glBindBuffer( GL_PIXEL_PACK_BUFFER, surface->readback_pbo[slot] );
+        if (!(mapped = funcs->p_glMapBufferRange( GL_PIXEL_PACK_BUFFER, 0, surface->readback_size, GL_MAP_READ_BIT )))
+            goto failed;
+        memcpy( surface->readback_bits, mapped, surface->readback_size );
+        if (!funcs->p_glUnmapBuffer( GL_PIXEL_PACK_BUFFER )) goto failed;
+        funcs->p_glDeleteSync( surface->readback_fence[slot] );
+        surface->readback_fence[slot] = NULL;
+        surface->readback_head = (slot + 1) % ARRAY_SIZE(surface->readback_pbo);
+        --surface->readback_count;
+        have_frame = TRUE;
+    }
+    if (surface->readback_count < ARRAY_SIZE(surface->readback_pbo))
+    {
+        slot = (surface->readback_head + surface->readback_count) % ARRAY_SIZE(surface->readback_pbo);
+        if (!surface->readback_pbo[slot])
+        {
+            funcs->p_glGenBuffers( 1, &surface->readback_pbo[slot] );
+            if (!surface->readback_pbo[slot]) goto failed;
+            funcs->p_glBindBuffer( GL_PIXEL_PACK_BUFFER, surface->readback_pbo[slot] );
+            funcs->p_glBufferData( GL_PIXEL_PACK_BUFFER, surface->readback_size, NULL, GL_STREAM_READ );
+            if (funcs->p_glGetError() != GL_NO_ERROR) goto failed;
+        }
+        else funcs->p_glBindBuffer( GL_PIXEL_PACK_BUFFER, surface->readback_pbo[slot] );
+        funcs->p_glReadPixels( 0, 0, size.cx, size.cy, GL_BGRA, GL_UNSIGNED_BYTE, NULL );
+        if (funcs->p_glGetError() != GL_NO_ERROR ||
+            !(surface->readback_fence[slot] = funcs->p_glFenceSync( GL_SYNC_GPU_COMMANDS_COMPLETE, 0 )))
+            goto failed;
+        ++surface->readback_count;
+        funcs->p_glFlush();
+    }
+    funcs->p_glBindBuffer( GL_PIXEL_PACK_BUFFER, 0 );
+    if (have_frame) client_surface_readback( surface->base.client, surface->readback_bits, size.cx, size.cy, TRUE );
+    return TRUE;
+
+failed:
+    funcs->p_glBindBuffer( GL_PIXEL_PACK_BUFFER, 0 );
+    framebuffer_readback_reset( surface );
+    surface->readback_async_failed = TRUE;
+    WARN( "Asynchronous headless GL readback failed, using synchronous capture\n" );
+    return FALSE;
+}
+
+/* Work in Wine's internal context, never change application GL state. */
+static void framebuffer_surface_readback( struct opengl_drawable *drawable, BOOL swap )
 {
     struct framebuffer_surface *surface = framebuffer_from_opengl_drawable( drawable );
     struct client_surface *client = drawable->client;
     SIZE size = drawable->virtual_size;
     size_t bytes;
     void *bits;
+    const char *async = getenv( "WINE_RDP_ASYNC_GL" );
 
     if (!client || !client->readback || !surface->root_context || !drawable->read_fbo ||
         size.cx <= 0 || size.cy <= 0 || size.cx > 8192 || size.cy > 8192 ||
         size.cy > 64u * 1024 * 1024 / 4 / size.cx) return;
+    if (!make_thread_context_current( surface->root_context, NULL )) return;
     bytes = (size_t)size.cx * size.cy * 4;
     if (bytes != surface->readback_size)
     {
         if (!(bits = realloc( surface->readback_bits, bytes ))) return;
         surface->readback_bits = bits;
         surface->readback_size = bytes;
+        framebuffer_readback_reset( surface );
         TRACE( "headless OpenGL readback %ldx%ld\n", size.cx, size.cy );
     }
-    if (!make_thread_context_current( surface->root_context, NULL )) return;
     if (drawable->draw_fbo != drawable->read_fbo)
     {
         funcs->p_glBindFramebuffer( GL_READ_FRAMEBUFFER, drawable->draw_fbo );
@@ -1142,9 +1230,13 @@ static void framebuffer_surface_readback( struct opengl_drawable *drawable )
     funcs->p_glPixelStorei( GL_PACK_ROW_LENGTH, 0 );
     funcs->p_glPixelStorei( GL_PACK_SKIP_ROWS, 0 );
     funcs->p_glPixelStorei( GL_PACK_SKIP_PIXELS, 0 );
+    if (swap && drawable->doublebuffer && surface->readback_valid && async && !strcmp( async, "1" ) &&
+        framebuffer_readback_async( surface, size )) return;
+    /* Do not let an old queued frame overwrite a newer synchronous one. */
+    if (surface->readback_count) framebuffer_readback_reset( surface );
     funcs->p_glReadPixels( 0, 0, size.cx, size.cy, GL_BGRA, GL_UNSIGNED_BYTE, surface->readback_bits );
     if (funcs->p_glGetError() == GL_NO_ERROR)
-        client_surface_readback( client, surface->readback_bits, size.cx, size.cy, TRUE );
+        surface->readback_valid = client_surface_readback( client, surface->readback_bits, size.cx, size.cy, TRUE );
 }
 
 static void framebuffer_surface_flush( struct opengl_drawable *drawable, UINT flags )
@@ -1187,6 +1279,7 @@ static void framebuffer_surface_flush( struct opengl_drawable *drawable, UINT fl
 
         make_thread_context_current( surface->root_context, NULL );
 
+        framebuffer_readback_reset( surface );
         TRACE( "Resizing drawable %p/%u to %s\n", drawable, drawable->read_fbo, debugstr_size( &size ) );
         resize_framebuffer( drawable, drawable->read_fbo, TRUE, size );
 
@@ -1215,7 +1308,7 @@ static void framebuffer_surface_flush( struct opengl_drawable *drawable, UINT fl
             if (!surface->swapchain) opengl_drawable_swap( surface->target );
         }
     }
-    else if (flags & GL_FLUSH_PRESENT) framebuffer_surface_readback( drawable );
+    else if (flags & GL_FLUSH_PRESENT) framebuffer_surface_readback( drawable, FALSE );
 
     make_client_context_current();
 }
@@ -1270,7 +1363,7 @@ static BOOL framebuffer_surface_swap( struct opengl_drawable *drawable )
         blit_framebuffer_surface( drawable );
         if (!surface->swapchain) opengl_drawable_swap( surface->target );
     }
-    else framebuffer_surface_readback( drawable );
+    else framebuffer_surface_readback( drawable, TRUE );
 
     make_client_context_current();
 
