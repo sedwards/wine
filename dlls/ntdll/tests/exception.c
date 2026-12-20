@@ -13270,7 +13270,7 @@ struct riscv64_dispatcher_hook
 {
     void *entry;
     BYTE *trampoline;
-    DWORD original, protection;
+    DWORD original[2], protection;
     BOOL installed;
 };
 
@@ -13301,38 +13301,32 @@ C_ASSERT(offsetof(struct riscv64_exception_layout, record) == sizeof(CONTEXT));
 C_ASSERT(offsetof(struct riscv64_apc_layout, context) == 0x30);
 C_ASSERT(offsetof(struct riscv64_callback_layout, args_data) == 40);
 
-/* Encodes JAL zero,offset.  Offset is signed and 2-byte aligned. */
-static DWORD riscv64_jal( LONGLONG offset )
-{
-    ULONG imm = (ULONG)offset;
-
-    return ((imm & 0x100000) << 11) | ((imm & 0x7fe) << 20) |
-           ((imm & 0x800) << 9) | (imm & 0xff000) | 0x6f;
-}
-
+/* AUIPC/JALR reach, rounded for the signed low 12-bit immediate. */
 static BYTE *riscv64_alloc_near( void *entry )
 {
-    const ULONG_PTR granularity = 0x10000;
-    ULONG_PTR base = (ULONG_PTR)entry & ~(granularity - 1), addr, distance;
+    SYSTEM_INFO si;
+    MEMORY_BASIC_INFORMATION mbi;
+    ULONG_PTR pc = (ULONG_PTR)entry, low, high, addr, next, candidate, mask;
     BYTE *mem;
-    unsigned int side;
 
-    for (distance = 0; distance <= 0xf0000; distance += granularity)
+    GetSystemInfo( &si );
+    mask = si.dwAllocationGranularity - 1;
+    low = pc > 0x7fff0000 ? pc - 0x7fff0000 : mask + 1;
+    high = pc + 0x7fff0000;
+    addr = (low + mask) & ~mask;
+    while (addr < high && VirtualQuery( (void *)addr, &mbi, sizeof(mbi) ))
     {
-        for (side = 0; side < 2; ++side)
+        next = (ULONG_PTR)mbi.BaseAddress + mbi.RegionSize;
+        if (next <= addr) break;
+        candidate = (addr + mask) & ~mask;
+        if (mbi.State == MEM_FREE && candidate < high &&
+            candidate < next && next - candidate >= si.dwPageSize)
         {
-            if (side && !distance) continue;
-            if (side && base < distance) continue;
-            addr = side ? base - distance : base + distance;
-            if (!addr) continue;
-            mem = VirtualAlloc( (void *)addr, 0x1000, MEM_RESERVE | MEM_COMMIT,
+            mem = VirtualAlloc( (void *)candidate, si.dwPageSize, MEM_RESERVE | MEM_COMMIT,
                                 PAGE_EXECUTE_READWRITE );
-            if (!mem) continue;
-            if ((LONGLONG)((ULONG_PTR)mem - (ULONG_PTR)entry) >= -(1 << 20) &&
-                (LONGLONG)((ULONG_PTR)mem - (ULONG_PTR)entry) < (1 << 20))
-                return mem;
-            VirtualFree( mem, 0, MEM_RELEASE );
+            if (mem) return mem;
         }
+        addr = next;
     }
     return NULL;
 }
@@ -13349,8 +13343,8 @@ static BOOL riscv64_install_hook( struct riscv64_dispatcher_hook *hook,
         0x00050067, /* jalr zero,a0,0 -- jump to restored dispatcher */
         0x00000013  /* nop, aligns the literal to 8 bytes */
     };
-    DWORD patch;
-    LONGLONG distance;
+    DWORD patch[2];
+    LONGLONG distance, upper, lower;
 
     memset( hook, 0, sizeof(*hook) );
     if (!entry)
@@ -13370,20 +13364,28 @@ static BOOL riscv64_install_hook( struct riscv64_dispatcher_hook *hook,
     FlushInstructionCache( GetCurrentProcess(), hook->trampoline, 32 );
 
     distance = (LONGLONG)((ULONG_PTR)hook->trampoline - (ULONG_PTR)entry);
-    if (distance < -(1 << 20) || distance >= (1 << 20) || (distance & 1))
-        return FALSE;
+    if (distance < -0x7fff0000LL || distance >= 0x7fff0000LL || (distance & 1))
+        goto failed;
+    upper = (distance + 0x800) >> 12;
+    lower = distance - upper * 4096;
     if (!VirtualProtect( entry, sizeof(patch), PAGE_EXECUTE_READWRITE, &hook->protection ))
     {
         trace( "RV64 dispatcher %p: VirtualProtect failed %lu\n", entry, GetLastError() );
-        return FALSE;
+        goto failed;
     }
 
     memcpy( &hook->original, entry, sizeof(hook->original) );
-    patch = riscv64_jal( distance );
+    patch[0] = ((DWORD)upper << 12) | 0x297; /* auipc t0, upper */
+    patch[1] = (((DWORD)lower & 0xfff) << 20) | 0x28067; /* jalr zero,t0,lower */
     memcpy( entry, &patch, sizeof(patch) );
     FlushInstructionCache( GetCurrentProcess(), entry, sizeof(patch) );
     hook->installed = TRUE;
     return TRUE;
+
+failed:
+    VirtualFree( hook->trampoline, 0, MEM_RELEASE );
+    hook->trampoline = NULL;
+    return FALSE;
 }
 
 static void riscv64_unhook( struct riscv64_dispatcher_hook *hook )
