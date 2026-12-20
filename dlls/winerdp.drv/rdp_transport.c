@@ -21,6 +21,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -94,6 +95,7 @@ struct rdp_transport
 #ifdef HAVE_FREERDP_GFX
     int gfx_requested, avc_requested, hw_requested;
     unsigned int fps, bitrate, gfx_max_inflight;
+    uint64_t gfx_rate_limit;
 #endif
     char *cert, *key, *sam, *user;
 #ifdef HAVE_FREERDP_AUDIO
@@ -112,7 +114,7 @@ struct peer_context
     unsigned int refresh_tiles;
     uint64_t stats_since, stats_tiles, stats_bytes, stats_blocked;
     uint64_t stats_frames, stats_acks, stats_encode_ns, stats_encode_count;
-    uint64_t stats_copy_bytes, stats_dirty_pixels, stats_nochange;
+    uint64_t stats_copy_bytes, stats_dirty_pixels, stats_nochange, stats_coalesced;
 #ifdef HAVE_FREERDP_GFX
     HANDLE vcm;
     RdpgfxServerContext *gfx;
@@ -120,6 +122,7 @@ struct peer_context
     int gfx_open, gfx_ready, gfx_disabled, gfx_inflight, gfx_have_frame, gfx_have_snapshot;
     UINT32 gfx_frame;
     uint64_t gfx_serial, gfx_started, gfx_rtt_ns;
+    uint64_t gfx_next_ns, gfx_budget_ns;
     unsigned int gfx_empty_retries;
     struct { UINT32 id; uint64_t sent_at; } gfx_pending[4];
     unsigned int gfx_head, gfx_window;
@@ -151,17 +154,17 @@ static void report_transport_stats(struct peer_context *ctx)
     if (now - ctx->stats_since < 1000000000) return;
     seconds = (now - ctx->stats_since) / 1e9;
     fprintf(stderr, "winerdp: transport stats tiles/s %.1f payload_mbps %.3f blocked_iterations %llu "
-            "gfx_frames/s %.1f gfx_acks/s %.1f encode_ms %.3f copy_MB/s %.2f dirty_Mpixels/s %.2f nochange %llu\n",
+            "gfx_frames/s %.1f gfx_acks/s %.1f encode_ms %.3f copy_MB/s %.2f dirty_Mpixels/s %.2f nochange %llu coalesced %llu\n",
             ctx->stats_tiles / seconds, ctx->stats_bytes * 8 / (seconds * 1e6),
             (unsigned long long)ctx->stats_blocked, ctx->stats_frames / seconds,
             ctx->stats_acks / seconds, ctx->stats_encode_count ?
             ctx->stats_encode_ns / (ctx->stats_encode_count * 1e6) : 0.0,
             ctx->stats_copy_bytes / (seconds * 1e6), ctx->stats_dirty_pixels / (seconds * 1e6),
-            (unsigned long long)ctx->stats_nochange);
+            (unsigned long long)ctx->stats_nochange, (unsigned long long)ctx->stats_coalesced);
     ctx->stats_since = now;
     ctx->stats_tiles = ctx->stats_bytes = ctx->stats_blocked = 0;
     ctx->stats_frames = ctx->stats_acks = ctx->stats_encode_ns = ctx->stats_encode_count = 0;
-    ctx->stats_copy_bytes = ctx->stats_dirty_pixels = ctx->stats_nochange = 0;
+    ctx->stats_copy_bytes = ctx->stats_dirty_pixels = ctx->stats_nochange = ctx->stats_coalesced = 0;
 }
 
 int rdp_transport_probe(void)
@@ -833,7 +836,12 @@ static BOOL gfx_send(freerdp_peer *peer, struct rdp_framebuffer *snapshot)
     if (ctx->gfx_inflight && now - ctx->gfx_pending[ctx->gfx_head].sent_at >= 5000000000ULL)
         return FALSE;
     if (ctx->gfx_inflight >= ctx->gfx_window || (ctx->refresh && ctx->gfx_inflight)) return TRUE;
-    if (peer->IsWriteBlocked(peer)) return peer->DrainOutputBuffer(peer) >= 0;
+    if (now < ctx->gfx_next_ns || now < ctx->gfx_budget_ns) return TRUE;
+    if (peer->IsWriteBlocked(peer))
+    {
+        ++ctx->stats_blocked;
+        return peer->DrainOutputBuffer(peer) >= 0;
+    }
     pthread_mutex_lock(&t->mutex);
     if (!t->have_latest || (ctx->gfx_have_snapshot && snapshot->serial == t->latest.serial && !ctx->refresh))
     {
@@ -848,10 +856,21 @@ static BOOL gfx_send(freerdp_peer *peer, struct rdp_framebuffer *snapshot)
         dirty = full;
         rdp_fb_copy_rect(snapshot, &t->latest, full);
     }
+    if (ctx->gfx_have_snapshot && t->latest.serial > snapshot->serial)
+        ctx->stats_coalesced += t->latest.serial - snapshot->serial - 1;
     snapshot->serial = t->latest.serial;
     ctx->gfx_have_snapshot = 1;
+    ctx->gfx_serial = snapshot->serial;
     rdp_fb_clear_damage(&t->latest);
     pthread_mutex_unlock(&t->mutex);
+    /* Never queue missed frame deadlines. Advance on the original
+     * cadence when possible, but resume from now after a long stall. */
+    {
+        uint64_t period = 1000000000ULL / t->fps;
+        if (!ctx->gfx_next_ns || now - ctx->gfx_next_ns >= period)
+            ctx->gfx_next_ns = now;
+        ctx->gfx_next_ns += period;
+    }
     ctx->stats_copy_bytes += (uint64_t)(dirty.right - dirty.left) * (dirty.bottom - dirty.top) * 4;
     ctx->stats_dirty_pixels += (uint64_t)(dirty.right - dirty.left) * (dirty.bottom - dirty.top);
     rect.left = dirty.left;
@@ -910,6 +929,14 @@ static BOOL gfx_send(freerdp_peer *peer, struct rdp_framebuffer *snapshot)
     if (rc) return FALSE;
     ++ctx->stats_frames;
     ctx->stats_bytes += ctx->encoder ? avc.length : snapshot->size;
+    if (t->gfx_rate_limit)
+    {
+        /* Optional payload pacing (not a wire-rate or codec guarantee).
+         * Bound the debt to one second so a large keyframe cannot stall
+         * updates indefinitely. ACKs, input and audio continue to run. */
+        uint64_t delay = (ctx->encoder ? avc.length : snapshot->size) * 8000000000ULL / t->gfx_rate_limit;
+        ctx->gfx_budget_ns = monotonic_ns() + (delay > 1000000000ULL ? 1000000000ULL : delay);
+    }
     if (!ctx->gfx_have_frame)
         fprintf(stderr, "winerdp: first RDPGFX frame submitted (hardware encoder %u)\n",
                 ctx->encoder ? h264_context_get_option(ctx->encoder, H264_CONTEXT_OPTION_HW_ACCEL) : 0);
@@ -921,6 +948,31 @@ static BOOL gfx_send(freerdp_peer *peer, struct rdp_framebuffer *snapshot)
     ++ctx->gfx_inflight;
     ctx->refresh = 0;
     return WTSVirtualChannelManagerCheckFileDescriptor(ctx->vcm);
+}
+#endif
+
+/* Called before waiting for network, input, frame or channel events.
+ * A pending coalesced frame must not be stranded behind a lost wakeup
+ * just because it arrived before the next allowed encode deadline. */
+#ifdef HAVE_FREERDP_GFX
+static DWORD gfx_wait_timeout(struct peer_context *ctx, DWORD timeout)
+{
+    struct rdp_transport *t = ctx->context.peer->ContextExtra;
+    uint64_t now, deadline, delay;
+    int pending;
+
+    if (!ctx->gfx_ready || ctx->suppress || ctx->gfx_inflight >= ctx->gfx_window ||
+        (ctx->refresh && ctx->gfx_inflight)) return timeout;
+    pthread_mutex_lock(&t->mutex);
+    pending = t->have_latest && (ctx->refresh || !ctx->gfx_have_snapshot ||
+                                 ctx->gfx_serial != t->latest.serial);
+    pthread_mutex_unlock(&t->mutex);
+    if (!pending) return timeout;
+    now = monotonic_ns();
+    deadline = ctx->gfx_next_ns > ctx->gfx_budget_ns ? ctx->gfx_next_ns : ctx->gfx_budget_ns;
+    if (deadline <= now) return timeout > 1 ? 1 : timeout;
+    delay = (deadline - now + 999999) / 1000000;
+    return delay < timeout ? (DWORD)delay : timeout;
 }
 #endif
 
@@ -1162,15 +1214,17 @@ static void serve_peer(struct rdp_transport *t, int fd)
     struct rdp_framebuffer snapshot = {0}, sent = {0};
     struct timeval timeout = {10, 0};
     HANDLE handles[36];
-    DWORD count, result, network_count;
+    DWORD count, result, network_count, wait_ms;
 #ifdef HAVE_FREERDP_GFX
     int gfx_mode;
     HANDLE event;
 #endif
     struct peer_context *ctx;
     BOOL context_created = FALSE;
-    int interrupt_fd;
+    int interrupt_fd, one = 1;
 
+    /* Low latency for small control/channel PDUs as well as video. */
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     if ((interrupt_fd = dup(fd)) == -1) { close(fd); return; }
@@ -1208,12 +1262,15 @@ static void serve_peer(struct rdp_transport *t, int fd)
 #endif
         /* Pending bitmap work gets a short continuation rather than a
          * 50 ms delay. The auto-reset event coalesces frame publications. */
-        result = WaitForMultipleObjects(count, handles, FALSE,
-                                       ctx->pending && !ctx->suppress ? 1 :
+        wait_ms = ctx->pending && !ctx->suppress ? 1 :
 #ifdef HAVE_FREERDP_AUDIO
-                                       t->audio_fd >= 0 ? 10 :
+                  t->audio_fd >= 0 ? 10 :
 #endif
-                                       50);
+                  50;
+#ifdef HAVE_FREERDP_GFX
+        wait_ms = gfx_wait_timeout(ctx, wait_ms);
+#endif
+        result = WaitForMultipleObjects(count, handles, FALSE, wait_ms);
         if (result == WAIT_FAILED) break;
         if (result < WAIT_OBJECT_0 + network_count || peer->HasMoreToRead(peer))
             if (!peer->CheckFileDescriptor(peer))
@@ -1405,6 +1462,8 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
         const char *fps = getenv("WINE_RDP_FPS");
         const char *bitrate = getenv("WINE_RDP_BITRATE");
         const char *inflight = getenv("WINE_RDP_GFX_INFLIGHT");
+        const char *gfx_fps = getenv("WINE_RDP_GFX_FPS");
+        const char *rate = getenv("WINE_RDP_GFX_MAX_MBPS");
         unsigned long parsed;
 
         t->gfx_requested = gfx && (!strcmp(gfx, "raw") || !strcmp(gfx, "avc420") || !strcmp(gfx, "hw"));
@@ -1416,6 +1475,9 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
         if (inflight && (parsed = strtoul(inflight, &end, 10)) >= 1 && parsed <= 4 && !*end)
             t->gfx_max_inflight = parsed;
         if (fps && (parsed = strtoul(fps, &end, 10)) >= 15 && parsed <= 240 && !*end) t->fps = parsed;
+        if (gfx_fps && (parsed = strtoul(gfx_fps, &end, 10)) >= 15 && parsed <= 240 && !*end) t->fps = parsed;
+        if (rate && (parsed = strtoul(rate, &end, 10)) >= 1 && parsed <= 1000 && !*end)
+            t->gfx_rate_limit = (uint64_t)parsed * 1000000;
         if (bitrate && (parsed = strtoul(bitrate, &end, 10)) >= 1000000 && parsed <= 100000000 && !*end)
             t->bitrate = parsed;
         if (t->gfx_requested && rdp_fb_size(width, height) > GFX_MAX_FRAME_BYTES)
