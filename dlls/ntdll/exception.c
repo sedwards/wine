@@ -315,6 +315,9 @@ NTSTATUS WINAPI dispatch_exception( EXCEPTION_RECORD *rec, CONTEXT *context )
     if (call_vectored_handlers( rec, context ) == EXCEPTION_CONTINUE_EXECUTION)
     {
 #if defined(__riscv) && __riscv_xlen == 64
+        TRACE( "RV64 VEH continuation code=%#lx address=%p pc=%p a0=%p sp=%p\n",
+               rec->ExceptionCode, rec->ExceptionAddress, (void *)(ULONG_PTR)context->Pc,
+               (void *)(ULONG_PTR)context->Gpr.X[10], (void *)(ULONG_PTR)context->Gpr.X[2] );
         status = NtContinue( context, FALSE );
         riscv64_failed_continuation( "dispatch_exception/vectored NtContinue", status, context );
 #else
