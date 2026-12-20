@@ -1027,6 +1027,57 @@ CPU source pixels. Hardware encoder selection is not zero-copy.
 Do not bypass composition or send private application rendering
 commands directly to standard RDP clients.
 
+## 17. Native RDP playback without host audio dependencies
+
+The MMDevAPI error "No driver from pulse,alsa,oss,coreaudio could be
+initialized" means no existing host audio backend is available. Wine's
+WinMM waveOut, DirectSound, WASAPI and XAudio2 implementations use
+MMDevAPI, so a native Unix audio driver is preferable to a WinMM-only
+plugin. winerdpaudio.so implements a shared-mode render endpoint named
+Remote Audio. It does not require PulseAudio, ALSA, OSS or hardware.
+
+The driver uses a clocked local ring buffer, event callbacks, render
+buffer and padding APIs, stream/session volume, and converts mono or
+stereo PCM8/16/24/32 or float32 (8–192 kHz) into fixed 48 kHz stereo
+PCM16 blocks. Conversion is nearest-neighbour for now. Independent
+processes send timestamped 20 ms packets to the existing private
+RDPSND socket. The server mixes bounded time slots and saturates the
+result. Late audio is discarded rather than delaying video/input.
+The old PulseAudio bridge remains supported with its own launcher.
+
+Rebuild (configure.ac changed; regenerate configure with autoconf):
+    
+    git pull --ff-only
+    autoconf
+    ./config.status --recheck
+    ./config.status
+    make -j$(nproc)
+
+Ensure the build includes dlls/winerdpaudio.drv and the FreeRDP RDPSND
+server API check succeeds. Stop existing processes in the test prefix
+and launch using the existing NLA credentials:
+
+    python3 programs/termsrv/rdp-native-audio.py -- ./wine explorer /desktop=shell,1024x768,rdp null.exe
+
+Use /sound in FreeRDP, or "Play on this computer" in Windows RDP.
+The native launcher sets WINE_RDP_AUDIO_NATIVE=1 and a private
+WINE_RDP_AUDIO_SOCKET. MMDevAPI selects winerdpaudio only in that
+environment, unless audio is explicitly disabled by an empty Audio
+registry value. Do not set the native driver globally; other Wine
+sessions retain their normal backend selection. Apps must inherit
+the launch environment (launch from within Explorer). No local audio
+daemon is required. Enable WINEDEBUG=+mmdevapi,+rdpaudio for diagnosis.
+
+In winecfg verify Remote Audio and play a sound; then test winmm
+waveOut, DirectSound and mmdevapi render tests. Validate simultaneous
+streams, volume, disconnect/reconnect and audio under compressed
+graphics load. The initial endpoint does not support capture, loopback,
+exclusive mode, MIDI, dynamic rate adjustment or remote clock feedback.
+Actual playback latency is not measured. This implementation is
+source-reviewed but not yet built or tested end-to-end.
+
+The OpenGL readback trace also now uses %d for Unix-side LONG values.
+
 ## References
 
 - Wine: programs/explorer/desktop.c, programs/winecfg/x11drvdlg.c,

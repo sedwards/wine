@@ -74,6 +74,7 @@
 
 #include "rdp_transport.h"
 #include "bitmap.h"
+#include "audio_ipc.h"
 
 #define INPUT_LIMIT 512
 #define TILE_LIMIT 128
@@ -99,7 +100,9 @@ struct rdp_transport
 #endif
     char *cert, *key, *sam, *user;
 #ifdef HAVE_FREERDP_AUDIO
-    int audio_fd;
+    int audio_fd, audio_native;
+    struct { uint64_t slot; unsigned int count; int32_t sum[RDP_AUDIO_SAMPLES]; } audio_mix[2];
+    uint64_t audio_last_slot;
     char audio_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 #endif
     struct rdp_framebuffer latest;
@@ -829,11 +832,69 @@ static void audio_open_source(struct rdp_transport *t)
     }
     strcpy(t->audio_path, path);
     t->audio_fd = fd;
-    fprintf(stderr, "winerdp: private PCM audio source ready\n");
+    t->audio_native = getenv("WINE_RDP_AUDIO_NATIVE") && !strcmp(getenv("WINE_RDP_AUDIO_NATIVE"), "1");
+    fprintf(stderr, "winerdp: private PCM audio source ready (%s)\n", t->audio_native ? "native mixer" : "PulseAudio bridge");
     return;
 
 invalid:
     fprintf(stderr, "winerdp: audio socket unavailable; continuing without audio\n");
+}
+
+/* Producers share a monotonic 20 ms clock. Accumulate independent
+ * streams in two slots; emit a completed slot once and never replay a
+ * stale one after congestion. Bound both work and summed amplitude. */
+static int audio_mix_latest(struct rdp_transport *t, unsigned char *pcm)
+{
+    struct rdp_audio_packet packet;
+    uint64_t now = monotonic_ns() / RDP_AUDIO_PERIOD_NS, slot;
+    unsigned int i, j, index;
+    ssize_t n;
+    int32_t value;
+    int16_t sample;
+    unsigned char bytes[sizeof(packet) + 1];
+
+    for (i = 0; i < 128; ++i)
+    {
+        n = recv(t->audio_fd, bytes, sizeof(bytes), 0);
+        if (n < 0) break;
+        if (!pcm || n != sizeof(packet)) continue;
+        memcpy(&packet, bytes, sizeof(packet));
+        slot = packet.slot;
+        if (slot > now || now - slot > 1 || slot <= t->audio_last_slot) continue;
+        index = slot % 2;
+        if (t->audio_mix[index].slot != slot)
+        {
+            t->audio_mix[index].slot = slot;
+            t->audio_mix[index].count = 0;
+            memset(t->audio_mix[index].sum, 0, sizeof(t->audio_mix[index].sum));
+        }
+        if (t->audio_mix[index].count >= 64) continue;
+        ++t->audio_mix[index].count;
+        for (j = 0; j < RDP_AUDIO_SAMPLES; ++j)
+            t->audio_mix[index].sum[j] += packet.samples[j];
+    }
+    if (!pcm)
+    {
+        memset(t->audio_mix, 0, sizeof(t->audio_mix));
+        t->audio_last_slot = now;
+        return 0;
+    }
+    if (!now || now - 1 <= t->audio_last_slot) return 0;
+    slot = now - 1;
+    index = slot % 2;
+    /* Do not finalize an empty slot until a new tick, so slightly late
+     * datagrams may still be collected during this interval. */
+    if (t->audio_mix[index].slot != slot || !t->audio_mix[index].count) return 0;
+    t->audio_last_slot = slot;
+    for (j = 0; j < RDP_AUDIO_SAMPLES; ++j)
+    {
+        value = t->audio_mix[index].sum[j];
+        sample = value > 32767 ? 32767 : value < -32768 ? -32768 : value;
+        pcm[2 * j] = (unsigned char)sample;
+        pcm[2 * j + 1] = (unsigned char)((uint16_t)sample >> 8);
+    }
+    t->audio_mix[index].count = 0;
+    return 1;
 }
 
 static int audio_latest(struct rdp_transport *t, unsigned char *pcm)
@@ -844,6 +905,7 @@ static int audio_latest(struct rdp_transport *t, unsigned char *pcm)
     int have = 0;
 
     if (t->audio_fd < 0) return 0;
+    if (t->audio_native) return audio_mix_latest(t, pcm);
     for (i = 0; i < 32; ++i)
     {
         n = recv(t->audio_fd, block, sizeof(block), 0);
