@@ -1459,6 +1459,13 @@ static void test_debug_children(const char *name, DWORD flag, BOOL debug_child, 
     ret = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, flag, NULL, NULL, &si, &pi);
     ok(ret, "CreateProcess failed, last error %ld.\n", GetLastError());
     free(cmd);
+    if (!ret)
+    {
+        CloseHandle(event_init);
+        CloseHandle(event_attach);
+        DeleteFileA(blackbox_file);
+        return;
+    }
     if (!flag)
     {
         DWORD wait = WaitForSingleObject(event_init, WAIT_EVENT_TIMEOUT);
