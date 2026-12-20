@@ -71,6 +71,7 @@ static BOOL publish_surface(struct rdp_window_surface *ws)
     header->visible = ws->visible;
     header->initialized = ws->initialized;
     header->serial = ws->fb.serial;
+    header->damage = ws->fb.damage;
     if (!ws->registered && ws->initialized && ws->visible)
     {
         ws->registered = rdp_ipc_send(ws->path, &ws->shared.message, ws->shared.reader_fd);
@@ -134,6 +135,7 @@ static BOOL rdp_surface_flush(struct window_surface *surface, const RECT *rect, 
         update.right = ws->fb.width;
         update.bottom = height;
     }
+    rdp_fb_clear_damage(&ws->fb);
     ret = rdp_fb_update(&ws->fb, update, color_bits, color->biSizeImage,
                         color->biSizeImage / height, color->biHeight > 0,
                         shape_bits, shape_size, shape_stride, shape_bottom_up,

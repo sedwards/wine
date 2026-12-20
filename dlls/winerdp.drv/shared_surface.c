@@ -31,6 +31,18 @@
 
 #include "shared_surface.h"
 
+int rdp_shared_damage(const struct rdp_shared_header *old, const struct rdp_shared_header *next,
+                      uint32_t width, uint32_t height, struct rdp_rect *damage)
+{
+    const struct rdp_rect *r = &next->damage;
+
+    if (!old->initialized || !next->initialized || next->serial != old->serial + 1 ||
+        r->left < 0 || r->top < 0 || r->right <= r->left || r->bottom <= r->top ||
+        (uint32_t)r->right > width || (uint32_t)r->bottom > height) return 0;
+    *damage = *r;
+    return 1;
+}
+
 void rdp_shared_init(struct rdp_shared_surface *surface)
 {
     memset(surface, 0, sizeof(*surface));
@@ -101,7 +113,7 @@ int rdp_shared_open(struct rdp_shared_surface *surface, const struct rdp_surface
 
     surface->fd = fd;
     surface->message = *message;
-    if (!size || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+    if (message->version != RDP_IPC_VERSION || !size || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
         st.st_nlink || (st.st_mode & 0077) || st.st_size != (off_t)(sizeof(*surface->header) + size) ||
         (fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDONLY || !map_surface(surface, 0))
     {

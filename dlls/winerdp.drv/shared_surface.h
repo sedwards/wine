@@ -24,6 +24,7 @@ struct rdp_shared_header
 {
     uint64_t serial;
     struct rdp_rect rect;
+    struct rdp_rect damage; /* local pixel bounds for the immediately preceding serial */
     uint32_t visible, initialized, destroyed, reserved;
 };
 
@@ -36,6 +37,9 @@ struct rdp_shared_surface
     struct rdp_framebuffer fb; /* borrowed pixels; never rdp_fb_destroy() */
 };
 
+/* Only consecutive serials with valid local bounds can use partial damage. */
+int rdp_shared_damage(const struct rdp_shared_header *old, const struct rdp_shared_header *next,
+                      uint32_t width, uint32_t height, struct rdp_rect *damage);
 void rdp_shared_init(struct rdp_shared_surface *surface);
 int rdp_shared_create(struct rdp_shared_surface *surface, const char *path,
                       uint32_t hwnd, uint32_t pid, uint64_t generation,

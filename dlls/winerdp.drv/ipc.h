@@ -20,7 +20,7 @@
 
 /* Local, same-UID protocol. No native pointers or Wine/WinPR types. */
 #define RDP_IPC_MAGIC 0x52445057u
-#define RDP_IPC_VERSION 1u
+#define RDP_IPC_VERSION 2u
 #define RDP_IPC_PATH_MAX 104
 #define RDP_IPC_MAX_SURFACES 256
 #define RDP_IPC_MAX_BYTES (256u * 1024 * 1024)

@@ -210,11 +210,35 @@ static BOOL same_header(const struct rdp_shared_header *a, const struct rdp_shar
     return a->serial == b->serial && same_geometry(a, b);
 }
 
-static BOOL same_scene(const struct rdp_scene_entry *a, const struct rdp_scene_entry *b)
+static BOOL same_surface(const struct rdp_scene_entry *a, const struct rdp_scene_entry *b)
 {
     return a->order == b->order && a->message.hwnd == b->message.hwnd &&
-           a->message.pid == b->message.pid && a->message.generation == b->message.generation &&
-           same_header(&a->header, &b->header);
+           a->message.pid == b->message.pid && a->message.generation == b->message.generation;
+}
+
+static BOOL same_scene(const struct rdp_scene_entry *a, const struct rdp_scene_entry *b)
+{
+    return same_surface(a, b) && same_header(&a->header, &b->header);
+}
+
+/* Translate validated local damage to screen coordinates with wide
+ * arithmetic. Skipped serials, visibility and stacking changes use the
+ * conservative old/new window bounds. */
+static BOOL scene_damage(const struct rdp_scene_entry *old, const struct rdp_scene_entry *next,
+                         struct rdp_rect *r)
+{
+    struct rdp_rect local;
+    int64_t x = next->header.rect.left, y = next->header.rect.top;
+
+    if (!next->order || !same_surface(old, next) || !same_geometry(&old->header, &next->header) ||
+        !rdp_shared_damage(&old->header, &next->header, next->message.width, next->message.height, &local))
+        return FALSE;
+    /* Clamp each edge to the visible bounds before narrowing. */
+    r->left = max(next->bounds.left, min((int64_t)next->bounds.right, x + local.left));
+    r->top = max(next->bounds.top, min((int64_t)next->bounds.bottom, y + local.top));
+    r->right = max(next->bounds.left, min((int64_t)next->bounds.right, x + local.right));
+    r->bottom = max(next->bounds.top, min((int64_t)next->bounds.bottom, y + local.bottom));
+    return TRUE;
 }
 
 /* Only the candidate region is initialized in scratch. Commit it by
@@ -296,10 +320,20 @@ int rdp_compositor_tick(struct rdp_compositor *comp)
         for (i = 0; i < RDP_IPC_MAX_SURFACES; ++i)
         {
             if (same_scene(&comp->scene[i], &next[i])) continue;
-            union_damage(&region, comp->scene[i].bounds);
-            union_damage(&region, next[i].bounds);
+            if (scene_damage(&comp->scene[i], &next[i], &clip)) union_damage(&region, clip);
+            else
+            {
+                union_damage(&region, comp->scene[i].bounds);
+                union_damage(&region, next[i].bounds);
+            }
         }
-    if (rect_empty(region)) return 0;
+    if (rect_empty(region))
+    {
+        memcpy(comp->scene, next, sizeof(next));
+        comp->background_serial = comp->background.serial;
+        comp->scene_valid = TRUE;
+        return 0;
+    }
 
     bytes = (region.right - region.left) * 4;
     for (y = region.top; y < region.bottom; ++y)
