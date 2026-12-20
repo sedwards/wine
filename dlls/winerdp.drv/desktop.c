@@ -105,7 +105,11 @@ NTSTATUS rdp_desktop_start(void *args)
         rdp_compositor_stop(&compositor);
         return STATUS_UNSUCCESSFUL;
     }
-    if (transport) TRACE("NLA RDP listener on 127.0.0.1:%u\n", rdp_transport_port(transport));
+    if (transport)
+    {
+        rdp_transport_publish(transport, &compositor.frame);
+        TRACE("NLA RDP listener on 127.0.0.1:%u\n", rdp_transport_port(transport));
+    }
     else TRACE("compositor-only mode: no WINE_RDP listener settings supplied\n");
     strcpy(params->path, compositor.ipc.path);
     running = TRUE;

@@ -82,7 +82,8 @@ struct rdp_transport
 struct peer_context
 {
     rdpContext context;
-    int active, suppress, refresh;
+    int active, suppress, refresh, refreshing, write_blocked;
+    unsigned int refresh_tiles;
 #ifdef RDP_NTLM_IDENTITY_CALLBACK
     int account_key_supplied;
 #endif
@@ -348,6 +349,7 @@ static BOOL activate(freerdp_peer *peer)
 static BOOL refresh_rect(rdpContext *context, BYTE count, const RECTANGLE_16 *areas)
 {
     ((struct peer_context *)context)->refresh = 1;
+    fprintf(stderr, "winerdp: client requested bitmap refresh (%u rectangles)\n", count);
     return TRUE;
 }
 
@@ -355,6 +357,7 @@ static BOOL suppress_output(rdpContext *context, BYTE allow, const RECTANGLE_16 
 {
     struct peer_context *ctx = (struct peer_context *)context;
     ctx->suppress = !allow;
+    fprintf(stderr, "winerdp: client output %s\n", allow ? "resumed" : "suppressed");
     if (allow) ctx->refresh = 1;
     return TRUE;
 }
@@ -437,9 +440,16 @@ static BOOL send_tiles(freerdp_peer *peer, struct rdp_framebuffer *snapshot,
 
     if (!ctx->active || ctx->suppress || !peer->authenticated) return TRUE;
     if (peer->IsWriteBlocked(peer))
+    {
+        if (!ctx->write_blocked) fprintf(stderr, "winerdp: bitmap transport write blocked\n");
+        ctx->write_blocked = 1;
         return peer->DrainOutputBuffer(peer) >= 0;
+    }
+    if (ctx->write_blocked) fprintf(stderr, "winerdp: bitmap transport writable again\n");
+    ctx->write_blocked = 0;
     pthread_mutex_lock(&t->mutex);
     memcpy(snapshot->pixels, t->latest.pixels, snapshot->size);
+    snapshot->serial = t->latest.serial;
     pthread_mutex_unlock(&t->mutex);
     if (ctx->refresh)
     {
@@ -447,6 +457,10 @@ static BOOL send_tiles(freerdp_peer *peer, struct rdp_framebuffer *snapshot,
          * tile differ on activation and explicit refresh. */
         memset(sent->pixels, 0, sent->size);
         ctx->refresh = 0;
+        ctx->refreshing = 1;
+        ctx->refresh_tiles = 0;
+        fprintf(stderr, "winerdp: starting bitmap refresh, framebuffer serial %llu, size %ux%u\n",
+                (unsigned long long)snapshot->serial, snapshot->width, snapshot->height);
     }
     update.number = 1;
     update.rectangles = &bitmap;
@@ -461,7 +475,7 @@ static BOOL send_tiles(freerdp_peer *peer, struct rdp_framebuffer *snapshot,
         {
             w = snapshot->width - x < RDP_TILE_WIDTH ? snapshot->width - x : RDP_TILE_WIDTH;
             if (!rdp_bitmap_tile_changed(snapshot, sent, x, y, w, h)) continue;
-            if (count++ == TILE_LIMIT || peer->IsWriteBlocked(peer)) return TRUE;
+            if (count == TILE_LIMIT || peer->IsWriteBlocked(peer)) return TRUE;
             if (is_stopping(t)) return FALSE;
             bitmap.bitmapLength = rdp_bitmap_pack_tile(snapshot, x, y, w, h, tile, sizeof(tile));
             if (!bitmap.bitmapLength) return FALSE;
@@ -471,13 +485,26 @@ static BOOL send_tiles(freerdp_peer *peer, struct rdp_framebuffer *snapshot,
             bitmap.destBottom = y + h - 1;
             bitmap.width = w;
             bitmap.height = h;
-            if (!peer->context->update->BitmapUpdate(peer->context, &update)) return FALSE;
+            if (!peer->context->update->BitmapUpdate(peer->context, &update))
+            {
+                fprintf(stderr, "winerdp: BitmapUpdate failed at %u,%u size %ux%u\n", x, y, w, h);
+                return FALSE;
+            }
+            ++count;
+            if (ctx->refreshing && !ctx->refresh_tiles++)
+                fprintf(stderr, "winerdp: first bitmap tile submitted (%u bytes)\n", bitmap.bitmapLength);
             for (row = 0; row < h; ++row)
             {
                 offset = (size_t)(y + row) * snapshot->stride + x * 4;
                 memcpy(sent->pixels + offset, snapshot->pixels + offset, w * 4);
             }
         }
+    }
+    if (ctx->refreshing)
+    {
+        fprintf(stderr, "winerdp: bitmap refresh complete, %u tiles submitted, framebuffer serial %llu\n",
+                ctx->refresh_tiles, (unsigned long long)snapshot->serial);
+        ctx->refreshing = 0;
     }
     return TRUE;
 }
