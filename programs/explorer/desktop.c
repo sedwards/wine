@@ -1408,7 +1408,12 @@ void manage_desktop( WCHAR *arg )
             ERR( "failed to create desktop %s error %ld\n", debugstr_w(name), GetLastError() );
             ExitProcess( 1 );
         }
-        if (!SetThreadDesktop( desktop ) && rdp) ExitProcess( 1 );
+        if (!SetThreadDesktop( desktop ) && rdp)
+        {
+            ERR( "failed to attach to RDP desktop %s, error %lu\n", debugstr_w(name), GetLastError() );
+            ExitProcess( 1 );
+        }
+        if (rdp) TRACE( "attached to RDP desktop %s\n", debugstr_w(name) );
     }
 
     /* the desktop process should always have an admin token */
@@ -1455,7 +1460,12 @@ void manage_desktop( WCHAR *arg )
         }
     }
 
-    if (rdp && !hwnd) ExitProcess( 1 );
+    if (rdp && !hwnd)
+    {
+        ERR( "failed to create RDP desktop owner window for %s, error %lu; check for an existing desktop owner\n",
+             debugstr_w(name), GetLastError() );
+        ExitProcess( 1 );
+    }
 
     /* if we have a command line, execute it */
     if (cmdline)
