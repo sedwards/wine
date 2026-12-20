@@ -791,6 +791,25 @@ native Wine audio driver, audio/video clock synchronization and measured
 latency remain future work. If the client rejects the PCM format or the
 channel is absent, desktop graphics should continue without sound.
 
+## 13. Logging and performance diagnostics
+
+High-frequency surface-flush and committed-frame traces use the
+separate rdpframe Wine debug channel. Normal rdpdrv tracing retains
+driver initialization, surface creation/registration and listener
+lifecycle diagnostics without logging every changed rectangle.
+
+    export WINEDEBUG=+rdpdrv
+    export WINE_RDP_STATS=1
+
+For targeted frame/damage investigation only:
+
+    export WINEDEBUG=+rdpdrv,+rdpframe
+
+For performance benchmarks use WINEDEBUG=-all with WINE_RDP_STATS=1.
+Aggregate statistics and FreeRDP/WinPR diagnostics are independent
+of the Wine debug channels. Do not enable per-frame or verbose
+Explorer message tracing when measuring throughput or latency.
+
 ## References
 
 - Wine: programs/explorer/desktop.c, programs/winecfg/x11drvdlg.c,

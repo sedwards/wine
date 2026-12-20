@@ -27,6 +27,7 @@
 #include "compositor.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(rdpdrv);
+WINE_DECLARE_DEBUG_CHANNEL(rdpframe);
 
 #define RDP_MAX_WINDOWS 4096
 #define RDP_MAX_MESSAGES 64
@@ -269,7 +270,7 @@ static int commit_frame(struct rdp_compositor *comp, struct rdp_rect region)
     if (rect_empty(changed)) return 0;
     frame->damage = changed;
     ++frame->serial;
-    TRACE("desktop frame %llu damage %d,%d-%d,%d\n", (unsigned long long)frame->serial,
+    TRACE_(rdpframe)("desktop frame %llu damage %d,%d-%d,%d\n", (unsigned long long)frame->serial,
           changed.left, changed.top, changed.right, changed.bottom);
     return 1;
 }

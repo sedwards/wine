@@ -25,6 +25,7 @@
 #include "shared_surface.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(rdpdrv);
+WINE_DECLARE_DEBUG_CHANNEL(rdpframe);
 
 #define RDP_SURFACE_BUDGET (128u * 1024 * 1024)
 
@@ -148,7 +149,7 @@ static BOOL rdp_surface_flush(struct window_surface *surface, const RECT *rect, 
     if (ws->shared.header) rdp_shared_unlock(&ws->shared);
     pthread_mutex_unlock(&scene_mutex);
 
-    TRACE("hwnd %p dirty %s result %d\n", surface->hwnd, wine_dbgstr_rect(dirty), ret);
+    TRACE_(rdpframe)("hwnd %p dirty %s result %d\n", surface->hwnd, wine_dbgstr_rect(dirty), ret);
     return ret;
 }
 
