@@ -18,19 +18,589 @@
 
 #include "config.h"
 
-/* This file must not include Wine's Win32 headers: WinPR has its own
- * definitions of Windows-compatible types. */
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+/* Do not include Wine Win32 headers here. */
+#include <freerdp/freerdp.h>
 #include <freerdp/listener.h>
+#include <freerdp/version.h>
+#include <freerdp/peer.h>
+#include <winpr/sam.h>
+#include <winpr/synch.h>
+#include <winpr/winsock.h>
+#if FREERDP_VERSION_MAJOR >= 3
+#include <freerdp/crypto/certificate.h>
+#include <freerdp/crypto/privatekey.h>
+#endif
 
 #include "rdp_transport.h"
+
+#define INPUT_LIMIT 512
+#define TILE_WIDTH 64
+#define TILE_HEIGHT 32
+#define TILE_LIMIT 128
+
+struct rdp_transport
+{
+    pthread_mutex_t mutex;
+    pthread_t worker;
+    int listen_fd, interrupt_fd, stopping, alive, reset;
+    unsigned int port, head, count;
+    uint32_t width, height;
+    time_t handshake_start;
+    int active;
+    char *cert, *key, *sam, *user;
+    struct rdp_framebuffer latest;
+    struct rdp_input_event events[INPUT_LIMIT];
+};
+
+struct peer_context
+{
+    rdpContext context;
+    int active, suppress, refresh;
+};
 
 int rdp_transport_probe(void)
 {
     freerdp_listener *listener;
 
     if (!(listener = freerdp_listener_new())) return 0;
-    /* Allocation only: Open(), OpenLocal() and peer acceptance are
-     * intentionally deferred until authentication and session ownership exist. */
     freerdp_listener_free(listener);
     return 1;
+}
+
+int rdp_transport_requested(void)
+{
+    return getenv("WINE_RDP_CERT") || getenv("WINE_RDP_KEY") || getenv("WINE_RDP_SAM") ||
+           getenv("WINE_RDP_USER") || getenv("WINE_RDP_PORT");
+}
+
+static int valid_file(const char *path, int secret)
+{
+    struct stat st;
+    return path && path[0] == '/' && !lstat(path, &st) && S_ISREG(st.st_mode) &&
+           st.st_size > 0 && st.st_size <= 1024 * 1024 &&
+           (secret ? st.st_uid == geteuid() && !(st.st_mode & 0077) :
+                     (st.st_uid == geteuid() || !st.st_uid) && !(st.st_mode & 0022));
+}
+
+static int valid_account(struct rdp_transport *t)
+{
+    static const BYTE empty_hash[16] = {0x31,0xd6,0xcf,0xe0,0xd1,0x6a,0xe9,0x31,
+                                         0xb7,0x3c,0x59,0xd7,0xe0,0xc0,0x89,0xc0};
+    static const BYTE zero_hash[16];
+    WINPR_SAM_ENTRY *entry;
+    WINPR_SAM *sam;
+    size_t len = strlen(t->user), i;
+    int ret;
+
+    if (!len || len > 64) return 0;
+    for (i = 0; i < len; ++i)
+    {
+        unsigned char c = t->user[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-')) return 0;
+    }
+    if (!(sam = SamOpen(t->sam, TRUE))) return 0;
+#if FREERDP_VERSION_MAJOR >= 3
+    entry = SamLookupUserA(sam, t->user, len + 1, NULL, 0);
+#else
+    entry = SamLookupUserA(sam, t->user, len, NULL, 0);
+#endif
+    ret = entry && memcmp(entry->NtHash, empty_hash, 16) && memcmp(entry->NtHash, zero_hash, 16);
+    if (entry) SamFreeEntry(sam, entry);
+    SamClose(sam);
+    return ret;
+}
+
+static int is_stopping(struct rdp_transport *t)
+{
+    int ret;
+    pthread_mutex_lock(&t->mutex);
+    ret = t->stopping;
+    pthread_mutex_unlock(&t->mutex);
+    return ret;
+}
+
+static BOOL queue_input(rdpInput *input, uint16_t kind, uint16_t flags, uint16_t code,
+                        uint16_t x, uint16_t y)
+{
+    freerdp_peer *peer = input->context->peer;
+    struct rdp_transport *t = peer->ContextExtra;
+    struct peer_context *ctx = (struct peer_context *)peer->context;
+    struct rdp_input_event event = {kind, flags, code, x, y};
+    BOOL ret = TRUE;
+
+    if (!ctx->active || !peer->authenticated) return FALSE;
+    pthread_mutex_lock(&t->mutex);
+    if (t->count == INPUT_LIMIT || t->stopping)
+    {
+        t->count = t->head = 0;
+        t->reset = 1;
+        ret = FALSE;
+    }
+    else
+    {
+        t->events[(t->head + t->count) % INPUT_LIMIT] = event;
+        ++t->count;
+    }
+    pthread_mutex_unlock(&t->mutex);
+    return ret;
+}
+
+#if FREERDP_VERSION_MAJOR >= 3
+static BOOL keyboard(rdpInput *input, UINT16 flags, UINT8 code)
+#else
+static BOOL keyboard(rdpInput *input, UINT16 flags, UINT16 code)
+#endif
+{
+    return queue_input(input, RDP_INPUT_SCAN, flags, code, 0, 0);
+}
+
+static BOOL unicode_keyboard(rdpInput *input, UINT16 flags, UINT16 code)
+{
+    return queue_input(input, RDP_INPUT_UNICODE, flags, code, 0, 0);
+}
+
+static BOOL mouse(rdpInput *input, UINT16 flags, UINT16 x, UINT16 y)
+{
+    return queue_input(input, RDP_INPUT_MOUSE, flags, 0, x, y);
+}
+
+static BOOL extended_mouse(rdpInput *input, UINT16 flags, UINT16 x, UINT16 y)
+{
+    return queue_input(input, RDP_INPUT_EXT_MOUSE, flags, 0, x, y);
+}
+
+static BOOL synchronize(rdpInput *input, UINT32 flags)
+{
+    return queue_input(input, RDP_INPUT_SYNC, flags, 0, 0, 0);
+}
+
+/* Called only after FreeRDP has completed CredSSP. Never authorize a
+ * TLS-only or legacy RDP peer, even if negotiation changes unexpectedly. */
+#if FREERDP_VERSION_MAJOR >= 3
+static BOOL logon(freerdp_peer *peer, const SEC_WINNT_AUTH_IDENTITY *identity, BOOL automatic)
+#else
+static BOOL logon(freerdp_peer *peer, SEC_WINNT_AUTH_IDENTITY *identity, BOOL automatic)
+#endif
+{
+    struct rdp_transport *t = peer->ContextExtra;
+    size_t len = strlen(t->user), i;
+
+    if (!automatic || !identity || !identity->User || identity->UserLength != len ||
+        !(identity->Flags & SEC_WINNT_AUTH_IDENTITY_UNICODE)) return FALSE;
+    for (i = 0; i < len; ++i)
+        if (identity->User[i] != (unsigned char)t->user[i]) return FALSE;
+    return TRUE;
+}
+
+static BOOL post_connect(freerdp_peer *peer)
+{
+    struct rdp_transport *t = peer->ContextExtra;
+    rdpSettings *settings = peer->context->settings;
+
+    /* Fixed-size first implementation; the client must request this mode.
+     * No implicit resize or color-depth conversion during activation. */
+    return peer->authenticated &&
+           freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth) == t->width &&
+           freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight) == t->height &&
+           freerdp_settings_get_uint32(settings, FreeRDP_ColorDepth) == 32 &&
+           freerdp_settings_get_bool(settings, FreeRDP_FastPathOutput);
+}
+
+static BOOL activate(freerdp_peer *peer)
+{
+    struct rdp_transport *t = peer->ContextExtra;
+    struct peer_context *ctx = (struct peer_context *)peer->context;
+
+    if (!post_connect(peer)) return FALSE;
+    ctx->active = ctx->refresh = 1;
+    pthread_mutex_lock(&t->mutex);
+    t->active = 1;
+    pthread_mutex_unlock(&t->mutex);
+    return TRUE;
+}
+
+static BOOL refresh_rect(rdpContext *context, BYTE count, const RECTANGLE_16 *areas)
+{
+    ((struct peer_context *)context)->refresh = 1;
+    return TRUE;
+}
+
+static BOOL suppress_output(rdpContext *context, BYTE allow, const RECTANGLE_16 *area)
+{
+    struct peer_context *ctx = (struct peer_context *)context;
+    ctx->suppress = !allow;
+    if (allow) ctx->refresh = 1;
+    return TRUE;
+}
+
+static BOOL setup_peer(freerdp_peer *peer, struct rdp_transport *t)
+{
+    rdpSettings *settings = peer->context->settings;
+    rdpInput *input = peer->context->input;
+    rdpUpdate *update = peer->context->update;
+#if FREERDP_VERSION_MAJOR >= 3
+    rdpPrivateKey *key;
+    rdpCertificate *cert;
+
+    if (!(key = freerdp_key_new_from_file(t->key))) return FALSE;
+    if (!freerdp_settings_set_pointer_len(settings, FreeRDP_RdpServerRsaKey, key, 1))
+    {
+        freerdp_key_free(key);
+        return FALSE;
+    }
+    if (!(cert = freerdp_certificate_new_from_file(t->cert))) return FALSE;
+    if (!freerdp_settings_set_pointer_len(settings, FreeRDP_RdpServerCertificate, cert, 1))
+    {
+        freerdp_certificate_free(cert);
+        return FALSE;
+    }
+    if (!freerdp_settings_set_string(settings, FreeRDP_AuthenticationPackageList, "NTLM") ||
+        !freerdp_settings_set_bool(settings, FreeRDP_RdstlsSecurity, FALSE) ||
+        !freerdp_settings_set_bool(settings, FreeRDP_AadSecurity, FALSE)) return FALSE;
+#else
+    if (!freerdp_settings_set_string(settings, FreeRDP_CertificateFile, t->cert) ||
+        !freerdp_settings_set_string(settings, FreeRDP_PrivateKeyFile, t->key) ||
+        !freerdp_settings_set_string(settings, FreeRDP_RdpKeyFile, t->key)) return FALSE;
+#endif
+    /* NLA negotiates TLS internally. Disabling bare TLS prevents fallback
+     * to a mode in which the client has not authenticated via CredSSP. */
+    if (!freerdp_settings_set_string(settings, FreeRDP_NtlmSamFile, t->sam) ||
+        !freerdp_settings_set_bool(settings, FreeRDP_NlaSecurity, TRUE) ||
+        !freerdp_settings_set_bool(settings, FreeRDP_TlsSecurity, FALSE) ||
+        !freerdp_settings_set_bool(settings, FreeRDP_RdpSecurity, FALSE) ||
+        !freerdp_settings_set_bool(settings, FreeRDP_ExtSecurity, FALSE) ||
+        !freerdp_settings_set_bool(settings, FreeRDP_Authentication, TRUE) ||
+        !freerdp_settings_set_uint32(settings, FreeRDP_DesktopWidth, t->width) ||
+        !freerdp_settings_set_uint32(settings, FreeRDP_DesktopHeight, t->height) ||
+        !freerdp_settings_set_uint32(settings, FreeRDP_ColorDepth, 32) ||
+        !freerdp_settings_set_bool(settings, FreeRDP_FastPathOutput, TRUE) ||
+        !freerdp_settings_set_bool(settings, FreeRDP_SupportGraphicsPipeline, FALSE) ||
+        !freerdp_settings_set_bool(settings, FreeRDP_RemoteFxCodec, FALSE) ||
+        !freerdp_settings_set_bool(settings, FreeRDP_NSCodec, FALSE) ||
+        !freerdp_settings_set_bool(settings, FreeRDP_RefreshRect, TRUE) ||
+        !freerdp_settings_set_bool(settings, FreeRDP_SuppressOutput, TRUE)) return FALSE;
+
+    peer->Logon = logon;
+    peer->PostConnect = post_connect;
+    peer->Activate = activate;
+    input->KeyboardEvent = keyboard;
+    input->UnicodeKeyboardEvent = unicode_keyboard;
+    input->MouseEvent = mouse;
+    input->ExtendedMouseEvent = extended_mouse;
+    input->SynchronizeEvent = synchronize;
+    update->RefreshRect = refresh_rect;
+    update->SuppressOutput = suppress_output;
+    /* No channel callbacks or channel managers: no device, clipboard,
+     * audio, drive, printer or dynamic virtual-channel forwarding. */
+    return peer->Initialize(peer);
+}
+
+static int tile_changed(const struct rdp_framebuffer *a, const struct rdp_framebuffer *b,
+                        unsigned int x, unsigned int y, unsigned int w, unsigned int h)
+{
+    unsigned int row;
+    size_t offset = (size_t)y * a->stride + x * 4;
+    for (row = 0; row < h; ++row, offset += a->stride)
+        if (memcmp(a->pixels + offset, b->pixels + offset, w * 4)) return 1;
+    return 0;
+}
+
+static BOOL send_tiles(freerdp_peer *peer, struct rdp_framebuffer *snapshot,
+                       struct rdp_framebuffer *sent)
+{
+    struct peer_context *ctx = (struct peer_context *)peer->context;
+    struct rdp_transport *t = peer->ContextExtra;
+    unsigned int x, y, w, h, row, count = 0;
+    uint8_t tile[TILE_WIDTH * TILE_HEIGHT * 4];
+    BITMAP_DATA bitmap = {0};
+    BITMAP_UPDATE update = {0};
+    size_t offset;
+
+    if (!ctx->active || ctx->suppress || !peer->authenticated) return TRUE;
+    if (peer->IsWriteBlocked(peer))
+        return peer->DrainOutputBuffer(peer) >= 0;
+    pthread_mutex_lock(&t->mutex);
+    memcpy(snapshot->pixels, t->latest.pixels, snapshot->size);
+    pthread_mutex_unlock(&t->mutex);
+    if (ctx->refresh)
+    {
+        /* Published desktop pixels are opaque, so zero alpha makes every
+         * tile differ on activation and explicit refresh. */
+        memset(sent->pixels, 0, sent->size);
+        ctx->refresh = 0;
+    }
+    update.count = update.number = 1;
+    update.rectangles = &bitmap;
+    update.skipCompression = TRUE;
+    bitmap.bitsPerPixel = 32;
+    bitmap.bitmapDataStream = tile;
+
+    for (y = 0; y < snapshot->height; y += TILE_HEIGHT)
+    {
+        h = snapshot->height - y < TILE_HEIGHT ? snapshot->height - y : TILE_HEIGHT;
+        for (x = 0; x < snapshot->width; x += TILE_WIDTH)
+        {
+            w = snapshot->width - x < TILE_WIDTH ? snapshot->width - x : TILE_WIDTH;
+            if (!tile_changed(snapshot, sent, x, y, w, h)) continue;
+            if (count++ == TILE_LIMIT || peer->IsWriteBlocked(peer)) return TRUE;
+            if (is_stopping(t)) return FALSE;
+            for (row = 0; row < h; ++row)
+            {
+                offset = (size_t)(y + h - 1 - row) * snapshot->stride + x * 4;
+                memcpy(tile + row * w * 4, snapshot->pixels + offset, w * 4);
+            }
+            bitmap.destLeft = x;
+            bitmap.destTop = y;
+            bitmap.destRight = x + w - 1;
+            bitmap.destBottom = y + h - 1;
+            bitmap.width = w;
+            bitmap.height = h;
+            bitmap.bitmapLength = w * h * 4;
+            if (!peer->context->update->BitmapUpdate(peer->context, &update)) return FALSE;
+            for (row = 0; row < h; ++row)
+            {
+                offset = (size_t)(y + row) * snapshot->stride + x * 4;
+                memcpy(sent->pixels + offset, snapshot->pixels + offset, w * 4);
+            }
+        }
+    }
+    return TRUE;
+}
+
+static void serve_peer(struct rdp_transport *t, int fd)
+{
+    freerdp_peer *peer = NULL;
+    struct rdp_framebuffer snapshot = {0}, sent = {0};
+    struct timeval timeout = {10, 0};
+    HANDLE handles[32];
+    DWORD count, result;
+    BOOL context_created = FALSE;
+    int interrupt_fd;
+
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    if ((interrupt_fd = dup(fd)) == -1) { close(fd); return; }
+    fcntl(interrupt_fd, F_SETFD, FD_CLOEXEC);
+    pthread_mutex_lock(&t->mutex);
+    t->interrupt_fd = interrupt_fd;
+    t->handshake_start = time(NULL);
+    if (t->stopping) shutdown(interrupt_fd, SHUT_RDWR);
+    pthread_mutex_unlock(&t->mutex);
+
+    if (!(peer = freerdp_peer_new(fd))) { close(fd); goto done; }
+    peer->ContextExtra = t;
+    peer->ContextSize = sizeof(struct peer_context);
+    if (!(context_created = freerdp_peer_context_new(peer))) goto done;
+    if (!setup_peer(peer, t) ||
+        !rdp_fb_init(&snapshot, t->width, t->height) ||
+        !rdp_fb_init(&sent, t->width, t->height)) goto done;
+    while (!is_stopping(t))
+    {
+        count = peer->GetEventHandles(peer, handles, 32);
+        if (!count || count > 32) break;
+        result = WaitForMultipleObjects(count, handles, FALSE, 50);
+        if (result == WAIT_FAILED) break;
+        if (result != WAIT_TIMEOUT || peer->HasMoreToRead(peer))
+            if (!peer->CheckFileDescriptor(peer)) break;
+        if (!((struct peer_context *)peer->context)->active && time(NULL) - t->handshake_start > 30)
+            break;
+        if (!send_tiles(peer, &snapshot, &sent)) break;
+    }
+
+done:
+    pthread_mutex_lock(&t->mutex);
+    t->interrupt_fd = -1;
+    t->active = 0;
+    t->handshake_start = 0;
+    t->head = t->count = 0;
+    t->reset = 1;
+    pthread_mutex_unlock(&t->mutex);
+    shutdown(interrupt_fd, SHUT_RDWR);
+    close(interrupt_fd);
+    if (peer)
+    {
+        if (context_created)
+        {
+            peer->Disconnect(peer);
+            freerdp_peer_context_free(peer);
+        }
+#if FREERDP_VERSION_MAJOR < 3
+        /* FreeRDP 2 does not close unattached peer descriptors on free.
+         * On context creation failure transport may already have closed
+         * fd; shutdown above ensures no connection remains open. */
+        else
+        {
+            struct stat st;
+            if (!fstat(fd, &st) && S_ISSOCK(st.st_mode)) close(fd);
+        }
+#endif
+        freerdp_peer_free(peer);
+    }
+    rdp_fb_destroy(&snapshot);
+    rdp_fb_destroy(&sent);
+}
+
+static void *worker_main(void *arg)
+{
+    struct rdp_transport *t = arg;
+    struct pollfd pfd = {t->listen_fd, POLLIN, 0};
+    int fd, ret;
+
+    while (!is_stopping(t))
+    {
+        ret = poll(&pfd, 1, 100);
+        if (ret < 0 && errno == EINTR) continue;
+        if (ret < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) break;
+        if (!(pfd.revents & POLLIN)) continue;
+        if ((fd = accept(t->listen_fd, NULL, NULL)) == -1) continue;
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC) == -1) { close(fd); continue; }
+        serve_peer(t, fd);
+    }
+    pthread_mutex_lock(&t->mutex);
+    t->alive = 0;
+    pthread_mutex_unlock(&t->mutex);
+    return NULL;
+}
+
+static void free_transport(struct rdp_transport *t)
+{
+    if (t->listen_fd != -1) close(t->listen_fd);
+    rdp_fb_destroy(&t->latest);
+    free(t->cert);
+    free(t->key);
+    free(t->sam);
+    free(t->user);
+    pthread_mutex_destroy(&t->mutex);
+    free(t);
+}
+
+struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
+{
+    const char *cert = getenv("WINE_RDP_CERT"), *key = getenv("WINE_RDP_KEY");
+    const char *sam = getenv("WINE_RDP_SAM"), *user = getenv("WINE_RDP_USER");
+    const char *port = getenv("WINE_RDP_PORT");
+    struct sockaddr_in addr = {0};
+    struct rdp_transport *t;
+    unsigned long value = 3389;
+    char *end;
+    WSADATA wsa;
+
+    if (!geteuid() || !valid_file(cert, 0) || !valid_file(key, 1) || !valid_file(sam, 1) || !user)
+        return NULL;
+    if (port)
+    {
+        errno = 0;
+        value = strtoul(port, &end, 10);
+        if (errno || end == port || *end || value < 1024 || value > 65535) return NULL;
+    }
+    if (!(t = calloc(1, sizeof(*t)))) return NULL;
+    t->listen_fd = t->interrupt_fd = -1;
+    t->width = width;
+    t->height = height;
+    t->port = value;
+    if (pthread_mutex_init(&t->mutex, NULL)) { free(t); return NULL; }
+    if (!(t->cert = strdup(cert)) || !(t->key = strdup(key)) ||
+        !(t->sam = strdup(sam)) || !(t->user = strdup(user)) ||
+        !valid_account(t) || !rdp_fb_init(&t->latest, width, height)) goto failed;
+    rdp_fb_clear(&t->latest, 0, 0, 0);
+    if (WSAStartup(MAKEWORD(2, 2), &wsa)) goto failed;
+    if ((t->listen_fd = socket(AF_INET, SOCK_STREAM, 0)) == -1 ||
+        fcntl(t->listen_fd, F_SETFD, FD_CLOEXEC) == -1 ||
+        fcntl(t->listen_fd, F_SETFL, O_NONBLOCK) == -1) goto failed_wsa;
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(value);
+    if (bind(t->listen_fd, (struct sockaddr *)&addr, sizeof(addr)) ||
+        listen(t->listen_fd, 1)) goto failed_wsa;
+    t->alive = 1;
+    if (pthread_create(&t->worker, NULL, worker_main, t)) goto failed_wsa;
+    return t;
+
+failed_wsa:
+    WSACleanup();
+failed:
+    free_transport(t);
+    return NULL;
+}
+
+void rdp_transport_stop(struct rdp_transport *t)
+{
+    if (!t) return;
+    pthread_mutex_lock(&t->mutex);
+    t->stopping = 1;
+    if (t->interrupt_fd != -1) shutdown(t->interrupt_fd, SHUT_RDWR);
+    pthread_mutex_unlock(&t->mutex);
+    pthread_join(t->worker, NULL);
+    WSACleanup();
+    free_transport(t);
+}
+
+void rdp_transport_disconnect(struct rdp_transport *t)
+{
+    if (!t) return;
+    pthread_mutex_lock(&t->mutex);
+    if (t->interrupt_fd != -1) shutdown(t->interrupt_fd, SHUT_RDWR);
+    pthread_mutex_unlock(&t->mutex);
+}
+
+unsigned int rdp_transport_port(struct rdp_transport *t)
+{
+    unsigned int port;
+    if (!t) return 0;
+    pthread_mutex_lock(&t->mutex);
+    port = t->alive ? t->port : 0;
+    pthread_mutex_unlock(&t->mutex);
+    return port;
+}
+
+void rdp_transport_publish(struct rdp_transport *t, const struct rdp_framebuffer *frame)
+{
+    if (!t || frame->width != t->width || frame->height != t->height) return;
+    if (pthread_mutex_trylock(&t->mutex)) return;
+    if (t->latest.serial != frame->serial)
+    {
+        memcpy(t->latest.pixels, frame->pixels, frame->size);
+        t->latest.serial = frame->serial;
+    }
+    if (t->interrupt_fd != -1 && !t->active && t->handshake_start &&
+        time(NULL) - t->handshake_start > 30) shutdown(t->interrupt_fd, SHUT_RDWR);
+    pthread_mutex_unlock(&t->mutex);
+}
+
+int rdp_transport_next_input(struct rdp_transport *t, struct rdp_input_event *event)
+{
+    int ret = 0;
+    if (!t) return 0;
+    pthread_mutex_lock(&t->mutex);
+    if (t->reset)
+    {
+        memset(event, 0, sizeof(*event));
+        event->kind = RDP_INPUT_RESET;
+        t->reset = 0;
+        ret = 1;
+    }
+    else if (t->count)
+    {
+        *event = t->events[t->head];
+        t->head = (t->head + 1) % INPUT_LIMIT;
+        --t->count;
+        ret = 1;
+    }
+    pthread_mutex_unlock(&t->mutex);
+    return ret;
 }

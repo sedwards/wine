@@ -15,7 +15,24 @@
 #ifndef __WINE_RDP_TRANSPORT_H
 #define __WINE_RDP_TRANSPORT_H
 
-/* Keep Wine and WinPR types in different translation units. */
+#include "framebuffer.h"
+
+/* No Wine/WinPR ABI types cross this boundary. */
+struct rdp_transport;
+enum rdp_input_kind { RDP_INPUT_RESET, RDP_INPUT_SCAN, RDP_INPUT_UNICODE,
+                      RDP_INPUT_MOUSE, RDP_INPUT_EXT_MOUSE, RDP_INPUT_SYNC };
+struct rdp_input_event
+{
+    uint16_t kind, flags, code, x, y;
+};
+
 int rdp_transport_probe(void);
+int rdp_transport_requested(void);
+struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height);
+void rdp_transport_stop(struct rdp_transport *transport);
+void rdp_transport_disconnect(struct rdp_transport *transport);
+unsigned int rdp_transport_port(struct rdp_transport *transport);
+void rdp_transport_publish(struct rdp_transport *transport, const struct rdp_framebuffer *frame);
+int rdp_transport_next_input(struct rdp_transport *transport, struct rdp_input_event *event);
 
 #endif
