@@ -810,6 +810,30 @@ Aggregate statistics and FreeRDP/WinPR diagnostics are independent
 of the Wine debug channels. Do not enable per-frame or verbose
 Explorer message tracing when measuring throughput or latency.
 
+## 14. Window station regression testing
+
+The user32 winstation test reported 337 assertions, 13 failures and 10
+TODO results in a named shell desktop. Seven failures were comparisons
+against the literal name Default in test_inputdesktop. Named desktop
+objects must retain their real names. The test now derives its expected
+initial name from the calling thread's desktop and still verifies input
+desktop identity, desktop switching, handle independence, SendInput
+success on the input desktop and rejection on an inactive desktop.
+
+The remaining six failures were caused by Explorer creating its desktop
+with DESKTOP_ALL_ACCESS (0x1ff), omitting standard rights. Child
+processes duplicate that handle with DUPLICATE_SAME_ACCESS; in particular,
+GetUserObjectSecurity cannot read its DACL without READ_CONTROL.
+Explorer now requests STANDARD_RIGHTS_REQUIRED | DESKTOP_ALL_ACCESS
+(0xf01ff), including for non-RDP virtual desktops. Existing security
+checks are unchanged. Rebuild Explorer and restart the test desktop
+before repeating user32 winstation. Do not interact with the remote
+client during the input-desktop switching tests.
+
+The separate focus/activation failures in user32 win and existing
+cross-desktop foreground TODO results still require investigation.
+These changes are source-reviewed, not runtime-validated.
+
 ## References
 
 - Wine: programs/explorer/desktop.c, programs/winecfg/x11drvdlg.c,

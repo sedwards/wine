@@ -591,7 +591,7 @@ static void test_inputdesktop(void)
 {
     HDESK input_desk, old_input_desk, thread_desk, old_thread_desk, new_desk;
     DWORD ret;
-    CHAR name[1024];
+    CHAR name[1024], initial_name[1024];
     INPUT inputs[1];
 
     inputs[0].type = INPUT_KEYBOARD;
@@ -599,20 +599,28 @@ static void test_inputdesktop(void)
     inputs[0].ki.wScan = 0x3c0;
     inputs[0].ki.dwFlags = KEYEVENTF_UNICODE;
 
+    /* The interactive desktop may be named by the session host, e.g.
+     * Explorer's virtual desktop. Verify that it is the input desktop
+     * and that switching away and back restores the same name. */
+    ret = GetUserObjectInformationA(GetThreadDesktop(GetCurrentThreadId()),
+                                    UOI_NAME, initial_name, sizeof(initial_name), NULL);
+    ok(ret, "GetUserObjectInformation failed, error %lu\n", GetLastError());
+    if (!ret) return;
+
     /* OpenInputDesktop creates new handles for each calls */
     old_input_desk = OpenInputDesktop(0, FALSE, DESKTOP_ALL_ACCESS);
     ok(old_input_desk != NULL, "OpenInputDesktop failed!\n");
     memset(name, 0, sizeof(name));
     ret = GetUserObjectInformationA(old_input_desk, UOI_NAME, name, 1024, NULL);
     ok(ret, "GetUserObjectInformation failed!\n");
-    ok(!strcmp(name, "Default"), "unexpected desktop %s\n", name);
+    ok(!strcmp(name, initial_name), "unexpected desktop %s, expected %s\n", name, initial_name);
 
     input_desk = OpenInputDesktop(0, FALSE, DESKTOP_ALL_ACCESS);
     ok(input_desk != NULL, "OpenInputDesktop failed!\n");
     memset(name, 0, sizeof(name));
     ret = GetUserObjectInformationA(input_desk, UOI_NAME, name, 1024, NULL);
     ok(ret, "GetUserObjectInformation failed!\n");
-    ok(!strcmp(name, "Default"), "unexpected desktop %s\n", name);
+    ok(!strcmp(name, initial_name), "unexpected desktop %s, expected %s\n", name, initial_name);
 
     ok(old_input_desk != input_desk, "returned the same handle!\n");
     ret = CloseDesktop(input_desk);
@@ -623,7 +631,7 @@ static void test_inputdesktop(void)
     ok(old_thread_desk != NULL, "GetThreadDesktop failed!\n");
     memset(name, 0, sizeof(name));
     ret = GetUserObjectInformationA(old_thread_desk, UOI_NAME, name, 1024, NULL);
-    ok(!strcmp(name, "Default"), "unexpected desktop %s\n", name);
+    ok(!strcmp(name, initial_name), "unexpected desktop %s, expected %s\n", name, initial_name);
 
     SetLastError(0xdeadbeef);
     ret = SendInput(1, inputs, sizeof(INPUT));
@@ -662,7 +670,7 @@ static void test_inputdesktop(void)
     ok(thread_desk == old_thread_desk, "thread desktop doesn't match!\n");
     memset(name, 0, sizeof(name));
     ret = GetUserObjectInformationA(thread_desk, UOI_NAME, name, 1024, NULL);
-    ok(!strcmp(name, "Default"), "unexpected desktop %s\n", name);
+    ok(!strcmp(name, initial_name), "unexpected desktop %s, expected %s\n", name, initial_name);
 
     SetLastError(0xdeadbeef);
     ret = SendInput(1, inputs, sizeof(INPUT));
@@ -676,7 +684,7 @@ static void test_inputdesktop(void)
     ok(thread_desk == old_input_desk, "thread desktop doesn't match!\n");
     memset(name, 0, sizeof(name));
     ret = GetUserObjectInformationA(thread_desk, UOI_NAME, name, 1024, NULL);
-    ok(!strcmp(name, "Default"), "unexpected desktop %s\n", name);
+    ok(!strcmp(name, initial_name), "unexpected desktop %s, expected %s\n", name, initial_name);
 
     SetLastError(0xdeadbeef);
     ret = SendInput(1, inputs, sizeof(INPUT));
@@ -724,7 +732,7 @@ static void test_inputdesktop(void)
     memset(name, 0, sizeof(name));
     ret = GetUserObjectInformationA(input_desk, UOI_NAME, name, 1024, NULL);
     ok(ret, "GetUserObjectInformation failed!\n");
-    ok(!strcmp(name, "Default"), "unexpected desktop %s\n", name);
+    ok(!strcmp(name, initial_name), "unexpected desktop %s, expected %s\n", name, initial_name);
 
     ret = SetThreadDesktop(old_thread_desk);
     ok(ret, "SetThreadDesktop failed!\n");
@@ -732,7 +740,7 @@ static void test_inputdesktop(void)
     ok(thread_desk == old_thread_desk, "thread desktop doesn't match!\n");
     memset(name, 0, sizeof(name));
     ret = GetUserObjectInformationA(thread_desk, UOI_NAME, name, 1024, NULL);
-    ok(!strcmp(name, "Default"), "unexpected desktop %s\n", name);
+    ok(!strcmp(name, initial_name), "unexpected desktop %s, expected %s\n", name, initial_name);
 
     SetLastError(0xdeadbeef);
     ret = SendInput(1, inputs, sizeof(INPUT));
