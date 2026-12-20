@@ -6,10 +6,19 @@ This branch implements an experimental headless RDP graphics backend,
 including cross-process DIB composition, Explorer background capture,
 fixed display metadata, an opt-in loopback-only FreeRDP peer worker,
 NLA credential configuration, uncompressed bitmap tiles, remote input,
-reconnect, winecfg selection and termsrv.exe control. These are initial
-source implementations, not a validated end-to-end RDP server. The full
-Wine build and authenticated client tests must pass before deployment.
-Without explicit transport configuration only local composition is enabled.
+reconnect, winecfg selection and termsrv.exe control.
+
+**Milestone: interactive RDP proof of concept (December 19, 2026).**
+The developer reported a successful Linux x86-64 session with FreeRDP
+3.33.1: NLA authentication, activation, remote Notepad rendering,
+window dragging and text entry all worked after b07929e and b5aae45.
+This is an integration smoke test, not a production security or
+compatibility qualification. Redraw lag remains; no measured FPS or
+latency baseline has yet been collected. Wrong-password and wrong-user
+rejection, reconnect, sustained load and other platforms remain to be
+validated. Without explicit transport configuration only local
+composition is enabled. The next phase targets low-latency graphics
+and accelerated application presentation.
 
 The objective is to run a Wine Explorer virtual desktop without an X server,
 Wayland compositor, macOS WindowServer/Quartz graphics driver, Xvfb or xrdp.
@@ -169,9 +178,13 @@ also parses the RSA certificate and key at startup; FreeRDP 2 checks
 their usability during the TLS handshake. Use a matching RSA pair.
 
 NLA/CredSSP is required: plain TLS-only and legacy RDP negotiation are
-disabled. The Logon callback requires automatic NLA authentication and
-the exact configured username. Activation and input require that
-FreeRDP marks the peer authenticated. No password is stored in Wine's
+disabled. FreeRDP 3 explicitly enables NTLM and excludes Kerberos for
+local SAM accounts. SAM lookup lengths exclude the terminating NUL.
+FreeRDP 3.33+ uses SspiNtlmHashCallback to validate the actual NTLM
+account and supply its response key; FreeRDP still verifies the password
+proof and completes CredSSP before Logon authorizes the session. Older
+versions use the populated Logon identity. Activation and input require
+that FreeRDP marks the peer authenticated. No password is stored in Wine's
 registry. The SAM contains password-equivalent hashes; protect it like
 a private key. The service is not an OS account login system: an
 authenticated peer controls the owning Wine desktop and its Unix user's
@@ -213,7 +226,12 @@ Then connect an RDP client to 127.0.0.1:3390 as rdpuser, using NLA,
 1024x768, 32-bit color and the verified server certificate. For a
 FreeRDP client (the executable name may be xfreerdp3 or xfreerdp):
 
-    xfreerdp /v:127.0.0.1:3390 /u:rdpuser /size:1024x768 /bpp:32 /sec:nla
+    wlfreerdp3 /v:localhost:3390 /u:rdpuser /size:1024x768 /bpp:32 /sec:nla '/auth-pkg-list:ntlm,!kerberos'
+
+This was the tested client on Wayland (the Wayland client is deprecated;
+use the SDL3 client or X11 client when available). Keep certificate
+verification enabled. For an interactive smoke test, launch notepad.exe
+instead of termsrv.exe: the configured listener starts automatically.
 
 Do not put passwords in command-line arguments. The first connection
 must be validated using a disposable account and prefix; also verify
@@ -359,13 +377,18 @@ valid on its thread only; the transport copies it into worker-owned
 snapshots before transmission.
 
 rdp_input.c drains a bounded 512-event native queue on the desktop
-thread and injects Wine INPUT records with NtUserSendInput. It handles
-scancodes, extended keys, Unicode, absolute mouse motion, buttons,
-horizontal/vertical wheel and keyboard toggle synchronization.
+thread. It uses NtUserSendHardwareInput with SEND_HWMSG_DESKTOP and
+raw pixel coordinates. wineserver validates that the calling thread
+owns the desktop window, selects that desktop, and uses normal focus,
+capture and hit-testing instead of targeting the desktop window itself.
+This fixes SendInput rejection on a non-current input desktop. It
+handles scancodes, extended keys, Unicode, absolute mouse motion,
+buttons, horizontal/vertical wheel and keyboard toggle synchronization.
 On disconnect or queue overflow it discards outstanding events and
-releases tracked keys/buttons before processing a new peer. Remote cursor
-shapes, uncommon E1 sequences, keyboard layouts, focus and SendInput
-behavior across virtual desktops need testing.
+releases tracked keys/buttons before processing a new peer. This still
+uses Wine's current input-desktop switching; independent concurrent
+sessions, cursor shapes, relative mouse motion, uncommon E1 sequences,
+keyboard layouts and mixed DPI need further work.
 
 Standalone bitmap tile test (no Wine or FreeRDP needed):
 
@@ -383,14 +406,14 @@ Standalone descriptor/mapping regression test (POSIX host):
         -o /tmp/rdp-shared-surface-test
     /tmp/rdp-shared-surface-test
 
-For a visual smoke test, set WINE_RDP_FRAME_DUMP to a private output
-prefix, e.g. /tmp/rdp-frame. Explorer writes up to 16 numbered PPM
-files when the desktop image changes (0600, create-only).
-These files can contain sensitive application content; remove them
-after testing. Open Notepad and another application, move/overlap/minimize
-their windows and inspect the frames. A subsequent test should validate
-the same operations after different processes terminate unexpectedly.
-Use a new dump prefix on each run.
+The previous PPM capture facility was useful for the pre-transport
+milestone. It is no longer needed for ordinary integration tests.
+Leave WINE_RDP_FRAME_DUMP unset and use the RDP client and numeric
+performance counters instead. Existing captures can contain sensitive
+application content; remove them when no longer needed. Retire the
+debug file writer in the first performance changeset. Retain the
+in-memory framebuffer, shared window surfaces and last-sent state
+needed for composition, damage detection and reconnect.
 
 ## 8. Implementation milestones and validation
 
@@ -402,9 +425,9 @@ Use a new dump prefix on each run.
    WAYLAND_DISPLAY unset. Make explicit selection fail closed.
 3. Cross-process software compositor (initial implementation); verify Explorer, Notepad, menus,
    overlapping windows, invalidation, movement and resource cleanup.
-4. Authenticated loopback transport, bitmap updates and input (initial
-   source implementation); compile with FreeRDP 2 and 3, then test
-   with FreeRDP, mstsc and macOS Windows App. Verify auth rejection,
+4. Authenticated loopback transport, bitmap updates and input
+   (interactive smoke test passed with FreeRDP 3.33.1 on Linux x86-64).
+   Test FreeRDP 2, mstsc and macOS Windows App. Verify auth rejection,
    disconnect/reconnect, output throttling and deterministic teardown.
 5. termsrv.exe control utility, named winecfg configuration and lifecycle
    (initial source implementation). Direct non-loopback deployment remains
@@ -419,6 +442,117 @@ where the native dependencies are available. Test with a fresh Wine
 prefix and verify no X11/Wayland/Quartz driver is loaded for RDP desktops.
 Run existing user32/gdi32 tests and ordinary graphics-driver regressions
 with RDP disabled.
+
+## 9. Next changesets: performance and gaming
+
+The existing software path is the correctness fallback. Work in
+reviewable changesets and do not equate a nominal timer frequency
+with measured presented FPS. Keep RDP NLA and the loopback-only listener
+unchanged during this phase.
+
+### Phase A — low-latency software desktop
+
+1. Remove the PPM file writer; add opt-in aggregate timing and byte
+   counters (monotonic clocks, no image contents). Count input queue
+   delay, composition time, committed frames, publication/skipped
+   frames, tiles/bytes submitted, write blocking and refreshes.
+   Keep the current interactive smoke test as a baseline.
+2. Replace the fixed 50 ms owner timer with configurable frame pacing:
+   default target 60 Hz; allow 30/60/90/120/144 Hz requests with a
+   bounded range. A Windows message timer is an interim solution;
+   use a monotonic deadline and a waitable/wakeable owner loop for
+   accurate higher rates. Advertise a consistent synthetic refresh
+   rate; correct the observed duplicate DISPLAY1/DISPLAY2 geometry
+   (1024x1536 virtual screen for a 1024x768 RDP desktop).
+3. Add a native worker wake event to the FreeRDP event handles so
+   publishing a changed frame wakes the transport immediately.
+   Preserve single-thread peer ownership, bounded work and prompt
+   shutdown. Wake the desktop on input/surface updates with a
+   coalesced notification; keep a periodic recovery tick.
+4. Track per-surface serials, old/new bounds, dirty tiles and z-order
+   invalidation. Recompose only affected regions, including uncovered
+   pixels after moves, resize, minimize, destruction and alpha changes.
+   Skip idle composition and unchanged snapshots. Keep a full-refresh
+   fallback and compare incremental output against full composition
+   in regression tests.
+5. Batch compatible bitmap rectangles per BitmapUpdate within negotiated
+   protocol/fragmentation limits; replace the fixed 128-tile-per-50-ms
+   budget with bounded byte/time work, fairness and immediate continuation
+   when work remains. Use the newest completed frame, drop superseded
+   unsent work, and never queue unbounded stale frames or lose refresh
+   damage. Avoid full-frame copies where ownership permits.
+
+Targets (not measurements): responsive 60 Hz desktop at 1080p on
+suitable hardware/network; 120 Hz or higher when measured client,
+encoder, transport and compositor capacity permit. Raw BGRA at 1080p60
+is about 498 MB/s (3.98 Gbit/s) before overhead, so increasing timers
+alone is not a gaming solution. A client does not universally negotiate
+one maximum FPS in classic bitmap mode. Measure frame age, throughput
+and client presentation; adapt to congestion, not just refresh metadata.
+
+### Phase B — RDP graphics pipeline and compression
+
+6. Probe matching freerdp-server3 (and supported optional codec APIs).
+   Add a narrowly scoped drdynvc/RDPGFX channel manager in the transport
+   worker. Negotiate client graphics capabilities; create/map an RDPGFX
+   surface and send frame boundaries, track acknowledgements and bound
+   in-flight frames. Keep classic bitmaps for unsupported clients.
+   Do not enable unrelated clipboard/device/drive forwarding.
+7. Implement software H.264/AVC420 encoding first using available
+   FreeRDP codec support or an optional encoder adapter; negotiate AVC444
+   only where supported and useful for text. Consider other codecs only
+   after checking client support. Handle keyframes, reset, resize,
+   color conversion and reconnect. Add adaptive bitrate/frame pacing
+   and drop obsolete frames under backpressure.
+8. Introduce optional hardware encoding (Linux VA-API initially on
+   supported Intel/AMD devices; NVENC on supported NVIDIA devices,
+   then VideoToolbox on macOS). Detect capabilities and preserve software
+   encoding and classic bitmap fallback. Compare CPU use, quality,
+   latency and actual encoder FPS.
+
+### Phase C — accelerated Wine application rendering
+
+9. Add a headless GPU capability probe and adapter mapping (DRM render
+   nodes, Vulkan physical-device UUID and matching PCI identity). Build
+   Wine with Vulkan enabled; verify the actual renderer rather than
+   silently using a software Vulkan ICD. No X11 or Wayland requirement.
+10. Implement RDP client_surface lifecycle using pCreateClientSurface
+    and the existing win32u surface callbacks. For OpenGL investigate
+    the existing win32u EGL pbuffer/framebuffer paths and surfaceless
+    EGL; present into a bounded readback surface before optimizing.
+    For Vulkan investigate the existing null-driver VK_EXT_headless_surface
+    mapping in win32u/vulkan.c and pVulkanInit/driver surface hooks.
+    A headless surface is not itself a capture mechanism: implement
+    explicit swapchain image acquisition, capture before presentation,
+    synchronization, format/layout/queue ownership and resize handling.
+    Where headless WSI is unavailable, evaluate explicit virtual
+    swapchains rather than requiring a host compositor. Start with
+    a simple native Vulkan triangle and OpenGL test.
+11. Feed completed GPU frames to the existing desktop compositor,
+    initially via asynchronous staging readback. Integrate DXVK
+    (D3D9/10/11) and vkd3d-proton (D3D12) only after native Vulkan
+    presentation is validated; test wined3d OpenGL independently.
+    Preserve normal GDI windows, layering, clipping and window movement.
+12. Add an optional Linux GPU-native path using compatible external
+    memory / DMA-BUF formats, modifiers, fences and a GPU compositor.
+    Pass GPU buffers across processes with validated descriptors and
+    lifetimes. Convert to encoder-compatible NV12/P010 as supported
+    and avoid CPU readback when device/driver interoperability permits.
+    Retain bounded staging fallback when zero-copy is not available.
+13. Gaming usability: relative mouse input, pointer lock, cursor
+    shape/visibility, input wakeups, audio, fullscreen/borderless
+    presentation, dynamic resolution and frame pacing. Test 60/120 Hz
+    client rendering, reconnect under load, resize, resource cleanup,
+    incorrect credentials and non-RDP driver regressions.
+
+GPU application rendering, GPU composition and hardware video encoding
+are separate capabilities. A hardware encoder alone cannot accelerate
+Direct3D, and rendering offscreen alone cannot deliver frames over RDP.
+Do not claim support for a game/API until visible remote presentation
+and input are verified. Prioritize Linux x86-64 and the existing
+FreeRDP 3.33.1 environment; keep Linux ARM64/RISC-V and macOS portable
+through optional backends. No new GPU or codec features are implemented
+by this documentation update.
 
 ## References
 
