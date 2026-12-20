@@ -30,6 +30,9 @@ int main(void)
     };
     const uint8_t shape[] = {0xa0, 0x40};
     const uint8_t premul[] = {50, 25, 0, 128};
+    const uint8_t mixed[] = {1,2,3,255, 4,5,6,255, 0,0,0,0, 50,25,0,128, 7,8,9,255};
+    const uint8_t expected[] = {1,2,3,255, 4,5,6,255, 100,100,100,255,
+                                100,75,50,255, 7,8,9,255};
 
     assert(!rdp_fb_size(0, 1));
     assert(!rdp_fb_size(UINT_MAX, UINT_MAX));
@@ -69,6 +72,26 @@ int main(void)
     rdp_fb_destroy(&src);
     rdp_fb_destroy(&dst);
     assert(!src.pixels && !dst.pixels);
+
+    /* Opaque runs separated by transparent and translucent pixels. */
+    assert(rdp_fb_init(&src, 5, 1));
+    assert(rdp_fb_init(&dst, 5, 1));
+    full.right = 5;
+    assert(rdp_fb_update(&src, full, mixed, sizeof(mixed), sizeof(mixed), 0,
+                         NULL, 0, 0, 0, 1, 255));
+    rdp_fb_clear(&dst, 100, 100, 100);
+    rdp_fb_blit(&dst, &src, full, 0, 0);
+    assert(!memcmp(dst.pixels, expected, sizeof(expected)));
+    /* The opaque DIB path must ignore arbitrary source alpha bytes. */
+    assert(rdp_fb_update(&src, full, mixed, sizeof(mixed), sizeof(mixed), 0,
+                         NULL, 0, 0, 0, 0, 255));
+    for (unsigned int i = 0; i < 5; ++i)
+    {
+        assert(!memcmp(src.pixels + i * 4, mixed + i * 4, 3));
+        assert(src.pixels[i * 4 + 3] == 255);
+    }
+    rdp_fb_destroy(&src);
+    rdp_fb_destroy(&dst);
     puts("RDP framebuffer tests passed");
     return 0;
 }

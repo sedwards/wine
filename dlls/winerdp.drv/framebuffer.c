@@ -136,6 +136,16 @@ int rdp_fb_update(struct rdp_framebuffer *fb, struct rdp_rect dirty,
         mask = shape ? (const uint8_t *)shape +
             (shape_bottom_up ? (int)fb->height - 1 - y : y) * shape_stride : NULL;
         dst = fb->pixels + y * fb->stride;
+        /* Ordinary GDI and GPU readback DIBs are opaque. Copy their
+         * color channels directly and normalize the unused alpha byte.
+         * Do not apply this shortcut to shaped or layered windows. */
+        if (!mask && !per_pixel_alpha && opacity == 255)
+        {
+            memcpy(dst + dirty.left * 4, src + dirty.left * 4,
+                   (dirty.right - dirty.left) * 4);
+            for (x = dirty.left; x < dirty.right; ++x) dst[x * 4 + 3] = 255;
+            continue;
+        }
         for (x = dirty.left; x < dirty.right; ++x)
         {
             if (mask && !(mask[x / 8] & (0x80 >> (x & 7))))
@@ -164,7 +174,7 @@ void rdp_fb_blit(struct rdp_framebuffer *dst, const struct rdp_framebuffer *src,
 {
     struct rdp_rect clipped;
     int64_t dx, dy, left, top, right, bottom;
-    int row, col, c;
+    int row, col, c, run;
     const uint8_t *s;
     uint8_t *d;
     unsigned int inv, value;
@@ -191,7 +201,17 @@ void rdp_fb_blit(struct rdp_framebuffer *dst, const struct rdp_framebuffer *src,
         for (col = left; col < right; ++col, s += 4, d += 4)
         {
             if (!s[3]) continue;
-            if (s[3] == 255) { memcpy(d, s, 4); continue; }
+            if (s[3] == 255)
+            {
+                /* Copy contiguous opaque pixels in bulk, retaining
+                 * the premultiplied blend for mixed-alpha pixels. */
+                for (run = 1; run < right - col && s[run * 4 + 3] == 255; ++run) {}
+                memcpy(d, s, (size_t)run * 4);
+                col += run - 1;
+                s += (run - 1) * 4;
+                d += (run - 1) * 4;
+                continue;
+            }
             inv = 255 - s[3];
             for (c = 0; c < 4; ++c)
             {

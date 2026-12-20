@@ -199,11 +199,15 @@ static struct rdp_rect surface_bounds(const struct rdp_compositor *comp,
     return r;
 }
 
+static BOOL same_geometry(const struct rdp_shared_header *a, const struct rdp_shared_header *b)
+{
+    return a->visible == b->visible && a->initialized == b->initialized &&
+           a->destroyed == b->destroyed && !memcmp(&a->rect, &b->rect, sizeof(a->rect));
+}
+
 static BOOL same_header(const struct rdp_shared_header *a, const struct rdp_shared_header *b)
 {
-    return a->serial == b->serial && a->visible == b->visible &&
-           a->initialized == b->initialized && a->destroyed == b->destroyed &&
-           !memcmp(&a->rect, &b->rect, sizeof(a->rect));
+    return a->serial == b->serial && same_geometry(a, b);
 }
 
 static BOOL same_scene(const struct rdp_scene_entry *a, const struct rdp_scene_entry *b)
@@ -305,8 +309,11 @@ int rdp_compositor_tick(struct rdp_compositor *comp)
     }
 
     /* Recompose every intersecting layer, not only the changed surface.
-     * Recheck its header under lock: if a producer changed since the
-     * snapshot, discard scratch and retry rather than commit stale damage. */
+     * Geometry changes invalidate the snapshot. Pixel-only updates
+     * can be composed safely under the reader lock. Keep the earlier
+     * serial in the scene snapshot so changes outside this candidate
+     * region will be invalidated on the next tick. This avoids starvation
+     * when a producer renders continuously. */
     for (i = 0; i < used; ++i)
     {
         slot = order[i];
@@ -318,7 +325,7 @@ int rdp_compositor_tick(struct rdp_compositor *comp)
         clip.bottom = min(clip.bottom, region.bottom);
         if (rect_empty(clip)) continue;
         if (!rdp_shared_lock(surface, 0)) return 0;
-        if (!same_header(surface->header, &next[slot].header))
+        if (!same_geometry(surface->header, &next[slot].header))
         {
             rdp_shared_unlock(surface);
             return 0;

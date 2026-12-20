@@ -60,8 +60,17 @@ static struct client_surface *rdp_create_client_surface(HWND hwnd, int format, B
 static UINT rdp_opengl_init(UINT version, const struct opengl_funcs *funcs,
                             const struct opengl_driver_funcs **driver)
 {
-    if (!gpu_requested() || !funcs->egl_handle || !*driver) return STATUS_NOT_IMPLEMENTED;
     if (version != WINE_OPENGL_DRIVER_VERSION) return STATUS_REVISION_MISMATCH;
+    if (!gpu_requested())
+    {
+        WARN("RDP OpenGL is disabled; launch the desktop with WINE_RDP_GPU=1 for 3D tests\n");
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    if (!funcs->egl_handle || !*driver)
+    {
+        ERR("RDP OpenGL requires a successfully loaded host EGL backend\n");
+        return STATUS_NOT_IMPLEMENTED;
+    }
     /* Keep the EGL surfaceless backend that win32u has already loaded. */
     TRACE("RDP experimental surfaceless EGL enabled\n");
     return STATUS_SUCCESS;
