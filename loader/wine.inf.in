@@ -37,20 +37,6 @@ AddReg=Wow64
 WineFakeDlls=FakeDllsPreInstall
 AddReg=Wow64
 
-; Native RV64 has no supported 32-bit guest architecture. Install the
-; essential COM proxy and register RpcSs before the first desktop UI.
-[PreInstall.ntriscv64]
-WineFakeDlls=FakeDllsPreInstall,FakeDllsPreInstall.ntriscv64
-
-[PreInstall.ntriscv64.Services]
-AddService=RpcSs,0,RpcSsService
-AddService=MountMgr,0x800,MountMgrService
-
-[FakeDllsPreInstall.ntriscv64]
-11,,atl100.dll
-11,,actxprxy.dll
-11,,rpcss.exe
-
 [PreInstall.Services]
 AddService=MountMgr,0x800,MountMgrService
 
