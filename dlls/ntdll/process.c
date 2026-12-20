@@ -760,9 +760,9 @@ NTSTATUS WINAPI DbgUiIssueRemoteBreakin( HANDLE process )
         if ((status = NtQueryInformationProcess( process, ProcessBasicInformation, &info, sizeof(info), NULL )))
             return status;
         if ((status = NtReadVirtualMemory( process, info.PebBaseAddress, &peb, sizeof(peb), NULL ))) return status;
-        if (!peb.Ldr) return STATUS_DLL_NOT_FOUND;
-        if ((status = NtReadVirtualMemory( process, peb.Ldr, &ldr, sizeof(ldr), NULL ))) return status;
-        head = (LIST_ENTRY *)((ULONG_PTR)peb.Ldr + offsetof(PEB_LDR_DATA, InLoadOrderModuleList));
+        if (!peb.LdrData) return STATUS_DLL_NOT_FOUND;
+        if ((status = NtReadVirtualMemory( process, peb.LdrData, &ldr, sizeof(ldr), NULL ))) return status;
+        head = (LIST_ENTRY *)((ULONG_PTR)peb.LdrData + offsetof(PEB_LDR_DATA, InLoadOrderModuleList));
         link = ldr.InLoadOrderModuleList.Flink;
         for (count = 0; link && link != head && count < 1024; count++)
         {
