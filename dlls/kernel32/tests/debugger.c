@@ -155,6 +155,7 @@ static int _load_blackbox(unsigned int line, const char* logfile, void* blackbox
     BOOL ret;
     char buf[4096];
 
+    memset(blackbox, 0, size);
     hFile = CreateFileA(logfile, GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, 0);
     if (hFile == INVALID_HANDLE_VALUE)
     {
@@ -165,6 +166,11 @@ static int _load_blackbox(unsigned int line, const char* logfile, void* blackbox
     ret = ReadFile(hFile, blackbox, size, &read, NULL);
     ok(ret, "ReadFile failed: %ld\n", GetLastError());
     ok(read == size, "wrong size for '%s': read=%ld\n", logfile, read);
+    if (!ret || read != size)
+    {
+        CloseHandle(hFile);
+        return 0;
+    }
     ret = ReadFile(hFile, buf, sizeof(buf) - 1, &read, NULL);
     if (ret && read)
     {
@@ -681,6 +687,16 @@ static void crash_and_debug(HKEY hkey, const char* argv0, const char* dbgtasks)
     }
 #endif
     ok(wait_code == WAIT_OBJECT_0, "Timed out waiting for the child to crash\n");
+    if (wait_code != WAIT_OBJECT_0)
+    {
+        TerminateProcess(info.hProcess, WAIT_TIMEOUT);
+        WaitForSingleObject(info.hProcess, 5000);
+        CloseHandle(info.hProcess);
+        CloseHandle(start_event);
+        CloseHandle(done_event);
+        DeleteFileA(dbglog);
+        return;
+    }
     bRet = GetExitCodeProcess(info.hProcess, &exit_code);
     ok(bRet, "GetExitCodeProcess failed: err=%ld\n", GetLastError());
     if (strstr(dbgtasks, "code2"))
@@ -717,7 +733,13 @@ static void crash_and_debug(HKEY hkey, const char* argv0, const char* dbgtasks)
 #endif
     ok(wait_code == WAIT_OBJECT_0, "Timed out waiting for the debugger\n");
 
-    ok(load_blackbox(dbglog, &dbg_blackbox, sizeof(dbg_blackbox)), "failed to open: %s\n", dbglog);
+    if (wait_code != WAIT_OBJECT_0 || !load_blackbox(dbglog, &dbg_blackbox, sizeof(dbg_blackbox)))
+    {
+        CloseHandle(start_event);
+        CloseHandle(done_event);
+        DeleteFileA(dbglog);
+        return;
+    }
 
     ok(dbg_blackbox.argc == 6, "wrong debugger argument count: %d\n", dbg_blackbox.argc);
     ok(dbg_blackbox.pid == info.dwProcessId, "the child and debugged pids don't match: %ld != %ld\n", info.dwProcessId, dbg_blackbox.pid);
@@ -1096,8 +1118,8 @@ static void test_debug_loop(int argc, char **argv)
     ret = CloseHandle(pi.hProcess);
     ok(ret, "CloseHandle failed, last error %#lx.\n", GetLastError());
 
-    load_blackbox(blackbox_file, &blackbox, sizeof(blackbox));
-    ok(!blackbox.failures, "Got %ld failures from child process.\n", blackbox.failures);
+    if (load_blackbox(blackbox_file, &blackbox, sizeof(blackbox)))
+        ok(!blackbox.failures, "Got %ld failures from child process.\n", blackbox.failures);
 
     ret = DeleteFileA(blackbox_file);
     ok(ret, "DeleteFileA failed, last error %#lx.\n", GetLastError());
@@ -1474,8 +1496,8 @@ static void test_debug_children(const char *name, DWORD flag, BOOL debug_child, 
     ret = CloseHandle(pi.hProcess);
     ok(ret, "CloseHandle failed, last error %ld.\n", GetLastError());
 
-    load_blackbox(blackbox_file, &blackbox, sizeof(blackbox));
-    ok(!blackbox.failures, "Got %ld failures from child process.\n", blackbox.failures);
+    if (load_blackbox(blackbox_file, &blackbox, sizeof(blackbox)))
+        ok(!blackbox.failures, "Got %ld failures from child process.\n", blackbox.failures);
 
     ret = DeleteFileA(blackbox_file);
     ok(ret, "DeleteFileA failed, last error %ld.\n", GetLastError());
