@@ -1859,7 +1859,8 @@ static void update_wineprefix( BOOL force )
         BOOL success;
 
         process = start_rundll32( inf_path, L"PreInstall", IMAGE_FILE_MACHINE_TARGET_HOST );
-        if (process) hwnd = show_wait_window();
+        /* Do not start the desktop through the progress window before native COM and services are installed. */
+        if (process && machines[0].Machine != IMAGE_FILE_MACHINE_RISCV64) hwnd = show_wait_window();
         success = wait_install_process( process, L"PreInstall", !!hwnd );
         if (success)
         {
@@ -1884,8 +1885,7 @@ static void update_wineprefix( BOOL force )
         update_user_profile();
 
 #if defined(__riscv) && __riscv_xlen == 64
-        if (TRACE_ON(wineboot) && !rv64_prefix_registrations_ready())
-            WARN( "RV64 prefix registration diagnostics reported missing entries\n" );
+        if (!rv64_prefix_registrations_ready()) success = FALSE;
 #endif
         if (success)
         {
