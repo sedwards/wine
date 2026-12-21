@@ -27,6 +27,7 @@ static int host_desktop(void)
         L"WINE_RDP_CERT", L"WINE_RDP_KEY", L"WINE_RDP_SAM", L"WINE_RDP_USER"
     };
     WCHAR command[] = L"explorer.exe /desktop=shell,1024x768,rdp null.exe";
+    WCHAR startup_desktop[] = L"WinSta0\\Default";
     STARTUPINFOW si = {0};
     PROCESS_INFORMATION pi;
     DWORD code = 1;
@@ -41,17 +42,29 @@ static int host_desktop(void)
         }
     }
 
+    /* Match a normal interactive Explorer launch, rather than inheriting
+     * the supervisor's desktop (which may be a service or named virtual
+     * desktop). Do not start in shell: Explorer must create/attach that
+     * desktop and establish its owner itself. Keep USER32 delay-loaded. */
     si.cb = sizeof(si);
+    si.lpDesktop = startup_desktop;
     if (!CreateProcessW(NULL, command, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))
     {
         fprintf(stderr, "Unable to start RDP Explorer desktop, error %lu\n", GetLastError());
         return 1;
     }
+    fprintf(stderr, "RDP Explorer launched on WinSta0\\Default (pid %lu); waiting for desktop host\n", pi.dwProcessId);
     CloseHandle(pi.hThread);
     if (WaitForSingleObject(pi.hProcess, INFINITE) == WAIT_OBJECT_0)
     {
-        if (!GetExitCodeProcess(pi.hProcess, &code)) code = 1;
+        if (!GetExitCodeProcess(pi.hProcess, &code))
+        {
+            fprintf(stderr, "Unable to query RDP Explorer exit status, error %lu\n", GetLastError());
+            code = 1;
+        }
+        else if (code) fprintf(stderr, "RDP Explorer exited with status %lu\n", code);
     }
+    else fprintf(stderr, "Unable to wait for RDP Explorer, error %lu\n", GetLastError());
     CloseHandle(pi.hProcess);
     return code;
 }

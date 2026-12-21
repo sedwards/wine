@@ -3032,7 +3032,13 @@ LRESULT desktop_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, 
             char buffer[37];
             WCHAR bufferW[37];
 
-            if (NtUserGetAncestor( hwnd, GA_PARENT )) return FALSE;  /* refuse to create non-desktop window */
+            HWND parent = NtUserGetAncestor( hwnd, GA_PARENT );
+
+            if (parent)
+            {
+                WARN( "refusing desktop owner window %p with existing parent %p\n", hwnd, parent );
+                return FALSE;  /* refuse to create non-desktop window */
+            }
 
             snprintf( buffer, sizeof(buffer), "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
                       guid->Data1, guid->Data2, guid->Data3,

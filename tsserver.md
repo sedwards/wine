@@ -43,11 +43,25 @@ helpers now live in programs/termsv.
     ./wine termsv.exe /host
 
 The transitional foreground /host mode launches and supervises Explorer
-with a 1024x768 fallback RDP desktop and a null child command. It requires
+with a 1024x768 fallback RDP desktop and a null child command. The
+supervisor explicitly starts Explorer on WinSta0\\Default rather than
+inheriting its own desktop; Explorer still creates and attaches to
+shell itself. This addresses a suspected startup-context regression
+when the direct Explorer command works but /host fails at desktop
+owner creation. Runtime validation is required. It requires
 the certificate, key, SAM and account environment settings. Explorer still
 owns the transport and authenticates the peer. The existing connection-time
 resize transaction applies the requested client size. This is not yet the
 listener-first session manager.
+
+If /host fails at desktop owner creation, compare with the direct
+Explorer command in the same dedicated prefix and with identical
+environment variables. Shut down that prefix's wineserver before
+each test (all its applications will terminate). Enable
+WINEDEBUG=+rdpdrv,+explorer,+win,+winstation to log the owner rejection,
+actual window station and desktop, and the supervised child exit
+status. Do not call GetDesktopWindow to probe an uninitialized
+desktop; it can start Explorer itself.
 
 From within the RDP desktop, termsv.exe /start, /status, /disconnect and
 /stop replace the previous owner-control commands. Stopping the listener

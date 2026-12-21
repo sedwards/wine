@@ -1598,8 +1598,18 @@ void manage_desktop( WCHAR *arg )
 
     if (rdp && !hwnd)
     {
-        ERR( "failed to create RDP desktop owner window for %s, error %lu; check for an existing desktop owner\n",
-             debugstr_w(name), GetLastError() );
+        DWORD error = GetLastError();
+        WCHAR station_name[MAX_PATH], desktop_name[MAX_PATH];
+
+        /* These queries do not force creation of a desktop owner. */
+        if (!GetUserObjectInformationW( GetProcessWindowStation(), UOI_NAME,
+                                        station_name, sizeof(station_name), NULL ))
+            lstrcpyW( station_name, L"<unknown>" );
+        if (!GetUserObjectInformationW( GetThreadDesktop( GetCurrentThreadId() ), UOI_NAME,
+                                        desktop_name, sizeof(desktop_name), NULL ))
+            lstrcpyW( desktop_name, L"<unknown>" );
+        ERR( "failed to create RDP desktop owner window for %s, error %lu; station %s desktop %s pid %lu; check for an existing desktop owner\n",
+             debugstr_w(name), error, debugstr_w(station_name), debugstr_w(desktop_name), GetCurrentProcessId() );
         ExitProcess( 1 );
     }
 
