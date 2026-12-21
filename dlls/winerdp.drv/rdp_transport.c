@@ -74,6 +74,8 @@
 #endif
 
 #include "rdp_transport.h"
+#include "cursor.h"
+#include "ipc.h"
 #include "bitmap.h"
 #include "audio_ipc.h"
 
@@ -105,6 +107,7 @@ struct rdp_transport
     uint64_t gfx_rate_limit;
 #endif
     char *cert, *key, *sam, *user;
+    char endpoint[RDP_IPC_PATH_MAX];
 #ifdef HAVE_FREERDP_AUDIO
     int audio_fd, audio_native;
     struct { uint64_t slot; unsigned int count; int32_t sum[RDP_AUDIO_SAMPLES]; } audio_mix[2];
@@ -138,6 +141,8 @@ struct peer_context
     struct rdp_framebuffer *snapshot, *sent;
     int active, suppress, refresh, refreshing, write_blocked, pending, have_snapshot;
     int pointer_pending;
+    uint64_t pointer_position_serial;
+    struct rdp_cursor_shape pointer_shape;
     unsigned int next_tile;
     unsigned int refresh_tiles;
     uint64_t stats_since, stats_tiles, stats_bytes, stats_blocked;
@@ -531,6 +536,7 @@ static BOOL activate(freerdp_peer *peer)
 
     if (!post_connect(peer)) return FALSE;
     ctx->active = ctx->refresh = ctx->pointer_pending = 1;
+    ctx->pointer_position_serial = monotonic_ns();
     fprintf(stderr, "winerdp: authenticated peer activated (%ux%u)\n", t->width, t->height);
     pthread_mutex_lock(&t->mutex);
     t->active = 1;
@@ -538,22 +544,69 @@ static BOOL activate(freerdp_peer *peer)
     return TRUE;
 }
 
-/* Keep the client-side cursor independent of the video/bitmap stream.
- * Called only by the peer worker after activation, not the Wine input or
- * compositor thread. Custom Windows cursor shapes are not supported yet. */
-static void send_default_pointer(freerdp_peer *peer)
+/* The peer worker is the sole producer of RDP pointer PDUs. A separate
+ * latest-state mailbox keeps application cursor handles out of FreeRDP. */
+static void send_pointer(freerdp_peer *peer)
 {
     struct peer_context *ctx = (struct peer_context *)peer->context;
+    struct rdp_transport *t = peer->ContextExtra;
     rdpUpdate *update = peer->context->update;
-    POINTER_SYSTEM_UPDATE pointer = {0};
+    struct rdp_cursor_shape shape = { .magic = RDP_CURSOR_MAGIC, .kind = RDP_CURSOR_DEFAULT };
+    struct rdp_cursor_position pos;
+    POINTER_SYSTEM_UPDATE system = {0};
+    POINTER_NEW_UPDATE pointer = {0};
+    POINTER_POSITION_UPDATE position = {0};
+    BOOL ok = FALSE;
+    unsigned int limit;
 
-    if (!ctx->pointer_pending || ctx->suppress) return;
-    ctx->pointer_pending = 0;
-    pointer.type = SYSPTR_DEFAULT;
-    if (!update || !update->pointer || !update->pointer->PointerSystem ||
-        !update->pointer->PointerSystem(peer->context, &pointer))
-        fprintf(stderr, "winerdp: default system pointer update unavailable or failed\n");
-    else fprintf(stderr, "winerdp: default system pointer sent\n");
+    if (ctx->suppress || !update || !update->pointer) return;
+    if (!rdp_cursor_read(t->endpoint, 0, &shape, sizeof(shape)) || !rdp_cursor_valid(&shape))
+    {
+        memset(&shape, 0, sizeof(shape));
+        shape.magic = RDP_CURSOR_MAGIC;
+        shape.kind = RDP_CURSOR_DEFAULT;
+    }
+    if (ctx->pointer_pending || memcmp(&shape, &ctx->pointer_shape, sizeof(shape)))
+    {
+        limit = freerdp_settings_get_uint32(peer->context->settings, FreeRDP_LargePointerFlag) &
+                LARGE_POINTER_FLAG_96x96 ? 96 : 32;
+        if (shape.kind == RDP_CURSOR_SHAPE && shape.width <= limit && shape.height <= limit &&
+            freerdp_settings_get_uint32(peer->context->settings, FreeRDP_PointerCacheSize) &&
+            update->pointer->PointerNew)
+        {
+            pointer.xorBpp = shape.bpp;
+            pointer.colorPtrAttr.cacheIndex = 0;
+            pointer.colorPtrAttr.hotSpotX = shape.hot_x;
+            pointer.colorPtrAttr.hotSpotY = shape.hot_y;
+            pointer.colorPtrAttr.width = shape.width;
+            pointer.colorPtrAttr.height = shape.height;
+            pointer.colorPtrAttr.lengthXorMask = shape.xor_len;
+            pointer.colorPtrAttr.lengthAndMask = shape.and_len;
+            pointer.colorPtrAttr.xorMaskData = shape.xor_bits;
+            pointer.colorPtrAttr.andMaskData = shape.and_bits;
+            ok = update->pointer->PointerNew(peer->context, &pointer);
+        }
+        if (!ok && update->pointer->PointerSystem)
+        {
+            system.type = shape.kind == RDP_CURSOR_HIDDEN ? SYSPTR_NULL : SYSPTR_DEFAULT;
+            ok = update->pointer->PointerSystem(peer->context, &system);
+        }
+        /* Do not flood a broken client or terminate a working graphics
+         * connection just because a cursor update was unsupported. */
+        if (!ok) fprintf(stderr, "winerdp: pointer update unavailable or failed\n");
+        else if (ctx->pointer_pending) fprintf(stderr, "winerdp: initial system/shape pointer sent\n");
+        ctx->pointer_shape = shape;
+        ctx->pointer_pending = 0;
+    }
+    if (rdp_cursor_read(t->endpoint, 1, &pos, sizeof(pos)) &&
+        pos.serial > ctx->pointer_position_serial)
+    {
+        ctx->pointer_position_serial = pos.serial;
+        position.xPos = pos.x < 0 ? 0 : (uint32_t)pos.x >= t->width ? t->width - 1 : (uint32_t)pos.x;
+        position.yPos = pos.y < 0 ? 0 : (uint32_t)pos.y >= t->height ? t->height - 1 : (uint32_t)pos.y;
+        if (update->pointer->PointerPosition && !update->pointer->PointerPosition(peer->context, &position))
+            fprintf(stderr, "winerdp: pointer position update failed\n");
+    }
 }
 
 static BOOL refresh_rect(rdpContext *context, BYTE count, const RECTANGLE_16 *areas)
@@ -1798,7 +1851,7 @@ static void serve_peer(struct rdp_transport *t, int fd)
 #else
         if (!send_tiles(peer, &snapshot, &sent)) break;
 #endif
-        send_default_pointer(peer);
+        send_pointer(peer);
 #ifdef HAVE_FREERDP_AUDIO
         audio_tick(peer);
 #endif
@@ -1909,7 +1962,7 @@ static uint32_t resize_limit(const char *name, uint32_t fallback)
     return fallback;
 }
 
-struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
+struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height, const char *endpoint)
 {
     const char *cert = getenv("WINE_RDP_CERT"), *key = getenv("WINE_RDP_KEY");
     const char *sam = getenv("WINE_RDP_SAM"), *user = getenv("WINE_RDP_USER");
@@ -1966,6 +2019,8 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
         fprintf(stderr, "winerdp: transport allocation failed\n");
         return NULL;
     }
+    if (strlen(endpoint) >= sizeof(t->endpoint)) { free(t); return NULL; }
+    strcpy(t->endpoint, endpoint);
     t->listen_fd = t->interrupt_fd = -1;
 #ifdef HAVE_FREERDP_AUDIO
     t->audio_fd = -1;

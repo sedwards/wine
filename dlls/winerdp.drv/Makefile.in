@@ -10,6 +10,8 @@ VER_FILEDESCRIPTION_STR = "Wine experimental RDP driver"
 SOURCES = \
 	bitmap.c \
 	compositor.c \
+	cursor.c \
+	cursor_wire.c \
 	desktop.c \
 	display.c \
 	dllmain.c \

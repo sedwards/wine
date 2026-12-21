@@ -95,7 +95,7 @@ NTSTATUS rdp_desktop_start(void *args)
     }
     if (!rdp_compositor_start(&compositor, ULongToHandle(params->hwnd), params->width, params->height))
         return STATUS_UNSUCCESSFUL;
-    if (rdp_transport_requested() && !(transport = rdp_transport_start(params->width, params->height)))
+    if (rdp_transport_requested() && !(transport = rdp_transport_start(params->width, params->height, compositor.ipc.path)))
     {
         ERR("RDP listener configuration/start failed; check certificate, key, SAM, user and port\n");
         rdp_compositor_stop(&compositor);
@@ -252,7 +252,7 @@ NTSTATUS rdp_desktop_control(void *args)
         {
             rdp_transport_stop(transport);
             transport = NULL;
-            transport = rdp_transport_start(compositor.frame.width, compositor.frame.height);
+            transport = rdp_transport_start(compositor.frame.width, compositor.frame.height, compositor.ipc.path);
             if (!transport) return STATUS_UNSUCCESSFUL;
         }
         rdp_transport_publish(transport, &compositor.frame);

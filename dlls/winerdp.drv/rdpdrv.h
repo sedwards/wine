@@ -20,6 +20,8 @@
 #include "ipc.h"
 #include "rdp_transport.h"
 
+void rdp_set_cursor(HWND hwnd, HCURSOR handle);
+BOOL rdp_set_cursor_pos(INT x, INT y);
 BOOL rdp_create_desktop(const WCHAR *name, UINT width, UINT height);
 BOOL rdp_display_resize(HWND hwnd, UINT width, UINT height);
 UINT rdp_update_display_devices(const struct gdi_device_manager *manager, void *param);

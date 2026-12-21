@@ -29,7 +29,7 @@ struct rdp_input_event
 
 int rdp_transport_probe(void);
 int rdp_transport_requested(void);
-struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height);
+struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height, const char *endpoint);
 void rdp_transport_stop(struct rdp_transport *transport);
 void rdp_transport_disconnect(struct rdp_transport *transport);
 unsigned int rdp_transport_port(struct rdp_transport *transport);

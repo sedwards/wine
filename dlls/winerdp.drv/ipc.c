@@ -120,7 +120,12 @@ void rdp_ipc_stop(struct rdp_ipc *ipc)
     unlink(ipc->path);
     if ((slash = strrchr(ipc->path, '/')))
     {
+        char cursor_path[RDP_IPC_PATH_MAX + 24];
         *slash = 0;
+        snprintf(cursor_path, sizeof(cursor_path), "%s/cursor-shape", ipc->path);
+        unlink(cursor_path);
+        snprintf(cursor_path, sizeof(cursor_path), "%s/cursor-pos", ipc->path);
+        unlink(cursor_path);
         rmdir(ipc->path);
     }
     ipc->fd = -1;

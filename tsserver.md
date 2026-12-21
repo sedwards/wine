@@ -1285,3 +1285,42 @@ client arrow remains visible across connect, reconnect, output
 suppression/resumption and modal mouse tracking, with classic bitmaps,
 raw RDPGFX and AVC420. Windows-specific cursor shapes, hiding and pointer
 position updates remain future work. No input-thread changes are needed.
+
+### Native pointer redirection and GPU regression run
+
+Application processes convert their own cursor bitmaps in the user-driver
+SetCursor hook. The private per-desktop directory contains atomically
+replaced cursor-shape and cursor-pos mailboxes; no process-local handle
+or pointer is transmitted. The network thread sends RDP PointerNew,
+PointerSystem (default or hidden) and PointerPosition updates. Pointer
+shapes are independent of video frames; legacy AND/XOR and BGRA alpha
+cursors are supported up to 96x96 subject to negotiated client capability.
+Unsupported sizes or failed shape conversion fall back to the default.
+Animated cursors use the first frame; exact invert appearance and remote
+pointer warps depend on the client. Wine keeps logical cursor and clipping
+state; host pointer lock/relative input are not implemented. The latest
+shape is resent on reconnect and output resumption; stale position updates
+are not replayed on a new peer. This is a same-UID protocol, not a security
+boundary between processes sharing a Unix account.
+
+Standalone regression test (no Wine or FreeRDP libraries required):
+
+    cc -D_GNU_SOURCE -DRDP_FRAMEBUFFER_STANDALONE -std=c99 -Wall -Wextra -Werror -Idlls/winerdp.drv dlls/winerdp.drv/cursor_wire.c dlls/winerdp.drv/ipc.c dlls/winerdp.drv/tests/cursor.c -o /tmp/rdp-cursor-test
+    /tmp/rdp-cursor-test
+
+Manually verify arrow, edit-control I-beam, resize cursors, custom cursors,
+ShowCursor/SetCursor(NULL), programmatic position, clipping, reconnect,
+and crossing process/window boundaries with both bitmap and AVC420 output.
+Run user32 cursoricon and input tests on the RDP desktop.
+
+For a native WineD3D GL baseline use WINE_RDP_GPU=1 and the appropriate
+WINE_RDP_RENDER_NODE. Enable HKCU\\Software\\Wine\\Direct3D renderer=gl;
+remove software GL overrides and DXVK/native d3d DLL overrides. Keep
+WINE_RDP_ASYNC_GL and WINE_RDP_ASYNC_VK unset for exact pixel tests. Run the
+WGL/D3D9 probe before the full winetest suite; launch winetest on the RDP
+desktop, use -o for a local report (no upload), and do not exclude tests.
+Use the same build and prefix as the desktop. Check GL_RENDERER and EGL
+adapter identity: GPU rendering is distinct from GPU encoding. Software
+H.264, CPU compositor and readback are still used unless separately
+supported and verified. Vulkan/D3D12 remain limited by host headless WSI
+and the existing swapchain readback constraints.
