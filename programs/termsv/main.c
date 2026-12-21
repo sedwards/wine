@@ -21,6 +21,7 @@
 #include <windows.h>
 #include <winsvc.h>
 #include "wine/debug.h"
+#include "rdp.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(termsv);
 
@@ -94,6 +95,8 @@ int __cdecl wmain( int argc, WCHAR *argv[] )
         { termserviceW, ServiceMain },
         { NULL, NULL }
     };
+
+    if (argc > 1) return rdp_main( argc, argv );
 
     StartServiceCtrlDispatcherW( service_table );
     return 0;

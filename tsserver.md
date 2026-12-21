@@ -6,7 +6,7 @@ This branch implements an experimental headless RDP graphics backend,
 including cross-process DIB composition, Explorer background capture,
 fixed display metadata, an opt-in loopback-only FreeRDP peer worker,
 NLA credential configuration, uncompressed bitmap tiles, remote input,
-reconnect, winecfg selection and termsrv.exe control.
+reconnect, winecfg selection and termsv.exe control.
 
 **Milestone: interactive RDP proof of concept (December 19, 2026).**
 The developer reported a successful Linux x86-64 session with FreeRDP
@@ -27,6 +27,145 @@ FreeRDP supplies the server-side RDP protocol; Wine remains responsible for
 Windows application execution, desktop and window state, GDI rendering and
 session policy. Initial scope is one desktop and one active remote peer.
 
+## Architectural roadmap: TermService and standalone RDP deployment
+
+This roadmap is incremental. Preserve the functioning one-peer Explorer
+backend until the service-owned replacement passes regression tests.
+
+### Phase 1 — consolidate TermService (source implementation)
+
+The separate termsrv.exe desktop-control executable is retired. Its commands
+are now explicit arguments to Wine's existing termsv.exe. Running termsv.exe
+without arguments retains the Windows SCM TermService dispatcher; the SCM
+service does not yet own the RDP listener. Provisioning and diagnostic
+helpers now live in programs/termsv.
+
+    ./wine termsv.exe /host
+
+The transitional foreground /host mode launches and supervises Explorer
+with a 1024x768 fallback RDP desktop and a null child command. It requires
+the certificate, key, SAM and account environment settings. Explorer still
+owns the transport and authenticates the peer. The existing connection-time
+resize transaction applies the requested client size. This is not yet the
+listener-first session manager.
+
+From within the RDP desktop, termsv.exe /start, /status, /disconnect and
+/stop replace the previous owner-control commands. Stopping the listener
+preserves applications; stopping the host ends the dedicated Wine instance.
+Do not use bare termsv.exe as the Explorer child (it is the SCM dispatcher).
+
+### Phase 2 — Linux systemd deployment (transitional implementation)
+
+Use an ordinary dedicated Linux user and an exclusive Wine prefix. The
+supplied user unit supervises /host, not the Windows SCM dispatcher.
+Install Wine from this branch first, or override both ExecStart and
+ExecStop with matching absolute paths to wine and wineserver in the
+build tree. Do not mix system Wine and the RDP build.
+
+    umask 077
+    mkdir -p "$HOME/.config/systemd/user" "$HOME/.config/wine-rdp"
+    mkdir -p "$HOME/.local/share/wine-rdp"
+    install -m 644 programs/termsv/wine-rdp.service "$HOME/.config/systemd/user/"
+    install -m 600 programs/termsv/server.env.example "$HOME/.config/wine-rdp/server.env"
+
+Edit server.env and substitute absolute credential paths. Systemd
+EnvironmentFile does not expand shell variables or tilde. Create the
+key, certificate and SAM as described in section 6. Initialize the
+dedicated prefix with the same Wine build:
+
+    env -u DISPLAY -u WAYLAND_DISPLAY WINE_RDP_ONLY=1 \
+        WINEPREFIX="$HOME/.local/share/wine-rdp/prefix" wineboot --init
+    systemctl --user daemon-reload
+    systemctl --user enable --now wine-rdp.service
+    systemctl --user status wine-rdp.service
+    journalctl --user -u wine-rdp.service -f
+
+An administrator may enable boot-time operation without a login via
+loginctl enable-linger USER. Type=simple does not imply listener readiness;
+check the journal and loopback port. The existing listener binds 127.0.0.1;
+use an SSH tunnel for remote access. Do not expose this experimental
+server directly to the Internet. Stopping the unit terminates the entire
+dedicated prefix's wineserver; never share the prefix with unrelated
+applications. Test shutdown, restart, invalid credentials, bind conflicts
+and restart after failure.
+
+### Phase 3 — listener-first session manager (planned)
+
+Move FreeRDP listener and peer lifetime into a TermService-owned native
+transport worker, isolated from GUI threads and WinPR/Wine ABI mixing.
+Integrate SCM stop and foreground service mode with a common supervisor.
+Listen before starting Explorer; authenticate with NLA and validate
+account, dimensions, color depth, fast-path and resource limits before
+allocating a session. A TCP connection alone must not launch a desktop.
+
+Introduce a session state machine (listening, authenticating, creating,
+active, disconnected, terminating) and per-session private, bounded,
+versioned IPC for framebuffer/damage, input, cursor, audio and display
+transactions. Keep the peer in the transport process; do not reconnect
+the client or hand off a partially negotiated TLS socket. Create an
+interactive window station and named desktop in an appropriate Wine
+security context; start Explorer with explicit STARTUPINFO desktop
+selection and the negotiated mode. Reuse the existing compositor and
+wait for readiness before activation. Handle shell crashes, timeouts,
+failed creation, disconnect, reconnect and logoff separately. Ensure stop
+unblocks peer and IPC waits, joins workers and closes handles. Start
+with one authenticated session per dedicated prefix; a Wine desktop
+alone is not a user security boundary. Multi-user isolation needs a
+separate design for Wine tokens, registry/display state and prefixes.
+
+### Phase 4 — reproducible FreeRDP dependencies (planned)
+
+Document and pin the custom FreeRDP 3.33.1 build, exact source revision,
+distribution package versions, CMake options, codec development packages
+and runtime shared libraries. Configure currently probes freerdp3, winpr3
+and optional freerdp-server3 (3.33+ for RDPGFX); RDPSND requires matching
+server APIs. FreeRDP 2/classic bitmap fallback is distinct from full
+RDP-only deployment. Record how to confirm actual codec capabilities
+(raw, AVC420, AVC444, software and hardware encoding) with configure
+output, pkg-config, library dependencies and client negotiation tests.
+Recover the exact custom build flags from the known working build;
+do not assume distribution packages provide every codec.
+
+### Phase 5 — minimal Ubuntu OCI image (planned)
+
+Use a pinned Ubuntu base, multi-stage compilation, matching custom
+FreeRDP artifacts and only the runtime shared libraries, fonts, locale
+and Wine components required by the headless build. Configure with
+--enable-rdp-only --with-freerdp --disable-win16 --enable-win64.
+Run as an unprivileged user with an external persistent Wine prefix and
+read-only mounted credentials. Do not bake secrets into image layers.
+Use a foreground TermService supervisor as entrypoint, without systemd
+inside the container, with signal propagation, readiness and resource
+limits. A published port alone will not expose a listener bound to
+container loopback; design opt-in remote access explicitly. Defer
+legacy 32-bit and new WoW64 support until 64-bit deployment is stable.
+
+### Phase 6 — live client resizing (planned)
+
+Initial connection and reconnect already support bounded client-selected
+resolution. Live changes require the RDP Display Control dynamic virtual
+channel (MS-RDPEDISP), matching FreeRDP server API probes and validated
+monitor layouts. Start with a single monitor; coalesce rapid resizes,
+preserve applications and reuse the existing owner resize transaction.
+Publish display mode, resize compositor, refresh shell work area and
+notify applications. Coordinate input mapping, framebuffer generations,
+classic bitmap refresh and RDPGFX surface/encoder resets. Do not block
+the peer on the GUI owner while holding the transport lock. Test repeated
+resizing, full screen, reconnect, invalid sizes, allocation failure,
+active D3D applications and disconnect during resize. Multiple monitors,
+per-monitor DPI and RemoteApp are later work.
+
+### Additional milestones
+
+- Automated headless CI for authentication, reconnect, shutdown, input,
+  graphics, codecs and audio.
+- Explicit configuration schema, readiness, structured logs and resource
+  accounting; separate session/transport policy from graphics.
+- Security review: credential rotation, rate limits, bounded handshakes
+  and frame queues, authenticated IPC, isolated prefixes and least privilege.
+- Codec negotiation and telemetry before accelerated D3D/OpenGL presentation.
+- Opt-in clipboard and drive redirection with an explicit security policy.
+
 ## 1. Invocation and configuration
 
 Explorer in this branch already accepts
@@ -37,15 +176,15 @@ volatile video GUID. Other processes load that driver via win32u/driver.c.
 
 Explicit driver selection (configure NLA credentials first, see section 6):
 
-    ./wine explorer /desktop=shell,1024x768,rdp termsrv.exe
+    ./wine explorer /desktop=shell,1024x768,rdp termsv.exe /start
 
 The shorter form selects RDP when the registry enables it for the
 named virtual desktop:
 
-    ./wine explorer /desktop=shell,1024x768 termsrv.exe
+    ./wine explorer /desktop=shell,1024x768 termsv.exe /start
 
 The last argument is a Windows command that Explorer starts AFTER selecting
-the driver and creating the desktop; termsrv.exe cannot by itself select a
+the driver and creating the desktop; termsv.exe cannot by itself select a
 driver early enough. Do not infer a graphics backend from executable names.
 
 The winecfg Graphics checkbox "Serve this virtual desktop over RDP" stores
@@ -58,7 +197,7 @@ the named preference. For the explicitly named shell desktop, use:
 
     ./wine reg add 'HKCU\\Software\\Wine\\Explorer\\DesktopDrivers' /v shell /t REG_SZ /d rdp /f
 
-This enables the original /desktop=shell,1024x768 termsrv.exe syntax.
+This enables the original /desktop=shell,1024x768 termsv.exe /start syntax.
 The selected driver and startup configuration apply to a new desktop.
 Explicit RDP load or owner startup failures stop before the child command.
 
@@ -66,12 +205,12 @@ A newly created RDP desktop opts out of wineserver's one-second idle
 close timeout. It remains available when the last application exits or
 the client disconnects. Persistence is not inherited by other desktops
 and does not alter an existing named desktop. Stop the listener with
-termsrv.exe /stop; explicitly close the desktop or terminate the isolated
+termsv.exe /stop; explicitly close the desktop or terminate the isolated
 prefix's wineserver to end the session. For the full Wine Start menu and
 taskbar use the special name shell, or enable the shell on another name:
 
     ./wine reg add 'HKCU\Software\Wine\Explorer\Desktops\rdptest' /v EnableShell /t REG_DWORD /d 1 /f
-    ./wine explorer /desktop=rdptest,1024x768,rdp termsrv.exe
+    ./wine explorer /desktop=rdptest,1024x768,rdp termsv.exe /start
 
 Restart the prefix's wineserver after rebuilding the persistence change.
 Regression test with no applications running, after closing the final
@@ -107,7 +246,7 @@ Explorer is the initial desktop owner. Each application may load
 winerdp.drv, but applications must never create their own TCP listeners.
 Use the desktop GUID and a per-user, private IPC endpoint to identify
 the owner, enforce permissions and avoid cross-prefix/desktop collisions.
-programs/termsrv delegates start, stop, status and disconnect to Explorer
+programs/termsv delegates start, stop, status and disconnect to Explorer
 using a private integer-only window message. The transport uses a native
 owner worker thread. A helper process may later provide stronger crash
 isolation. No network workers are started in DllMain.
@@ -221,7 +360,7 @@ the client rather than disabling certificate checks.
         -keyout "$HOME/.config/wine-rdp/server.key" \\
         -out "$HOME/.config/wine-rdp/server.crt"
     chmod 600 "$HOME/.config/wine-rdp/server.key"
-    python3 programs/termsrv/create-sam.py rdpuser "$HOME/.config/wine-rdp/SAM"
+    python3 programs/termsv/create-sam.py rdpuser "$HOME/.config/wine-rdp/SAM"
     export WINE_RDP_CERT="$HOME/.config/wine-rdp/server.crt"
     export WINE_RDP_KEY="$HOME/.config/wine-rdp/server.key"
     export WINE_RDP_SAM="$HOME/.config/wine-rdp/SAM"
@@ -229,7 +368,7 @@ the client rather than disabling certificate checks.
     export WINE_RDP_PORT=3390
     export WINEPREFIX=/tmp/wine-rdp-test
     export WINEDEBUG=+rdpdrv,+explorer
-    env -u DISPLAY -u WAYLAND_DISPLAY ./wine explorer /desktop=shell,1024x768,rdp termsrv.exe
+    env -u DISPLAY -u WAYLAND_DISPLAY ./wine explorer /desktop=shell,1024x768,rdp termsv.exe /start
 
 The provisioning helper prompts for a dedicated password (at least
 12 characters), hashes it with OpenSSL via stdin, and creates the SAM
@@ -249,15 +388,15 @@ FreeRDP client (the executable name may be xfreerdp3 or xfreerdp):
 This was the tested client on Wayland (the Wayland client is deprecated;
 use the SDL3 client or X11 client when available). Keep certificate
 verification enabled. For an interactive smoke test, launch notepad.exe
-instead of termsrv.exe: the configured listener starts automatically.
+instead of termsv.exe: the configured listener starts automatically.
 
 Do not put passwords in command-line arguments. The first connection
 must be validated using a disposable account and prefix; also verify
 wrong passwords, unknown users and TLS-only/RDP-only clients are rejected.
 
-The termsrv.exe command is an owner control client, not a second listener.
+The termsv.exe command is an owner control client, not a second listener.
 Run it inside the existing RDP desktop:
-  /start (also default) starts/reuses the listener with the owner's env
+  /start starts/reuses the listener with the owner's env
   /status reports the loopback port or compositor-only state
   /disconnect disconnects the current peer without closing applications
   /stop stops the TCP listener without closing the compositor
@@ -280,8 +419,7 @@ Use FREERDP3_CFLAGS/FREERDP3_LIBS or FREERDP2_CFLAGS/FREERDP2_LIBS for
 target-specific dependency overrides. Native cross builds must use target
 Unix pkg-config paths and libraries, never MinGW or host-architecture libs.
 
-The generated configure script has not been regenerated after these
-source changes; termsrv.exe also requires the updated configure.ac. Regenerate it from configure.ac with the repository's Autoconf
+Regenerate configure from configure.ac after build-system changes with the repository's Autoconf
 version (2.73 at the time of writing), then configure in a separate build
 directory. For example on Debian, install the matching FreeRDP development
 package and pkg-config (freerdp3-dev or freerdp2-dev, depending on distro).
@@ -452,7 +590,7 @@ needed for composition, damage detection and reconnect.
    (interactive smoke test passed with FreeRDP 3.33.1 on Linux x86-64).
    Test FreeRDP 2, mstsc and macOS Windows App. Verify auth rejection,
    disconnect/reconnect, output throttling and deterministic teardown.
-5. termsrv.exe control utility, named winecfg configuration and lifecycle
+5. termsv.exe control utility, named winecfg configuration and lifecycle
    (initial source implementation). Direct non-loopback deployment remains
    deliberately disabled pending security and integration review. Add
    screen DC readback/drawing, surface registration acknowledgement,
@@ -643,7 +781,7 @@ and ACK rates are not necessarily client display FPS.
 
 For headless GPU capability diagnostics (Linux):
 
-    python3 programs/termsrv/probe-gpu.py
+    python3 programs/termsv/probe-gpu.py
 
 RDP probes EGL by default; set WINE_RDP_GPU=0 to disable accelerated presentation.
 First test a known windowed OpenGL sample, then a simple windowed
@@ -773,7 +911,7 @@ old test-prefix wineserver before launching:
 
     unset WINE_RDP_GFX WINE_RDP_ASYNC_GL
     export WINE_RDP_FPS=120 WINE_RDP_STATS=1
-    python3 programs/termsrv/rdp-audio.py -- ./wine explorer /desktop=shell,1024x768,rdp null.exe
+    python3 programs/termsv/rdp-audio.py -- ./wine explorer /desktop=shell,1024x768,rdp null.exe
 
 The wrapper exports PULSE_SINK for Wine's default playback route and
 WINE_RDP_AUDIO_SOCKET for the transport. It does not modify the host
@@ -983,16 +1121,16 @@ with WINE_RDP_GFX unset, WINE_RDP_ASYNC_GL and WINE_RDP_ASYNC_VK unset,
 and WINE_RDP_GPU=1 (or unset). Enable WINEDEBUG=+rdpdrv,+wgl,+d3d.
 If configured with UseEGL disabled, enable it for the test prefix
 and check any per-app override. Verify the host EGL and Vulkan
-capabilities using programs/termsrv/probe-gpu.py.
+capabilities using programs/termsv/probe-gpu.py.
 
 Run the existing opengl32 opengl, ddraw d3d, ddraw ddraw7, and
 d3d9 device tests from the RDP desktop. A small independent smoke
-test is provided in programs/termsrv/probe-wgl.c. Build with the
+test is provided in programs/termsv/probe-wgl.c. Build with the
 matching Wine build-tree winegcc, or a Windows-target compiler
 with Windows OpenGL and D3D9 import libraries. For example, on x86-64
 with MinGW installed:
 
-    x86_64-w64-mingw32-gcc -Wall -O2 programs/termsrv/probe-wgl.c -o /tmp/rdp-probe.exe -lopengl32 -ld3d9 -lgdi32 -luser32
+    x86_64-w64-mingw32-gcc -Wall -O2 programs/termsv/probe-wgl.c -o /tmp/rdp-probe.exe -lopengl32 -ld3d9 -lgdi32 -luser32
 
 Launch that executable *inside* the RDP desktop. Optional argument
 wgl or d3d9 isolates the stage. The probe prints format count, chosen
@@ -1060,7 +1198,7 @@ Ensure the build includes dlls/winerdpaudio.drv and the FreeRDP RDPSND
 server API check succeeds. Stop existing processes in the test prefix
 and launch using the existing NLA credentials:
 
-    python3 programs/termsrv/rdp-native-audio.py -- ./wine explorer /desktop=shell,1024x768,rdp null.exe
+    python3 programs/termsv/rdp-native-audio.py -- ./wine explorer /desktop=shell,1024x768,rdp null.exe
 
 Use /sound in FreeRDP, or "Play on this computer" in Windows RDP.
 The native launcher sets WINE_RDP_AUDIO_NATIVE=1 and a private
@@ -1078,7 +1216,7 @@ WINEDEBUG=+mmdevapi,+rdpaudio for diagnosis.
 In winecfg verify Remote Audio and play a sound. A standalone WinMM
 smoke probe exercises 44.1 kHz mono PCM, conversion and waveOut completion:
 
-    x86_64-w64-mingw32-gcc -Wall -O2 programs/termsrv/probe-audio.c -o /tmp/rdp-audio-probe.exe -lwinmm
+    x86_64-w64-mingw32-gcc -Wall -O2 programs/termsv/probe-audio.c -o /tmp/rdp-audio-probe.exe -lwinmm
 
 Launch the executable inside the remote desktop. Two quiet tones should
 play on the RDP client; successful completion alone does not prove the
@@ -1261,7 +1399,7 @@ regression matrix, restarting the desktop between graphics modes:
   the next interaction is not stuck in a captured/pressed state.
 - Repeat with a different client resolution; verify the first input after
   reconnect uses the new desktop dimensions.
-- Exercise termsrv status, disconnect, stop and start, then close the
+- Exercise termsv /status, disconnect, stop and start, then close the
   desktop. Verify that no worker continues accessing a freed session.
 - During a held caption button, compositor ticks and input statistics
   should continue even if owner_tick_age_ms rises. Mouse button down/up
@@ -1376,7 +1514,7 @@ fullscreen rendering path works correctly.
 
 On a connected desktop of at least 640x480, build and run the mode probe:
 
-    x86_64-w64-mingw32-gcc -Wall -Wextra programs/termsrv/probe-display.c -o /tmp/rdp-display.exe -luser32 -lgdi32
+    x86_64-w64-mingw32-gcc -Wall -Wextra programs/termsv/probe-display.c -o /tmp/rdp-display.exe -luser32 -lgdi32
 
 Run Z:\\tmp\\rdp-display.exe inside the RDP desktop. It exercises mode
 enumeration, CDS_TEST, a real 640x480x8 switch, 16-bpp switching,

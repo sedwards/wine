@@ -1,5 +1,0 @@
-MODULE = termsrv.exe
-IMPORTS = user32
-EXTRADLLFLAGS = -mconsole -municode
-VER_FILEDESCRIPTION_STR = "Wine RDP desktop control"
-SOURCES = main.c

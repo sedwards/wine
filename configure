@@ -1887,7 +1887,6 @@ enable_systeminfo
 enable_taskkill
 enable_tasklist
 enable_taskmgr
-enable_termsrv
 enable_termsv
 enable_timeout
 enable_uninstaller
@@ -23856,7 +23855,6 @@ wine_fn_config_makefile programs/taskkill enable_taskkill
 wine_fn_config_makefile programs/tasklist enable_tasklist
 wine_fn_config_makefile programs/tasklist/tests enable_tests
 wine_fn_config_makefile programs/taskmgr enable_taskmgr
-wine_fn_config_makefile programs/termsrv enable_termsrv
 wine_fn_config_makefile programs/termsv enable_termsv
 wine_fn_config_makefile programs/timeout enable_timeout
 wine_fn_config_makefile programs/timeout/tests enable_tests

@@ -1,0 +1,21 @@
+# Install as ~/.config/systemd/user/wine-rdp.service.
+# Use a dedicated user and prefix. Override both Wine paths for a build tree.
+[Unit]
+Description=Wine RDP desktop host (experimental)
+
+[Service]
+Type=simple
+Environment=WINEPREFIX=%h/.local/share/wine-rdp/prefix
+Environment=WINE_RDP_ONLY=1
+EnvironmentFile=%h/.config/wine-rdp/server.env
+UnsetEnvironment=DISPLAY WAYLAND_DISPLAY
+ExecStart=/usr/bin/env wine termsv.exe /host
+ExecStop=/usr/bin/env wineserver -k
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -16,14 +16,54 @@
 #include <windows.h>
 
 #include "wine/rdp_driver.h"
+#include "rdp.h"
 
-int __cdecl wmain(int argc, WCHAR *argv[])
+/* Transitional foreground supervisor; Explorer still owns the listener.
+ * Do not run this mode in the SCM service's noninteractive window station. */
+static int host_desktop(void)
+{
+    static const WCHAR * const required[] =
+    {
+        L"WINE_RDP_CERT", L"WINE_RDP_KEY", L"WINE_RDP_SAM", L"WINE_RDP_USER"
+    };
+    WCHAR command[] = L"explorer.exe /desktop=shell,1024x768,rdp null.exe";
+    STARTUPINFOW si = {0};
+    PROCESS_INFORMATION pi;
+    DWORD code = 1;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(required); ++i)
+    {
+        if (!GetEnvironmentVariableW(required[i], NULL, 0))
+        {
+            fwprintf(stderr, L"Missing required RDP environment variable: %ls\n", required[i]);
+            return 1;
+        }
+    }
+
+    si.cb = sizeof(si);
+    if (!CreateProcessW(NULL, command, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))
+    {
+        fprintf(stderr, "Unable to start RDP Explorer desktop, error %lu\n", GetLastError());
+        return 1;
+    }
+    CloseHandle(pi.hThread);
+    if (WaitForSingleObject(pi.hProcess, INFINITE) == WAIT_OBJECT_0)
+    {
+        if (!GetExitCodeProcess(pi.hProcess, &code)) code = 1;
+    }
+    CloseHandle(pi.hProcess);
+    return code;
+}
+
+int rdp_main(int argc, WCHAR *argv[])
 {
     HWND desktop;
     DWORD_PTR result = 0;
     UINT operation = WINE_RDP_CTL_START;
 
-    if (argc > 2) goto usage;
+    if (argc == 2 && !lstrcmpiW(argv[1], L"/host")) return host_desktop();
+    if (argc != 2) goto usage;
     if (argc == 2)
     {
         if (!lstrcmpiW(argv[1], L"/status")) operation = WINE_RDP_CTL_STATUS;
@@ -64,6 +104,6 @@ int __cdecl wmain(int argc, WCHAR *argv[])
     return 0;
 
 usage:
-    puts("Usage: termsrv.exe [/start | /status | /stop | /disconnect]");
+    puts("Usage: termsv.exe /host | /start | /status | /stop | /disconnect");
     return 1;
 }

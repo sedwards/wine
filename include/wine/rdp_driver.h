@@ -15,7 +15,7 @@
 #ifndef __WINE_RDP_DRIVER_H
 #define __WINE_RDP_DRIVER_H
 
-/* Private protocol between Explorer, winerdp.drv and termsrv.exe.
+/* Private protocol between Explorer, winerdp.drv and termsv.exe.
  * Control messages have only integer arguments and results. */
 #define WINE_RDP_CONTROL_MESSAGE (WM_APP + 0x524)
 #define WINE_RDP_CTL_STATUS 0
