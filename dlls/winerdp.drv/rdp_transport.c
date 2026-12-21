@@ -1511,6 +1511,10 @@ static BOOL setup_peer(freerdp_peer *peer, struct rdp_transport *t)
     rdpInput *input = peer->context->input;
     rdpUpdate *update = peer->context->update;
     BOOL enable_gfx = FALSE;
+#if FREERDP_VERSION_MAJOR >= 3
+    rdpPrivateKey *key;
+    rdpCertificate *cert;
+#endif
 #ifdef HAVE_FREERDP_GFX
     struct peer_context *ctx = (struct peer_context *)peer->context;
 
@@ -1542,9 +1546,6 @@ static BOOL setup_peer(freerdp_peer *peer, struct rdp_transport *t)
     }
 #endif
 #if FREERDP_VERSION_MAJOR >= 3
-    rdpPrivateKey *key;
-    rdpCertificate *cert;
-
     if (!(key = freerdp_key_new_from_file(t->key))) return FALSE;
     if (!freerdp_settings_set_pointer_len(settings, FreeRDP_RdpServerRsaKey, key, 1))
     {

@@ -21,6 +21,7 @@
 #include <string.h>
 #include <time.h>
 #include "rdpdrv.h"
+#include "ntgdi.h"
 #include "cursor.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(rdpdrv);
