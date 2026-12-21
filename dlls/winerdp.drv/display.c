@@ -26,6 +26,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(rdpdrv);
 static pthread_mutex_t display_mutex = PTHREAD_MUTEX_INITIALIZER;
 static UINT display_width = 1024, display_height = 768;
 static BOOL desktop_creator;
+static const WCHAR size_prop[] = {'_','_','w','i','n','e','_','r','d','p','_','s','i','z','e',0};
 
 static UINT rdp_refresh_rate(void)
 {
@@ -55,9 +56,47 @@ BOOL rdp_create_desktop(const WCHAR *name, UINT width, UINT height)
     return TRUE;
 }
 
+/* Publish dimensions before forcing a refresh so other processes can read
+ * the new size instead of their process-local fallback. */
+BOOL rdp_display_resize(HWND hwnd, UINT width, UINT height)
+{
+    DEVMODEW mode = {.dmSize = sizeof(mode)};
+    UINT old_width, old_height;
+    HANDLE old_size;
+
+    if (!hwnd || !rdp_fb_size(width, height)) return FALSE;
+    old_size = NtUserGetProp(hwnd, size_prop);
+    pthread_mutex_lock(&display_mutex);
+    old_width = display_width;
+    old_height = display_height;
+    display_width = width;
+    display_height = height;
+    pthread_mutex_unlock(&display_mutex);
+
+    if (NtUserSetProp(hwnd, size_prop, ULongToHandle(MAKELONG(width, height))) &&
+        __wine_refresh_display_devices() &&
+        NtUserEnumDisplaySettings(NULL, ENUM_CURRENT_SETTINGS, &mode, 0) &&
+        mode.dmPelsWidth == width && mode.dmPelsHeight == height &&
+        NtUserSetWindowPos(hwnd, 0, 0, 0, width, height, SWP_NOZORDER | SWP_NOACTIVATE))
+    {
+        TRACE("published RDP display %ux%u\n", width, height);
+        return TRUE;
+    }
+
+    ERR("failed to publish RDP display %ux%u (reported %ux%u)\n",
+        width, height, mode.dmPelsWidth, mode.dmPelsHeight);
+    pthread_mutex_lock(&display_mutex);
+    display_width = old_width;
+    display_height = old_height;
+    pthread_mutex_unlock(&display_mutex);
+    if (old_size) NtUserSetProp(hwnd, size_prop, old_size);
+    else NtUserRemoveProp(hwnd, size_prop);
+    __wine_refresh_display_devices();
+    return FALSE;
+}
+
 UINT rdp_update_display_devices(const struct gdi_device_manager *manager, void *param)
 {
-    static const WCHAR size_prop[] = {'_','_','w','i','n','e','_','r','d','p','_','s','i','z','e',0};
     struct pci_id pci_id = {0};
     struct gdi_monitor monitor = {0};
     DEVMODEW mode = {.dmSize = sizeof(mode)};

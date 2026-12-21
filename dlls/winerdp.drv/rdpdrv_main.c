@@ -126,6 +126,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     rdp_desktop_stop,
     rdp_desktop_background,
     rdp_desktop_control,
+    rdp_desktop_prepare,
 };
 
 C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == rdpdrv_unix_func_count);
@@ -140,6 +141,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     rdp_desktop_stop,
     rdp_desktop_background,
     rdp_desktop_control,
+    rdp_desktop_prepare,
 };
 
 C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == rdpdrv_unix_func_count);

@@ -2974,6 +2974,13 @@ BOOL update_display_cache( BOOL force )
     return TRUE;
 }
 
+/* A driver owning a virtual output can publish a new mode without selecting
+ * a mode from the old mode list. Call on the desktop owner thread. */
+BOOL __wine_refresh_display_devices(void)
+{
+    return update_display_cache( TRUE );
+}
+
 #define GAMMA_RAMP_SIZE 256
 
 static WORD gamma_ramp_i[GAMMA_RAMP_SIZE * 3];

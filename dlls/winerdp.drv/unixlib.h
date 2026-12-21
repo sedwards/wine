@@ -47,6 +47,7 @@ enum rdpdrv_unix_func
     rdpdrv_unix_func_desktop_stop,
     rdpdrv_unix_func_desktop_background,
     rdpdrv_unix_func_desktop_control,
+    rdpdrv_unix_func_desktop_prepare,
     rdpdrv_unix_func_count,
 };
 

@@ -21,6 +21,7 @@
 #include "rdp_transport.h"
 
 BOOL rdp_create_desktop(const WCHAR *name, UINT width, UINT height);
+BOOL rdp_display_resize(HWND hwnd, UINT width, UINT height);
 UINT rdp_update_display_devices(const struct gdi_device_manager *manager, void *param);
 BOOL rdp_create_window_surface(HWND hwnd, BOOL layered, const RECT *rect, struct window_surface **surface);
 void rdp_window_pos_changed(HWND hwnd, HWND insert_after, HWND owner_hint, UINT flags,
@@ -31,6 +32,7 @@ void rdp_destroy_window(HWND hwnd);
 void rdp_compose_process_frame(struct rdp_framebuffer *target);
 
 NTSTATUS rdp_desktop_start(void *args);
+NTSTATUS rdp_desktop_prepare(void *args);
 NTSTATUS rdp_desktop_tick(void *args);
 NTSTATUS rdp_desktop_stop(void *args);
 NTSTATUS rdp_desktop_background(void *args);

@@ -43,6 +43,12 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void *reserved)
     return TRUE;
 }
 
+BOOL WINAPI RdpDesktopPrepare(HWND hwnd, UINT width, UINT height)
+{
+    struct rdp_desktop_start_params params = {HandleToULong(hwnd), width, height, {0}};
+    return !WINE_UNIX_CALL(rdpdrv_unix_func_desktop_prepare, &params);
+}
+
 BOOL WINAPI RdpDesktopStart(HWND hwnd, UINT width, UINT height, WCHAR *path)
 {
     struct rdp_desktop_start_params params = {HandleToULong(hwnd), width, height, {0}};

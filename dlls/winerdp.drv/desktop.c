@@ -61,6 +61,13 @@ static void report_stats(uint64_t now)
     stats_ticks = stats_frames = stats_input = stats_comp_ns = stats_input_ns = stats_input_max = 0;
 }
 
+NTSTATUS rdp_desktop_prepare(void *args)
+{
+    const struct rdp_desktop_start_params *params = args;
+    return rdp_display_resize(ULongToHandle(params->hwnd), params->width, params->height) ?
+           STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
+
 NTSTATUS rdp_desktop_start(void *args)
 {
     struct rdp_desktop_start_params *params = args;

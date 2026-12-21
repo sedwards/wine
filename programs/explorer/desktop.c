@@ -1543,6 +1543,15 @@ void manage_desktop( WCHAR *arg )
             (LONG_PTR)desktop_wnd_proc );
         SendMessageW( hwnd, WM_SETICON, ICON_BIG, (LPARAM)LoadIconW( 0, MAKEINTRESOURCEW(OIC_WINLOGO)));
         if (name) set_desktop_window_title( hwnd, name );
+        if (rdp)
+        {
+            BOOL (WINAPI *prepare)(HWND, UINT, UINT) = (void *)GetProcAddress( graphics, "RdpDesktopPrepare" );
+            if (!prepare || !prepare( hwnd, width, height ))
+            {
+                ERR( "failed to publish initial RDP display mode %ux%u\n", width, height );
+                ExitProcess( 1 );
+            }
+        }
         SetWindowPos( hwnd, 0, GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
                       GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN),
                       SWP_SHOWWINDOW );
