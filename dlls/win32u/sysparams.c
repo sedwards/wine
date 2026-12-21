@@ -3074,7 +3074,7 @@ static HDC get_display_dc(void)
     return display_dc;
 }
 
-HBITMAP get_display_bitmap(void)
+static HBITMAP get_display_bitmap_internal( BOOL reference )
 {
     static RECT old_virtual_rect;
     static HBITMAP hbitmap;
@@ -3083,16 +3083,28 @@ HBITMAP get_display_bitmap(void)
 
     virtual_rect = get_virtual_screen_rect( 0, MDT_DEFAULT );
     pthread_mutex_lock( &display_dc_lock );
-    if (!EqualRect( &old_virtual_rect, &virtual_rect ))
+    if (!hbitmap || !EqualRect( &old_virtual_rect, &virtual_rect ))
     {
         if (hbitmap) NtGdiDeleteObjectApp( hbitmap );
         hbitmap = NtGdiCreateBitmap( virtual_rect.right - virtual_rect.left,
                                      virtual_rect.bottom - virtual_rect.top, 1, 32, NULL );
         old_virtual_rect = virtual_rect;
     }
-    ret = hbitmap;
+    ret = reference && hbitmap ? GDI_inc_ref_count( hbitmap ) : hbitmap;
     pthread_mutex_unlock( &display_dc_lock );
     return ret;
+}
+
+HBITMAP get_display_bitmap(void)
+{
+    return get_display_bitmap_internal( FALSE );
+}
+
+/* Keep old pixel storage alive while a software DC uses it, even when a
+ * display mode change causes the cache to replace the bitmap. */
+HBITMAP get_display_bitmap_ref(void)
+{
+    return get_display_bitmap_internal( TRUE );
 }
 
 static void release_display_dc( HDC hdc )

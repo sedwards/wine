@@ -344,6 +344,7 @@ static BOOL dibdrv_DeleteDC( PHYSDEV dev )
     free_pattern_brush( &pdev->brush );
     free_pattern_brush( &pdev->pen_brush );
     release_cached_font( pdev->font );
+    if (pdev->display_bitmap) GDI_dec_ref_count( pdev->display_bitmap );
     free( pdev );
     return TRUE;
 }
@@ -487,6 +488,68 @@ const struct gdi_dc_funcs dib_driver =
     NULL,                               /* pUnrealizePalette */
     GDI_PRIORITY_DIB_DRV                /* priority */
 };
+
+/* Use the normal software rasterizer for a display driver which has no
+ * native screen drawing primitives. The backing bitmap is shared by
+ * standalone display DCs within this process, not the compositor image.
+ * Keep this driver distinct from the DIB driver pushed for window surfaces:
+ * attaching/detaching a window must not remove the display backing. */
+static struct gdi_dc_funcs software_display_driver;
+static pthread_once_t software_display_once = PTHREAD_ONCE_INIT;
+
+static BOOL bind_software_display_bitmap( dibdrv_physdev *pdev )
+{
+    HBITMAP bitmap = get_display_bitmap_ref();
+    DC *dc = get_physdev_dc( &pdev->dev );
+
+    if (!bitmap) return FALSE;
+    if (bitmap == pdev->display_bitmap)
+    {
+        GDI_dec_ref_count( bitmap );
+        return TRUE;
+    }
+    if (!dibdrv_SelectBitmap( &pdev->dev, bitmap ))
+    {
+        GDI_dec_ref_count( bitmap );
+        return FALSE;
+    }
+    if (pdev->display_bitmap) GDI_dec_ref_count( pdev->display_bitmap );
+    pdev->display_bitmap = bitmap;
+    dc->hBitmap = bitmap;
+    return TRUE;
+}
+
+static BOOL software_display_ResetDC( PHYSDEV dev, const DEVMODEW *mode )
+{
+    return bind_software_display_bitmap( get_dibdrv_pdev( dev ));
+}
+
+static void init_software_display_driver(void)
+{
+    software_display_driver = dib_driver;
+    software_display_driver.pResetDC = software_display_ResetDC;
+    software_display_driver.priority = GDI_PRIORITY_DIB_DRV - 1;
+}
+
+BOOL __wine_create_software_display_dc( PHYSDEV *dev, LPCWSTR device, LPCWSTR output,
+                                       const DEVMODEW *devmode )
+{
+    dibdrv_physdev *pdev = calloc( 1, sizeof(*pdev) );
+    PHYSDEV next = *dev;
+
+    if (!pdev) return FALSE;
+    pthread_once( &software_display_once, init_software_display_driver );
+    push_dc_driver( dev, &pdev->dev, &software_display_driver );
+    if (!bind_software_display_bitmap( pdev ))
+    {
+        /* This callback runs during DC creation, before any window or path
+         * layer exists. The font driver is below the new display driver. */
+        *dev = next;
+        dibdrv_DeleteDC( &pdev->dev );
+        return FALSE;
+    }
+    return TRUE;
+}
 
 
 /***********************************************************************

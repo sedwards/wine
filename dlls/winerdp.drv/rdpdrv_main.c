@@ -95,6 +95,8 @@ static UINT rdp_opengl_init(UINT version, const struct opengl_funcs *funcs,
 
 static const struct user_driver_funcs rdpdrv_funcs =
 {
+    .dc_funcs.pCreateDC = __wine_create_software_display_dc,
+    .dc_funcs.priority = GDI_PRIORITY_GRAPHICS_DRV,
     .pCreateDesktop = rdp_create_desktop,
     .pUpdateDisplayDevices = rdp_update_display_devices,
     .pCreateWindowSurface = rdp_create_window_surface,

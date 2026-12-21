@@ -463,5 +463,7 @@ struct user_driver_funcs
 W32KAPI void __wine_set_user_driver( const struct user_driver_funcs *funcs, UINT version );
 W32KAPI BOOL __wine_register_user_driver( const struct user_driver_funcs *funcs, UINT version );
 W32KAPI BOOL __wine_refresh_display_devices(void);
+W32KAPI BOOL __wine_create_software_display_dc( PHYSDEV *dev, LPCWSTR device, LPCWSTR output,
+                                                const DEVMODEW *devmode );
 
 #endif /* __WINE_WINE_GDI_DRIVER_H */

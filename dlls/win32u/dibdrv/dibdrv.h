@@ -99,6 +99,7 @@ typedef struct dibdrv_physdev
 
     HRGN clip;
     RECT *bounds;
+    HBITMAP display_bitmap;  /* referenced backing for software display DCs */
     struct cached_font *font;
 
     /* pen */
