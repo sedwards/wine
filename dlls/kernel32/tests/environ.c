@@ -36,6 +36,7 @@ static BOOL (WINAPI *pGetComputerNameExA)(COMPUTER_NAME_FORMAT,LPSTR,LPDWORD);
 static BOOL (WINAPI *pGetComputerNameExW)(COMPUTER_NAME_FORMAT,LPWSTR,LPDWORD);
 static BOOL (WINAPI *pGetUserProfileDirectoryA)(HANDLE,LPSTR,LPDWORD);
 static BOOL (WINAPI *pSetEnvironmentStringsW)(WCHAR *);
+static BOOL (WINAPI *pSetEnvironmentStringsA)(char *);
 
 static void init_functionpointers(void)
 {
@@ -45,6 +46,7 @@ static void init_functionpointers(void)
     pGetComputerNameExA = (void *)GetProcAddress(hkernel32, "GetComputerNameExA");
     pGetComputerNameExW = (void *)GetProcAddress(hkernel32, "GetComputerNameExW");
     pSetEnvironmentStringsW = (void *)GetProcAddress(hkernel32, "SetEnvironmentStringsW");
+    pSetEnvironmentStringsA = (void *)GetProcAddress(hkernel32, "SetEnvironmentStringsA");
     pGetUserProfileDirectoryA = (void *)GetProcAddress(huserenv,
                                                        "GetUserProfileDirectoryA");
 }
@@ -892,7 +894,7 @@ static void test_GetEnvironmentStringsW(void)
 
 static void check_env_var_(int line, const char *var, const char *value)
 {
-    char buffer[20];
+    char buffer[20] = {0};
     DWORD size = GetEnvironmentVariableA(var, buffer, sizeof(buffer));
     if (value)
     {
@@ -909,7 +911,7 @@ static void check_env_var_(int line, const char *var, const char *value)
 
 static void test_SetEnvironmentStrings(void)
 {
-    static const WCHAR testenv[] = L"testenv1=unus\0testenv3=tres\0";
+    static const WCHAR testenv[] = L"testenv1=unus\0testenv3=tres\0=Z:=Z:\\env-test\0";
     WCHAR env[200];
     WCHAR *old_env;
     BOOL ret;
@@ -935,6 +937,7 @@ static void test_SetEnvironmentStrings(void)
     check_env_var("testenv1", "unus");
     check_env_var("testenv2", NULL);
     check_env_var("testenv3", "tres");
+    check_env_var("=Z:", "Z:\\env-test");
     check_env_var("PATH", NULL);
 
     ret = pSetEnvironmentStringsW(old_env);
@@ -971,6 +974,57 @@ static void test_SetEnvironmentStrings(void)
     ok(ret, "got error %lu\n", GetLastError());
 }
 
+static void test_SetEnvironmentStringsA(void)
+{
+    static const char testenv[] = "testenv1=unus\0=Z:=Z:\\env-test\0testenv3=two=three\0";
+    char env[sizeof(testenv)], invalid[] = "testenv1=changed\0=unus\0", empty[] = "\0";
+    WCHAR *old_env;
+    BOOL ret;
+
+    if (!pSetEnvironmentStringsA || !pSetEnvironmentStringsW)
+    {
+        win_skip("SetEnvironmentStringsA/W not available\n");
+        return;
+    }
+
+    old_env = GetEnvironmentStringsW();
+    ok(!!old_env, "GetEnvironmentStringsW failed\n");
+    if (!old_env) return;
+
+    memcpy(env, testenv, sizeof(env));
+    ret = pSetEnvironmentStringsA(env);
+    ok(ret, "SetEnvironmentStringsA failed: %lu\n", GetLastError());
+    ok(!memcmp(env, testenv, sizeof(env)), "input parameter should not be changed\n");
+    if (ret)
+    {
+        check_env_var("testenv1", "unus");
+        check_env_var("=Z:", "Z:\\env-test");
+        check_env_var("testenv3", "two=three");
+        check_env_var("PATH", NULL);
+
+        SetLastError(0xdeadbeef);
+        ret = pSetEnvironmentStringsA(invalid);
+        ok(!ret, "expected failure\n");
+        ok(GetLastError() == ERROR_INVALID_PARAMETER, "got error %lu\n", GetLastError());
+        check_env_var("testenv1", "unus");
+        check_env_var("=Z:", "Z:\\env-test");
+
+        ret = pSetEnvironmentStringsA(empty);
+        ok(ret, "setting empty environment failed: %lu\n", GetLastError());
+        if (ret)
+        {
+            check_env_var("testenv1", NULL);
+            check_env_var("=Z:", NULL);
+            check_env_var("testenv3", NULL);
+        }
+    }
+
+    ret = pSetEnvironmentStringsW(old_env);
+    ok(ret, "restoring environment failed: %lu\n", GetLastError());
+    ret = FreeEnvironmentStringsW(old_env);
+    ok(ret, "FreeEnvironmentStringsW failed: %lu\n", GetLastError());
+}
+
 START_TEST(environ)
 {
     init_functionpointers();
@@ -986,4 +1040,5 @@ START_TEST(environ)
     test_GetComputerNameExW();
     test_GetEnvironmentStringsW();
     test_SetEnvironmentStrings();
+    test_SetEnvironmentStringsA();
 }

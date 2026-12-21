@@ -18,6 +18,7 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include <limits.h>
 #include <stdarg.h>
 #include <string.h>
 
@@ -1619,21 +1620,35 @@ BOOL WINAPI DECLSPEC_HOTPATCH SetEnvironmentStringsA( char *env )
 {
     WCHAR *envW;
     const char *p = env;
-    DWORD len;
+    int len, size;
     BOOL ret;
 
     for (p = env; *p; p += strlen( p ) + 1);
 
-    len = MultiByteToWideChar( CP_ACP, 0, env, p - env, NULL, 0 );
-    if (!(envW = HeapAlloc( GetProcessHeap(), 0, len )))
+    /* Include the final empty entry and allocate in bytes, not WCHARs. */
+    if (p - env >= INT_MAX)
+    {
+        SetLastError( ERROR_INVALID_PARAMETER );
+        return FALSE;
+    }
+    size = p - env + 1;
+    if (!(len = MultiByteToWideChar( CP_ACP, 0, env, size, NULL, 0 ))) return FALSE;
+    if (!(envW = HeapAlloc( GetProcessHeap(), 0, (SIZE_T)len * sizeof(WCHAR) )))
     {
         SetLastError( ERROR_NOT_ENOUGH_MEMORY );
         return FALSE;
     }
-    MultiByteToWideChar( CP_ACP, 0, env, p - env, envW, len );
-    ret = SetEnvironmentStringsW( envW );
+    ret = MultiByteToWideChar( CP_ACP, 0, env, size, envW, len ) &&
+          SetEnvironmentStringsW( envW );
+    if (!ret)
+    {
+        DWORD error = GetLastError();
+        HeapFree( GetProcessHeap(), 0, envW );
+        SetLastError( error );
+        return FALSE;
+    }
     HeapFree( GetProcessHeap(), 0, envW );
-    return ret;
+    return TRUE;
 }
 
 
@@ -1646,10 +1661,12 @@ BOOL WINAPI DECLSPEC_HOTPATCH SetEnvironmentStringsW( WCHAR *env )
     WCHAR *new_env;
     NTSTATUS status;
 
+    /* A leading '=' is part of the name for drive current directories,
+     * e.g. "=C:=C:\\windows". Find the actual name/value separator. */
     for (p = env; *p; p += wcslen( p ) + 1)
     {
-        const WCHAR *eq = wcschr( p, '=' );
-        if (!eq || eq == p)
+        const WCHAR *eq = wcschr( p + 1, '=' );
+        if (!eq)
         {
             SetLastError( ERROR_INVALID_PARAMETER );
             return FALSE;
@@ -1661,7 +1678,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH SetEnvironmentStringsW( WCHAR *env )
 
     for (p = env; *p; p += wcslen( p ) + 1)
     {
-        const WCHAR *eq = wcschr( p, '=' );
+        const WCHAR *eq = wcschr( p + 1, '=' );
         UNICODE_STRING var, value;
         var.Buffer = p;
         var.Length = (eq - p) * sizeof(WCHAR);
