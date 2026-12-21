@@ -1137,7 +1137,7 @@ has another driver installed. No live driver table is replaced.
 Smoke checks: initialize a new prefix with no DISPLAY or WAYLAND_DISPLAY,
 start the named RDP desktop, verify the listener reports the requested
 dimensions, connect with matching dimensions and NLA, and launch Notepad.
-Repeat with an explicit mismatched client resolution (must be rejected),
+Repeat with an explicit mismatched client resolution and WINE_RDP_RESIZE=fixed (must be rejected),
 and with native audio enabled if available. Also verify ordinary builds
 without RDP-only mode still select their usual host graphics driver.
 
@@ -1151,7 +1151,10 @@ limit). The Explorer owner thread publishes the new Wine display mode and
 resizes its desktop/compositor without closing the IPC endpoint or existing
 application surfaces. The peer worker waits for that transaction before
 activation and creates new bitmap and RDPGFX encoder state for each peer.
-Use `WINE_RDP_RESIZE=fixed` for the previous exact-match policy.
+Use `WINE_RDP_RESIZE=fixed` for the previous exact-match policy. Set
+`WINE_RDP_MIN_WIDTH`, `WINE_RDP_MIN_HEIGHT`, `WINE_RDP_MAX_WIDTH` and
+`WINE_RDP_MAX_HEIGHT` to override bounds for changes to the initial mode.
+The hard framebuffer dimension and byte limits still apply.
 
     ./wine explorer /desktop=shell,1024x768,rdp null.exe
     wlfreerdp3 /v:127.0.0.1:3390 /u:rdpuser /size:1920x1080 /bpp:32 /sec:nla

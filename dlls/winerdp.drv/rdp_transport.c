@@ -94,6 +94,7 @@ struct rdp_transport
     uint32_t resize_width, resize_height;
     enum { RESIZE_IDLE, RESIZE_PENDING, RESIZE_APPLYING, RESIZE_OK, RESIZE_FAILED } resize_state;
     int fixed_size;
+    uint32_t min_width, min_height, max_width, max_height;
     time_t handshake_start;
     int active, stats_enabled;
 #ifdef HAVE_FREERDP_GFX
@@ -489,7 +490,8 @@ static BOOL post_connect(freerdp_peer *peer)
     if (!peer->authenticated || depth != 32 || !fastpath ||
         !rdp_fb_size(width, height) ||
         ((width != t->width || height != t->height) &&
-         (t->fixed_size || ctx->active || width < 640 || height < 480 || width > 4096 || height > 2160)))
+         (t->fixed_size || ctx->active || width < t->min_width || height < t->min_height ||
+          width > t->max_width || height > t->max_height)))
     {
         fprintf(stderr, "winerdp: rejected peer capabilities: authenticated %d client %ux%u server %ux%u depth %u fastpath %d\n",
                 peer->authenticated, width, height, t->width, t->height, depth, fastpath);
@@ -1853,6 +1855,21 @@ static void free_transport(struct rdp_transport *t)
     free(t);
 }
 
+static uint32_t resize_limit(const char *name, uint32_t fallback)
+{
+    const char *value = getenv(name);
+    char *end;
+    unsigned long limit;
+
+    if (!value) return fallback;
+    errno = 0;
+    limit = strtoul(value, &end, 10);
+    if (!errno && end != value && !*end && limit && limit <= RDP_FB_MAX_DIMENSION)
+        return limit;
+    fprintf(stderr, "winerdp: invalid %s; using %u\n", name, fallback);
+    return fallback;
+}
+
 struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
 {
     const char *cert = getenv("WINE_RDP_CERT"), *key = getenv("WINE_RDP_KEY");
@@ -1916,7 +1933,25 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
 #endif
     t->width = width;
     t->height = height;
-    t->fixed_size = getenv("WINE_RDP_RESIZE") && !strcmp(getenv("WINE_RDP_RESIZE"), "fixed");
+    {
+        const char *policy = getenv("WINE_RDP_RESIZE");
+
+        t->fixed_size = policy && !strcmp(policy, "fixed");
+        if (policy && !t->fixed_size && strcmp(policy, "client"))
+            fprintf(stderr, "winerdp: unsupported WINE_RDP_RESIZE policy; using client sizing\n");
+        t->min_width = resize_limit("WINE_RDP_MIN_WIDTH", 640);
+        t->min_height = resize_limit("WINE_RDP_MIN_HEIGHT", 480);
+        t->max_width = resize_limit("WINE_RDP_MAX_WIDTH", 4096);
+        t->max_height = resize_limit("WINE_RDP_MAX_HEIGHT", 2160);
+        if (t->min_width > t->max_width || t->min_height > t->max_height)
+        {
+            fprintf(stderr, "winerdp: inconsistent resize bounds; using defaults\n");
+            t->min_width = 640;
+            t->min_height = 480;
+            t->max_width = 4096;
+            t->max_height = 2160;
+        }
+    }
     t->port = value;
 #ifdef HAVE_FREERDP_GFX
     {
@@ -2040,7 +2075,8 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
         fprintf(stderr, "winerdp: listener thread creation failed: %s\n", strerror(error));
         goto failed_wsa;
     }
-    fprintf(stderr, "winerdp: NLA listener ready on 127.0.0.1:%lu, desktop %ux%u\n", value, t->width, t->height);
+    fprintf(stderr, "winerdp: NLA listener ready on 127.0.0.1:%lu, desktop %ux%u (%s sizing)\n",
+            value, width, height, t->fixed_size ? "fixed" : "client");
     return t;
 
 failed_wsa:
