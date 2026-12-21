@@ -1324,3 +1324,30 @@ adapter identity: GPU rendering is distinct from GPU encoding. Software
 H.264, CPU compositor and readback are still used unless separately
 supported and verified. Vulkan/D3D12 remain limited by host headless WSI
 and the existing swapchain readback constraints.
+
+### Foreground activation and local keyboard focus
+
+The listview regression run showed 17 failures in label editing, focus
+transfer and edit termination, plus skipped foreground-dependent tests.
+The exact denied activation has not yet been captured in a trace. The
+RDP desktop owner now shows its background without activation, and the
+shell loop translates keyboard messages normally. On a persistent desktop,
+wineserver no longer lets an older foreground queue with no active window
+block a valid foreground request. An existing active foreground window
+still receives the ordinary foreground authorization protection. On a
+published RDP desktop, SetFocus may fall back to same-thread local
+activation if foreground ownership was specifically denied; the normal
+server queue checks, CBT hooks and focus notifications still apply. It
+does not force the requesting window into the foreground. The RDP driver
+logs completed activation without invoking host window-manager functions.
+
+Run comctl32:listview and quartz:videorenderer independently on the RDP
+desktop, then user32:win and user32:input. Verify label editing by Enter,
+Escape and loss of focus. Repeat after closing the last application and
+starting another, and while a separate application remains foreground.
+Verify the latter does not lose foreground ownership merely because a
+background thread sets focus on its own edit control. With WINEDEBUG=+win,+rdpdrv,+server,
+inspect RDP foreground denied, local activation and RDP foreground
+activated messages. Do not interact with the client during automated
+focus tests. These are targeted, source-reviewed changes, not a verified
+fix for all 17 failures; no test expectations are weakened.

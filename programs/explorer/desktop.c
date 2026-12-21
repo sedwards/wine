@@ -1340,6 +1340,7 @@ static void rdp_message_loop( HWND hwnd )
         for (i = 0; i < 64 && PeekMessageW( &msg, 0, 0, 0, PM_REMOVE ); ++i)
         {
             if (msg.message == WM_QUIT) return;
+            TranslateMessage( &msg );
             DispatchMessageW( &msg );
         }
         if (!rdp_frequency || !QueryPerformanceCounter( &now )) timeout = 10;
@@ -1568,7 +1569,7 @@ void manage_desktop( WCHAR *arg )
         }
         SetWindowPos( hwnd, 0, GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
                       GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN),
-                      SWP_SHOWWINDOW );
+                      SWP_SHOWWINDOW | (rdp ? SWP_NOACTIVATE : 0) );
         thread = CreateThread( NULL, 0, clipboard_thread, NULL, 0, &id );
         if (thread) CloseHandle( thread );
         SystemParametersInfoW( SPI_SETDESKWALLPAPER, 0, NULL, FALSE );

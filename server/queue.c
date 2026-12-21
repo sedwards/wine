@@ -3848,8 +3848,17 @@ DECL_HANDLER(set_foreground_window)
     {
         /* allow a process to set foreground after changing desktop, or each window to be set foreground at least once */
         if (!is_current_process_foreground( desktop ) && queue->input && desktop->foreground_input &&
-            queue->input->user_time < desktop->foreground_input->user_time)
+            queue->input->user_time < desktop->foreground_input->user_time &&
+            /* A persistent remote desktop has no host window manager to
+             * restore foreground ownership after its last active window
+             * disappears. A queue without an active window cannot reserve
+             * foreground activation indefinitely. Keep the usual restriction
+             * when a real foreground window is present. */
+            (!desktop->persistent || desktop->foreground_input->shared->active))
         {
+            if (debug_level && desktop->persistent)
+                fprintf( stderr, "RDP foreground denied: target %08x caller %04x foreground %08x\n",
+                         req->handle, current->id, desktop->foreground_input->shared->active );
             set_error( STATUS_ACCESS_DENIED );
             goto done;
         }

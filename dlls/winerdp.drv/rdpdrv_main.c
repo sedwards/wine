@@ -94,12 +94,22 @@ static UINT rdp_opengl_init(UINT version, const struct opengl_funcs *funcs,
     return STATUS_SUCCESS;
 }
 
+/* Wine's server owns focus, activation and the stacking order. Unlike
+ * X11/Wayland, there is no host top-level window to focus. Never call
+ * SetForegroundWindow again from this notification: doing so can cause
+ * reentrant activation or steal focus from a modal child. */
+static void rdp_activate_window(HWND hwnd, HWND previous)
+{
+    TRACE("RDP foreground activated %p, previous %p\n", hwnd, previous);
+}
+
 static const struct user_driver_funcs rdpdrv_funcs =
 {
     .dc_funcs.pCreateDC = __wine_create_software_display_dc,
     .dc_funcs.priority = GDI_PRIORITY_GRAPHICS_DRV,
     .pSetCursor = rdp_set_cursor,
     .pSetCursorPos = rdp_set_cursor_pos,
+    .pActivateWindow = rdp_activate_window,
     .pCreateDesktop = rdp_create_desktop,
     .pUpdateDisplayDevices = rdp_update_display_devices,
     .pCreateWindowSurface = rdp_create_window_surface,

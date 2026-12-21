@@ -2300,8 +2300,23 @@ HWND WINAPI NtUserSetFocus( HWND hwnd )
         /* call hooks */
         if (call_hooks( WH_CBT, HCBT_SETFOCUS, (WPARAM)hwnd, (LPARAM)previous, 0 )) return 0;
 
-        /* activate hwndTop if needed. */
-        if (!(active = get_active_window()) && !set_foreground_window( hwndTop, FALSE, FALSE )) return 0;
+        /* Activate hwndTop if needed. Foreground ownership and a thread's
+         * local active/focus windows are distinct. On an RDP desktop a
+         * foreground denial must not prevent a thread from focusing its
+         * own controls; there is no host window manager to repair this.
+         * Do not bypass the foreground permission check or attach queues. */
+        if (!(active = get_active_window()))
+        {
+            if (!set_foreground_window( hwndTop, FALSE, FALSE ))
+            {
+                if (RtlGetLastWin32Error() != ERROR_ACCESS_DENIED ||
+                    !NtUserGetProp( get_desktop_window(), L"__wine_rdp_session" ) ||
+                    get_window_thread( hwndTop, NULL ) != GetCurrentThreadId() ||
+                    get_window_thread( hwnd, NULL ) != GetCurrentThreadId()) return 0;
+                TRACE( "RDP foreground denied for %p, trying local activation for focus %p\n", hwndTop, hwnd );
+            }
+            active = get_active_window();
+        }
         if (hwndTop != active)
         {
             if (!set_active_window( hwndTop, NULL, FALSE, FALSE, 0 )) return 0;
