@@ -1140,3 +1140,28 @@ dimensions, connect with matching dimensions and NLA, and launch Notepad.
 Repeat with an explicit mismatched client resolution (must be rejected),
 and with native audio enabled if available. Also verify ordinary builds
 without RDP-only mode still select their usual host graphics driver.
+
+
+## Client-selected desktop size (initial connection and reconnect)
+
+The size in `/desktop=shell,1024x768,rdp` is the initial fallback, not a
+mandatory client mode. An authenticated single-monitor peer can request a
+different size (640x480 through 4096x2160, subject to the framebuffer byte
+limit). The Explorer owner thread publishes the new Wine display mode and
+resizes its desktop/compositor without closing the IPC endpoint or existing
+application surfaces. The peer worker waits for that transaction before
+activation and creates new bitmap and RDPGFX encoder state for each peer.
+Use `WINE_RDP_RESIZE=fixed` for the previous exact-match policy.
+
+    ./wine explorer /desktop=shell,1024x768,rdp null.exe
+    wlfreerdp3 /v:127.0.0.1:3390 /u:rdpuser /size:1920x1080 /bpp:32 /sec:nla
+
+Disconnect and reconnect with /size:1280x720 or /size:2560x1440 without
+restarting Wine. Verify GetSystemMetrics, EnumDisplaySettings, desktop
+surfaces, cursor edges, full refresh, and retained windows at each size.
+Test classic bitmaps first, then RDPGFX raw, AVC420 and AVC444. Test the
+fixed policy, out-of-range sizes, missing authentication, allocation failure,
+and shutdown during negotiation. Live Display Control DVC resizing is not
+implemented yet; changing the size of an already-active peer is rejected.
+Wine's display device registry is currently shared by the window station;
+run one RDP desktop per prefix while this implementation is experimental.

@@ -153,6 +153,37 @@ int rdp_compositor_start(struct rdp_compositor *comp, HWND desktop, UINT width, 
     return 1;
 }
 
+/* Allocate first and retain the IPC endpoint and application surfaces.
+ * Only the owner thread can change the desktop or swap these buffers. */
+int rdp_compositor_resize(struct rdp_compositor *comp, UINT width, UINT height)
+{
+    struct rdp_framebuffer frame = {0}, scratch = {0}, background = {0};
+
+    if (comp->frame.width == width && comp->frame.height == height) return 1;
+    if (!rdp_fb_init(&frame, width, height) ||
+        !rdp_fb_init(&scratch, width, height) ||
+        !rdp_fb_init(&background, width, height)) goto failed;
+    rdp_fb_clear(&frame, 0, 0, 0);
+    rdp_fb_clear(&background, 0, 0, 0);
+    if (!rdp_display_resize(comp->desktop, width, height)) goto failed;
+
+    frame.serial = comp->frame.serial + 1;
+    rdp_fb_destroy(&comp->frame);
+    rdp_fb_destroy(&comp->scratch);
+    rdp_fb_destroy(&comp->background);
+    comp->frame = frame;
+    comp->scratch = scratch;
+    comp->background = background;
+    comp->scene_valid = FALSE;
+    return 1;
+
+failed:
+    rdp_fb_destroy(&background);
+    rdp_fb_destroy(&scratch);
+    rdp_fb_destroy(&frame);
+    return 0;
+}
+
 void rdp_compositor_stop(struct rdp_compositor *comp)
 {
     unsigned int i;

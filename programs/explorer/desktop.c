@@ -1308,6 +1308,20 @@ static void CALLBACK rdp_desktop_timer( HWND hwnd, UINT msg, UINT_PTR id, DWORD 
     rdp_in_tick = TRUE;
     update_rdp_background();
     if (rdp_desktop_tick) rdp_desktop_tick();
+    {
+        DWORD size = HandleToULong( GetPropW( hwnd, L"__wine_rdp_size" ));
+        if (size && (LOWORD(size) != rdp_width || HIWORD(size) != rdp_height))
+        {
+            rdp_width = LOWORD(size);
+            rdp_height = HIWORD(size);
+            rdp_background_dirty = TRUE;
+            ClipCursor( NULL );
+            InvalidateRect( hwnd, NULL, TRUE );
+            SendNotifyMessageW( HWND_BROADCAST, WM_DISPLAYCHANGE, 32, MAKELPARAM(rdp_width, rdp_height) );
+            update_rdp_background();
+            TRACE( "RDP shell resized to %ux%u\n", rdp_width, rdp_height );
+        }
+    }
     rdp_in_tick = FALSE;
 }
 

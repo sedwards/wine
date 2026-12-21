@@ -91,6 +91,9 @@ struct rdp_transport
     int listen_fd, interrupt_fd, stopping, alive, reset;
     unsigned int port, head, count;
     uint32_t width, height;
+    uint32_t resize_width, resize_height;
+    enum { RESIZE_IDLE, RESIZE_PENDING, RESIZE_APPLYING, RESIZE_OK, RESIZE_FAILED } resize_state;
+    int fixed_size;
     time_t handshake_start;
     int active, stats_enabled;
 #ifdef HAVE_FREERDP_GFX
@@ -129,6 +132,7 @@ enum gfx_job_state { GFX_JOB_IDLE, GFX_JOB_WORK, GFX_JOB_READY };
 struct peer_context
 {
     rdpContext context;
+    struct rdp_framebuffer *snapshot, *sent;
     int active, suppress, refresh, refreshing, write_blocked, pending, have_snapshot;
     unsigned int next_tile;
     unsigned int refresh_tiles;
@@ -427,25 +431,91 @@ static BOOL logon(freerdp_peer *peer, SEC_WINNT_AUTH_IDENTITY *identity, BOOL au
     return TRUE;
 }
 
+/* Called only by the single peer worker before activation. The owner
+ * performs Wine calls without holding the transport lock. A timed-out
+ * pending request is canceled; an applying transaction owns its buffers
+ * and must finish before another peer can start. */
+static BOOL request_resize(struct rdp_transport *t, uint32_t width, uint32_t height)
+{
+    uint64_t deadline = monotonic_ns() + 5000000000ull;
+    struct timespec delay = {0, 10000000};
+    BOOL ok = FALSE;
+
+    pthread_mutex_lock(&t->mutex);
+    if (t->resize_state == RESIZE_OK || t->resize_state == RESIZE_FAILED)
+        t->resize_state = RESIZE_IDLE;
+    if (t->resize_state != RESIZE_IDLE || t->stopping)
+    {
+        pthread_mutex_unlock(&t->mutex);
+        return FALSE;
+    }
+    t->resize_width = width;
+    t->resize_height = height;
+    t->resize_state = RESIZE_PENDING;
+    for (;;)
+    {
+        if (t->resize_state == RESIZE_OK || t->resize_state == RESIZE_FAILED)
+        {
+            ok = t->resize_state == RESIZE_OK;
+            t->resize_state = RESIZE_IDLE;
+            break;
+        }
+        if (t->stopping || monotonic_ns() >= deadline)
+        {
+            if (t->resize_state == RESIZE_PENDING) t->resize_state = RESIZE_IDLE;
+            break;
+        }
+        pthread_mutex_unlock(&t->mutex);
+        nanosleep(&delay, NULL);
+        pthread_mutex_lock(&t->mutex);
+    }
+    pthread_mutex_unlock(&t->mutex);
+    return ok;
+}
+
 static BOOL post_connect(freerdp_peer *peer)
 {
     struct rdp_transport *t = peer->ContextExtra;
     rdpSettings *settings = peer->context->settings;
 
-    /* Fixed-size first implementation; the client must request this mode.
-     * No implicit resize or color-depth conversion during activation. */
+    struct peer_context *ctx = (struct peer_context *)peer->context;
+    struct rdp_framebuffer snapshot = {0}, sent = {0};
+    /* FreeRDP exposes the client mode after the capability exchange. */
     UINT32 width = freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
     UINT32 height = freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
     UINT32 depth = freerdp_settings_get_uint32(settings, FreeRDP_ColorDepth);
     BOOL fastpath = freerdp_settings_get_bool(settings, FreeRDP_FastPathOutput);
 
-    if (!peer->authenticated || width != t->width || height != t->height || depth != 32 || !fastpath)
+    if (!peer->authenticated || depth != 32 || !fastpath ||
+        !rdp_fb_size(width, height) ||
+        ((width != t->width || height != t->height) &&
+         (t->fixed_size || ctx->active || width < 640 || height < 480 || width > 4096 || height > 2160)))
     {
         fprintf(stderr, "winerdp: rejected peer capabilities: authenticated %d client %ux%u server %ux%u depth %u fastpath %d\n",
                 peer->authenticated, width, height, t->width, t->height, depth, fastpath);
         return FALSE;
     }
+    if (ctx->snapshot->pixels) return width == t->width && height == t->height;
+
+    /* Reserve peer buffers before making the owner alter the desktop. */
+    if (!rdp_fb_init(&snapshot, width, height) || !rdp_fb_init(&sent, width, height)) goto failed;
+    if (width != t->width || height != t->height)
+    {
+        if (!request_resize(t, width, height))
+        {
+            fprintf(stderr, "winerdp: desktop resize to %ux%u rejected\n", width, height);
+            goto failed;
+        }
+        fprintf(stderr, "winerdp: accepted client desktop %ux%u\n", width, height);
+    }
+    *ctx->snapshot = snapshot;
+    *ctx->sent = sent;
     return TRUE;
+
+failed:
+    rdp_fb_destroy(&snapshot);
+    rdp_fb_destroy(&sent);
+    return FALSE;
 }
 
 static BOOL activate(freerdp_peer *peer)
@@ -657,7 +727,7 @@ static int gfx_start_encoder_thread(struct peer_context *ctx)
 {
     if (pthread_mutex_init(&ctx->gfx_mutex, NULL)) return 0;
     if (pthread_cond_init(&ctx->gfx_cond, NULL)) goto failed_mutex;
-    if (!(ctx->gfx_done = CreateEvent(NULL, FALSE, FALSE, NULL))) goto failed_cond;
+    if (!(ctx->gfx_done = CreateEvent(NULL, TRUE, FALSE, NULL))) goto failed_cond;
     if (pthread_create(&ctx->gfx_thread, NULL, gfx_encode_thread, ctx)) goto failed_event;
     ctx->gfx_thread_started = 1;
     return 1;
@@ -1598,6 +1668,14 @@ static void serve_peer(struct rdp_transport *t, int fd)
     if ((interrupt_fd = dup(fd)) == -1) { close(fd); return; }
     fcntl(interrupt_fd, F_SETFD, FD_CLOEXEC);
     pthread_mutex_lock(&t->mutex);
+    if (t->resize_state == RESIZE_APPLYING)
+    {
+        pthread_mutex_unlock(&t->mutex);
+        close(interrupt_fd);
+        close(fd);
+        return;
+    }
+    if (t->resize_state == RESIZE_OK || t->resize_state == RESIZE_FAILED) t->resize_state = RESIZE_IDLE;
     t->interrupt_fd = interrupt_fd;
     t->handshake_start = time(NULL);
     if (t->stopping) shutdown(interrupt_fd, SHUT_RDWR);
@@ -1607,10 +1685,10 @@ static void serve_peer(struct rdp_transport *t, int fd)
     peer->ContextExtra = t;
     peer->ContextSize = sizeof(struct peer_context);
     if (!(context_created = freerdp_peer_context_new(peer))) goto done;
-    if (!setup_peer(peer, t) ||
-        !rdp_fb_init(&snapshot, t->width, t->height) ||
-        !rdp_fb_init(&sent, t->width, t->height)) goto done;
     ctx = (struct peer_context *)peer->context;
+    ctx->snapshot = &snapshot;
+    ctx->sent = &sent;
+    if (!setup_peer(peer, t)) goto done;
     while (!is_stopping(t))
     {
         count = peer->GetEventHandles(peer, handles, 32);
@@ -1629,7 +1707,7 @@ static void serve_peer(struct rdp_transport *t, int fd)
         }
 #endif
         /* Pending bitmap work gets a short continuation rather than a
-         * 50 ms delay. The auto-reset event coalesces frame publications. */
+         * 50 ms delay. The manual-reset event coalesces publications. */
         wait_ms = ctx->pending && !ctx->suppress ? 1 :
 #ifdef HAVE_FREERDP_AUDIO
                   t->audio_fd >= 0 ? 10 :
@@ -1641,6 +1719,17 @@ static void serve_peer(struct rdp_transport *t, int fd)
 #endif
         result = WaitForMultipleObjects(count, handles, FALSE, wait_ms);
         if (result == WAIT_FAILED) break;
+        pthread_mutex_lock(&t->mutex);
+        ResetEvent(t->frame_event);
+        pthread_mutex_unlock(&t->mutex);
+#ifdef HAVE_FREERDP_GFX
+        if (ctx->gfx_done)
+        {
+            pthread_mutex_lock(&ctx->gfx_mutex);
+            ResetEvent(ctx->gfx_done);
+            pthread_mutex_unlock(&ctx->gfx_mutex);
+        }
+#endif
         if (result < WAIT_OBJECT_0 + network_count || peer->HasMoreToRead(peer))
             if (!peer->CheckFileDescriptor(peer))
             {
@@ -1648,8 +1737,11 @@ static void serve_peer(struct rdp_transport *t, int fd)
                         peer->authenticated, ((struct peer_context *)peer->context)->active);
                 break;
             }
-        if (!((struct peer_context *)peer->context)->active && time(NULL) - t->handshake_start > 30)
-            break;
+        if (!ctx->active)
+        {
+            if (time(NULL) - t->handshake_start > 30) break;
+            continue;
+        }
 #ifdef HAVE_FREERDP_GFX
         gfx_mode = gfx_prepare(peer);
         if (gfx_mode < 0) { fprintf(stderr, "winerdp: RDPGFX negotiation failed\n"); break; }
@@ -1824,6 +1916,7 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
 #endif
     t->width = width;
     t->height = height;
+    t->fixed_size = getenv("WINE_RDP_RESIZE") && !strcmp(getenv("WINE_RDP_RESIZE"), "fixed");
     t->port = value;
 #ifdef HAVE_FREERDP_GFX
     {
@@ -1895,7 +1988,7 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
         fprintf(stderr, "winerdp: WSAStartup failed: %d\n", error);
         goto failed;
     }
-    if (!(t->frame_event = CreateEvent(NULL, FALSE, FALSE, NULL)))
+    if (!(t->frame_event = CreateEvent(NULL, TRUE, FALSE, NULL)))
     {
         fprintf(stderr, "winerdp: frame wake event creation failed\n");
         goto failed_wsa;
@@ -1990,8 +2083,12 @@ unsigned int rdp_transport_port(struct rdp_transport *t)
 
 void rdp_transport_publish(struct rdp_transport *t, const struct rdp_framebuffer *frame)
 {
-    if (!t || frame->width != t->width || frame->height != t->height) return;
-    if (pthread_mutex_trylock(&t->mutex)) return;
+    if (!t || pthread_mutex_trylock(&t->mutex)) return;
+    if (frame->width != t->width || frame->height != t->height)
+    {
+        pthread_mutex_unlock(&t->mutex);
+        return;
+    }
     if (!t->have_latest || t->latest.serial != frame->serial)
     {
         /* Accumulate all damage until the GFX consumer snapshots it.
@@ -2009,6 +2106,41 @@ void rdp_transport_publish(struct rdp_transport *t, const struct rdp_framebuffer
     }
     if (t->interrupt_fd != -1 && !t->active && t->handshake_start &&
         time(NULL) - t->handshake_start > 30) shutdown(t->interrupt_fd, SHUT_RDWR);
+    pthread_mutex_unlock(&t->mutex);
+}
+
+int rdp_transport_take_resize(struct rdp_transport *t, uint32_t *width, uint32_t *height)
+{
+    int ret = 0;
+    if (!t) return 0;
+    pthread_mutex_lock(&t->mutex);
+    if (!t->stopping && t->resize_state == RESIZE_PENDING)
+    {
+        *width = t->resize_width;
+        *height = t->resize_height;
+        t->resize_state = RESIZE_APPLYING;
+        ret = 1;
+    }
+    pthread_mutex_unlock(&t->mutex);
+    return ret;
+}
+
+void rdp_transport_finish_resize(struct rdp_transport *t, struct rdp_framebuffer *latest)
+{
+    pthread_mutex_lock(&t->mutex);
+    if (latest)
+    {
+        rdp_fb_destroy(&t->latest);
+        t->latest = *latest;
+        memset(latest, 0, sizeof(*latest));
+        t->width = t->latest.width;
+        t->height = t->latest.height;
+        t->have_latest = 1;
+        t->head = t->count = 0;
+        t->reset = 1;
+        SetEvent(t->frame_event);
+    }
+    t->resize_state = latest ? RESIZE_OK : RESIZE_FAILED;
     pthread_mutex_unlock(&t->mutex);
 }
 

@@ -34,6 +34,10 @@ void rdp_transport_stop(struct rdp_transport *transport);
 void rdp_transport_disconnect(struct rdp_transport *transport);
 unsigned int rdp_transport_port(struct rdp_transport *transport);
 void rdp_transport_publish(struct rdp_transport *transport, const struct rdp_framebuffer *frame);
+/* Owner takes a request and completes it with a replacement buffer (moved
+ * into the transport) or NULL on failure. */
+int rdp_transport_take_resize(struct rdp_transport *transport, uint32_t *width, uint32_t *height);
+void rdp_transport_finish_resize(struct rdp_transport *transport, struct rdp_framebuffer *latest);
 int rdp_transport_next_input(struct rdp_transport *transport, struct rdp_input_event *event);
 
 #endif

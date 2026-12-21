@@ -105,10 +105,33 @@ NTSTATUS rdp_desktop_tick(void *args)
 {
     struct rdp_input_event event;
     unsigned int i;
+    uint32_t width, height;
     uint64_t start = 0, now, age;
     int changed;
 
     if (!running) return STATUS_UNSUCCESSFUL;
+    if (rdp_transport_take_resize(transport, &width, &height))
+    {
+        struct rdp_framebuffer latest = {0};
+        BOOL ok = FALSE;
+
+        /* Reserve the transport buffer before altering the visible desktop. */
+        if (rdp_fb_init(&latest, width, height))
+        {
+            rdp_release_input();
+            ok = rdp_compositor_resize(&compositor, width, height);
+        }
+        if (ok)
+        {
+            rdp_fb_clear(&latest, 0, 0, 0);
+            rdp_fb_copy_rect(&latest, &compositor.frame,
+                             (struct rdp_rect){0, 0, width, height});
+            latest.serial = compositor.frame.serial;
+            TRACE("RDP desktop resized to %ux%u\n", width, height);
+        }
+        rdp_transport_finish_resize(transport, ok ? &latest : NULL);
+        rdp_fb_destroy(&latest);
+    }
     for (i = 0; i < 512 && rdp_transport_next_input(transport, &event); ++i)
     {
         if (stats_enabled && event.queued_ns && (now = monotonic_ns()) >= event.queued_ns)

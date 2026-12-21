@@ -40,6 +40,7 @@ struct rdp_compositor
 
 int rdp_compositor_start(struct rdp_compositor *comp, HWND desktop, UINT width, UINT height);
 void rdp_compositor_stop(struct rdp_compositor *comp);
+int rdp_compositor_resize(struct rdp_compositor *comp, UINT width, UINT height);
 int rdp_compositor_tick(struct rdp_compositor *comp);
 
 #endif
