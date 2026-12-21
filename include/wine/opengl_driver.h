@@ -300,6 +300,12 @@ W32KAPI void opengl_drawable_release( struct opengl_drawable *drawable );
 
 W32KAPI void set_window_opengl_drawable( HWND hwnd, struct opengl_drawable *drawable, BOOL current );
 
+/* Optional GDI-only descriptor enumeration for drivers without a GL backend.
+ * This does not initialize OpenGL or advertise a rendering context. */
+W32KAPI void __wine_enable_gdi_pixel_formats(void);
+W32KAPI BOOL __wine_get_gdi_pixel_formats( struct wgl_pixel_format *formats, UINT max_formats,
+                                           UINT *num_formats, UINT *num_onscreen_formats );
+
 /* interface between win32u and the user drivers */
 struct opengl_driver_funcs
 {

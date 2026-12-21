@@ -73,6 +73,7 @@ static UINT rdp_opengl_init(UINT version, const struct opengl_funcs *funcs,
     static struct opengl_driver_funcs rdp_gl_driver;
 
     if (version != WINE_OPENGL_DRIVER_VERSION) return STATUS_REVISION_MISMATCH;
+    __wine_enable_gdi_pixel_formats();
     if (!gpu_requested())
     {
         WARN("RDP OpenGL explicitly disabled by WINE_RDP_GPU=0\n");

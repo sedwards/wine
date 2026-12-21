@@ -1195,3 +1195,27 @@ not the endpoint. A stream with a valid private destination resumes
 delivery when a receiver starts at that path. Use the native audio
 launcher for real remote playback; silent tests do not verify audibility
 or client latency. Capture and exclusive mode are still unsupported.
+
+## GDI-only display DCs and pixel formats
+
+Standalone display DCs use Wine's software DIB rasterizer, including
+per-DC bounds accumulation and ResetDC rebinding to the current display
+bitmap. The process-local screen bitmap is not a cross-process desktop
+capture or compositor output; normal window DCs still use their actual
+window surfaces. A referenced old bitmap stays alive until its DC releases
+it if the display size changes.
+
+With WINE_RDP_GPU=0, or if the RDP EGL initialization fails, the driver
+can enumerate a generic GDI-only pixel format without creating GL
+contexts or claiming PFD_SUPPORT_OPENGL. Real EGL formats take precedence
+when initialization succeeds. Test both modes on the RDP desktop:
+
+    WINE_RDP_GPU=0 make dlls/gdi32/tests/dc.ok
+    rm -f dlls/gdi32/tests/dc.ok
+    WINE_RDP_GPU=1 make dlls/gdi32/tests/dc.ok
+
+The test processes must actually select winerdp.drv (not the null
+bootstrap driver). Restart processes between configurations. Check the
+GetBoundsRect and DescribePixelFormat assertions, and test normal window
+painting, BitBlt, ResetDC and resizing. This is not a software OpenGL
+implementation; Direct3D still requires an operational EGL backend.

@@ -86,6 +86,7 @@ static struct opengl_context *root_core, *root_noerror, *root_compat;
 static BOOLEAN enabled_extensions[GL_EXTENSION_COUNT];
 static struct wgl_pixel_format *pixel_formats;
 static UINT formats_count, onscreen_count;
+static BOOL gdi_pixel_formats_enabled;
 
 static DWORD get_ascii_config_key( HKEY defkey, HKEY appkey, const char *name,
                                    char *buffer, DWORD size )
@@ -3030,6 +3031,38 @@ static PROC win32u_wglGetProcAddress( const char *name )
     ret = driver_funcs->p_get_proc_address( name );
     TRACE( "%s -> %p\n", debugstr_a(name), ret );
     return ret;
+}
+
+/* Called by the display driver during the one-time OpenGL initialization.
+ * The fallback is deliberately separate from the GL context function table. */
+void __wine_enable_gdi_pixel_formats(void)
+{
+    gdi_pixel_formats_enabled = TRUE;
+}
+
+BOOL __wine_get_gdi_pixel_formats( struct wgl_pixel_format *formats, UINT max_formats,
+                                   UINT *num_formats, UINT *num_onscreen_formats )
+{
+    static const struct wgl_pixel_format format =
+    {
+        .pfd =
+        {
+            .nSize = sizeof(PIXELFORMATDESCRIPTOR),
+            .nVersion = 1,
+            .dwFlags = PFD_DRAW_TO_BITMAP | PFD_DRAW_TO_WINDOW | PFD_SUPPORT_GDI | PFD_GENERIC_FORMAT,
+            .iPixelType = PFD_TYPE_RGBA,
+            .cColorBits = 32,
+            .cRedBits = 8, .cRedShift = 16,
+            .cGreenBits = 8, .cGreenShift = 8,
+            .cBlueBits = 8, .cBlueShift = 0,
+            .iLayerType = PFD_MAIN_PLANE,
+        },
+    };
+
+    if (!gdi_pixel_formats_enabled) return FALSE;
+    if (max_formats && formats) *formats = format;
+    *num_formats = *num_onscreen_formats = 1;
+    return TRUE;
 }
 
 static void win32u_get_pixel_formats( struct wgl_pixel_format *formats, UINT max_formats,

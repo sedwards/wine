@@ -1231,10 +1231,22 @@ NTSTATUS get_pixel_formats( void *args )
 {
     struct get_pixel_formats_params *params = args;
     const struct opengl_funcs *funcs = get_dc_funcs( params->hdc );
-    if (!funcs || !funcs->p_get_pixel_formats) return STATUS_NOT_IMPLEMENTED;
-    funcs->p_get_pixel_formats( params->formats, params->max_formats,
+    DWORD has_opengl;
+
+    if (funcs && funcs->p_get_pixel_formats)
+    {
+        funcs->p_get_pixel_formats( params->formats, params->max_formats,
                                     &params->num_formats, &params->num_onscreen_formats );
-    return STATUS_SUCCESS;
+        return STATUS_SUCCESS;
+    }
+
+    /* The display driver may expose GDI pixel descriptors without any GL
+     * contexts. Do not apply the fallback to printers or invalid handles. */
+    if (NtGdiGetDCDword( params->hdc, NtGdiHasOpenGL, &has_opengl ) && has_opengl &&
+        __wine_get_gdi_pixel_formats( params->formats, params->max_formats,
+                                     &params->num_formats, &params->num_onscreen_formats ))
+        return STATUS_SUCCESS;
+    return STATUS_NOT_IMPLEMENTED;
 }
 
 #ifdef _WIN64
