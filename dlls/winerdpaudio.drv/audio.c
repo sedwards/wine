@@ -63,17 +63,29 @@ static NTSTATUS noop(void *args) { return STATUS_SUCCESS; }
 
 static BOOL get_address(struct sockaddr_un *addr)
 {
-    const char *native = getenv("WINE_RDP_AUDIO_NATIVE"), *path = getenv("WINE_RDP_AUDIO_SOCKET");
+    const char *path = getenv("WINE_RDP_AUDIO_SOCKET");
     char parent[sizeof(addr->sun_path)], *slash;
     struct stat st;
 
-    if (!native || strcmp(native, "1") || !path || path[0] != '/' ||
-        strlen(path) >= sizeof(addr->sun_path)) return FALSE;
+    if (!path || !*path)
+    {
+        TRACE("No RDP audio socket configured; using clocked silent playback\n");
+        return FALSE;
+    }
+    if (path[0] != '/' || strlen(path) >= sizeof(addr->sun_path) || path[strlen(path) - 1] == '/')
+    {
+        WARN("Invalid RDP audio socket path; forwarding disabled\n");
+        return FALSE;
+    }
     strcpy(parent, path);
     slash = strrchr(parent, '/');
     *slash = 0;
     if (!*parent || lstat(parent, &st) || !S_ISDIR(st.st_mode) ||
-        st.st_uid != geteuid() || (st.st_mode & 0077)) return FALSE;
+        st.st_uid != geteuid() || (st.st_mode & 0077))
+    {
+        WARN("RDP audio socket requires a private directory owned by the Wine user; forwarding disabled\n");
+        return FALSE;
+    }
     memset(addr, 0, sizeof(*addr));
     addr->sun_family = AF_UNIX;
     strcpy(addr->sun_path, path);
@@ -83,9 +95,11 @@ static BOOL get_address(struct sockaddr_un *addr)
 static NTSTATUS rdp_test_connect(void *args)
 {
     struct test_connect_params *p = args;
-    struct sockaddr_un addr;
-    p->priority = get_address(&addr) ? Priority_Preferred : Priority_Unavailable;
-    TRACE("Native RDP audio endpoint %s\n", p->priority == Priority_Preferred ? "available" : "unavailable");
+    /* The virtual endpoint has its own clock. Transport configuration
+     * controls delivery only, not whether the device exists. MMDevAPI
+     * selects this driver for RDP sessions or an explicit registry choice. */
+    p->priority = Priority_Preferred;
+    TRACE("Native RDP audio endpoint available (transport optional)\n");
     return STATUS_SUCCESS;
 }
 
@@ -232,7 +246,8 @@ static void render_period(struct rdp_stream *s, uint64_t slot)
         }
         /* A disconnected or congested client must not block applications
          * or create an unbounded backlog. The local clock keeps running. */
-        sendto(s->fd, &packet, sizeof(packet), 0, (struct sockaddr *)&s->addr, sizeof(s->addr));
+        if (s->fd >= 0)
+            sendto(s->fd, &packet, sizeof(packet), 0, (struct sockaddr *)&s->addr, sizeof(s->addr));
         s->head = (s->head + available) % s->capacity;
         s->held -= available;
         s->consumed += available;
@@ -296,16 +311,19 @@ static NTSTATUS rdp_create_stream(void *args)
     frames = ((uint64_t)p->duration * s->rate + 9999999) / 10000000;
     s->capacity = max(frames, (uint64_t)s->rate * 2 / 50);
     bytes = (SIZE_T)s->capacity * s->align;
-    if (!get_address(&s->addr))
+    /* No transport is needed for a render stream to consume samples.
+     * Never send to an unvalidated path. A valid destination may not yet
+     * exist; keep its address so later server startup/reconnect works. */
+    if (get_address(&s->addr))
     {
-        p->result = AUDCLNT_E_DEVICE_INVALIDATED;
-        goto fail;
-    }
-    if ((s->fd = socket(AF_UNIX, SOCK_DGRAM, 0)) < 0 ||
-        fcntl(s->fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(s->fd, F_SETFL, O_NONBLOCK) < 0)
-    {
-        p->result = AUDCLNT_E_ENDPOINT_CREATE_FAILED;
-        goto fail;
+        if ((s->fd = socket(AF_UNIX, SOCK_DGRAM, 0)) < 0 ||
+            fcntl(s->fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(s->fd, F_SETFL, O_NONBLOCK) < 0)
+        {
+            WARN("Unable to open RDP audio transport socket: %s; using clocked silent playback\n",
+                 strerror(errno));
+            if (s->fd >= 0) close(s->fd);
+            s->fd = -1;
+        }
     }
     if (!(s->ring = malloc(bytes)) ||
         NtAllocateVirtualMemory(GetCurrentProcess(), (void **)&s->buffer, zero_bits,
@@ -347,7 +365,7 @@ static NTSTATUS rdp_release_stream(void *args)
         NtWaitForSingleObject(s->thread, FALSE, NULL);
         NtClose(s->thread);
     }
-    close(s->fd);
+    if (s->fd >= 0) close(s->fd);
     NtFreeVirtualMemory(GetCurrentProcess(), (void **)&s->buffer, &bytes, MEM_RELEASE);
     free(s->ring);
     pthread_mutex_destroy(&s->lock);

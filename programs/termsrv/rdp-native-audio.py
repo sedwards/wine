@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Launch a native RDP audio session without PulseAudio or ALSA."""
+"""Launch native RDP audio for a Wine desktop, application or regression test."""
 import argparse
 import os
 import subprocess
@@ -13,7 +13,7 @@ def main():
     if command and command[0] == "--":
         command = command[1:]
     if not command:
-        parser.error("supply a Wine desktop command after --")
+        parser.error("supply a Wine desktop, application or test command after --")
     if os.geteuid() == 0:
         parser.error("run as the ordinary Wine user")
     with tempfile.TemporaryDirectory(prefix="wine-rdp-audio-", dir="/tmp") as directory:

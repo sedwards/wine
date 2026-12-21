@@ -1061,12 +1061,16 @@ and launch using the existing NLA credentials:
 
 Use /sound in FreeRDP, or "Play on this computer" in Windows RDP.
 The native launcher sets WINE_RDP_AUDIO_NATIVE=1 and a private
-WINE_RDP_AUDIO_SOCKET. MMDevAPI selects winerdpaudio only in that
-environment, unless audio is explicitly disabled by an empty Audio
-registry value. Do not set the native driver globally; other Wine
-sessions retain their normal backend selection. Apps must inherit
-the launch environment (launch from within Explorer). No local audio
-daemon is required. Enable WINEDEBUG=+mmdevapi,+rdpaudio for diagnosis.
+WINE_RDP_AUDIO_SOCKET. MMDevAPI automatically selects winerdpaudio for
+--enable-rdp-only builds, WINE_RDP_ONLY=1 sessions, or explicit
+WINE_RDP_AUDIO_NATIVE=1 sessions, unless an empty Audio registry value
+disables audio. WINE_RDP_AUDIO_NATIVE=0 overrides automatic selection
+and preserves the legacy PulseAudio bridge (its launcher sets this).
+Ordinary Wine sessions retain normal backend selection. Apps must
+inherit the socket path (launch from within Explorer) for remote
+delivery. The render endpoint remains available without a socket
+or connected client. No local audio daemon is required. Enable
+WINEDEBUG=+mmdevapi,+rdpaudio for diagnosis.
 
 In winecfg verify Remote Audio and play a sound. A standalone WinMM
 smoke probe exercises 44.1 kHz mono PCM, conversion and waveOut completion:
@@ -1168,3 +1172,26 @@ and shutdown during negotiation. Live Display Control DVC resizing is not
 implemented yet; changing the size of an already-active peer is rejected.
 Wine's display device registry is currently shared by the window station;
 run one RDP desktop per prefix while this implementation is experimental.
+
+
+## Standalone native audio regression testing
+
+A dedicated RDP-only build selects Remote Audio even outside Explorer,
+provided the native audio module was built. For a mixed-driver build,
+explicitly select native audio:
+
+    export WINE_RDP_AUDIO_NATIVE=1
+    unset WINE_RDP_AUDIO_SOCKET
+    WINEDEBUG=+mmdevapi,+rdpaudio,+dsound ./wine dlls/dsound/tests/x86_64-windows/dsound_test.exe dsound8
+
+Use the test executable produced by your build architecture. For a
+make-based run, export the same environment and use:
+
+    make dlls/dsound/tests/dsound8.ok
+
+The local playback clock, render buffers and event callbacks operate
+without a receiver. Invalid or insecure socket paths disable forwarding,
+not the endpoint. A stream with a valid private destination resumes
+delivery when a receiver starts at that path. Use the native audio
+launcher for real remote playback; silent tests do not verify audibility
+or client latency. Capture and exclusive mode are still unsupported.

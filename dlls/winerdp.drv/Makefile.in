@@ -1,3 +1,4 @@
+EXTRADEFS = $(RDP_ONLY_DEFS)
 MODULE = winerdp.drv
 UNIXLIB = winerdp.so
 UNIX_CFLAGS = $(FREERDP_CFLAGS)

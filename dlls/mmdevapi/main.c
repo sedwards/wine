@@ -118,11 +118,27 @@ fail:
     return FALSE;
 }
 
+static BOOL use_native_rdp_audio(void)
+{
+    WCHAR value[2];
+
+    if (GetEnvironmentVariableW(L"WINE_RDP_AUDIO_NATIVE", value, ARRAY_SIZE(value)) == 1)
+    {
+        if (value[0] == '1') return TRUE;
+        if (value[0] == '0') return FALSE;
+    }
+#ifdef WINE_RDP_ONLY
+    return TRUE;
+#else
+    return GetEnvironmentVariableW(L"WINE_RDP_ONLY", value, ARRAY_SIZE(value)) == 1
+            && value[0] == '1';
+#endif
+}
+
 static BOOL WINAPI init_driver(INIT_ONCE *once, void *param, void **context)
 {
     static WCHAR default_list[] = L"pulse,alsa,oss,coreaudio";
     static WCHAR rdp_list[] = L"rdpaudio";
-    WCHAR native_audio[2];
     DriverFuncs driver;
     HKEY key;
     WCHAR reg_list[256], *p, *next, *driver_list = default_list;
@@ -143,12 +159,15 @@ static BOOL WINAPI init_driver(INIT_ONCE *once, void *param, void **context)
         RegCloseKey(key);
     }
 
-    /* The session launcher explicitly requests a private RDP endpoint.
-     * Do not select or fall back to local hardware in that session. An
-     * explicitly empty Audio registry value still disables audio above. */
-    if (GetEnvironmentVariableW(L"WINE_RDP_AUDIO_NATIVE", native_audio, ARRAY_SIZE(native_audio)) == 1
-            && native_audio[0] == '1')
+    /* A dedicated build or explicitly headless RDP session has a stable
+     * virtual render endpoint even before the transport starts. Do not
+     * fall back to local hardware. An empty Audio value still disables
+     * audio above. Ordinary sessions retain their existing selection. */
+    if (use_native_rdp_audio())
+    {
+        TRACE("Selecting native RDP audio policy (transport optional)\n");
         driver_list = rdp_list;
+    }
 
     TRACE("Loading driver list %s\n", wine_dbgstr_w(driver_list));
     for(next = p = driver_list; next; p = next + 1){

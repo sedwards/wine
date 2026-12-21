@@ -904,7 +904,21 @@ static void audio_open_source(struct rdp_transport *t)
     }
     strcpy(t->audio_path, path);
     t->audio_fd = fd;
-    t->audio_native = getenv("WINE_RDP_AUDIO_NATIVE") && !strcmp(getenv("WINE_RDP_AUDIO_NATIVE"), "1");
+    {
+        const char *native = getenv("WINE_RDP_AUDIO_NATIVE");
+
+        if (native && (!strcmp(native, "1") || !strcmp(native, "0")))
+            t->audio_native = !strcmp(native, "1");
+#ifdef WINE_RDP_ONLY
+        else t->audio_native = 1;
+#else
+        else
+        {
+            const char *rdp_only = getenv("WINE_RDP_ONLY");
+            t->audio_native = rdp_only && !strcmp(rdp_only, "1");
+        }
+#endif
+    }
     fprintf(stderr, "winerdp: private PCM audio source ready (%s)\n", t->audio_native ? "native mixer" : "PulseAudio bridge");
     return;
 
