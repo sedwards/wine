@@ -4881,18 +4881,18 @@ static const ChainPolicyCheck googlePolicyCheckWithMatchingName = {
  { 0, 0, -1, -1, NULL}, NULL, 0
 };
 
-/* Win98 does not trust the root of the OpenSSL chain or the Stanford chain */
+/* Win98 does not trust the root of the Stanford chain. */
 static const CERT_CHAIN_POLICY_STATUS untrustedRootStatus =
  { 0, CERT_E_UNTRUSTEDROOT, 0, 0, NULL };
 
 static const ChainPolicyCheck opensslPolicyCheckWithMatchingName = {
  { ARRAY_SIZE(opensslChain), opensslChain },
- { 0, 0, -1, -1, NULL}, &untrustedRootStatus, 0
+ { 0, 0, -1, -1, NULL}, NULL, 0
 };
 
 static const ChainPolicyCheck opensslPolicyCheckWithoutMatchingName = {
  { ARRAY_SIZE(opensslChain), opensslChain },
- { 0, CERT_E_CN_NO_MATCH, 0, 0, NULL}, &untrustedRootStatus, 0
+ { 0, CERT_E_CN_NO_MATCH, 0, 0, NULL}, NULL, 0
 };
 
 static const ChainPolicyCheck winehqPolicyCheckWithMatchingName = {
@@ -5059,9 +5059,9 @@ static const char *num_to_str(WORD num)
 
 static void checkChainPolicyStatus(LPCSTR policy, HCERTCHAINENGINE engine,
  const ChainPolicyCheck *check, LPCSTR testName, DWORD testIndex,
- SYSTEMTIME *sysTime, PCERT_CHAIN_POLICY_PARA para)
+ SYSTEMTIME *sysTime, PCERT_CHAIN_POLICY_PARA para, DWORD flags)
 {
-    PCCERT_CHAIN_CONTEXT chain = getChain(engine, &check->certs, 0, TRUE,
+    PCCERT_CHAIN_CONTEXT chain = getChain(engine, &check->certs, flags, TRUE,
      sysTime, check->todo, testIndex);
 
     if (chain)
@@ -5137,12 +5137,15 @@ static void checkChainPolicyStatus(LPCSTR policy, HCERTCHAINENGINE engine,
         DWORD i; \
         for (i = 0; i < ARRAY_SIZE(array); i++) \
             checkChainPolicyStatus((policy), (engine), &(array)[i], \
-             #array, i, (date), (para)); \
+             #array, i, (date), (para), 0); \
     } while(0)
 
-#define CHECK_CHAIN_POLICY_STATUS(policy, engine, policyCheck, date, para) \
+#define CHECK_CHAIN_POLICY_STATUS_FLAGS(policy, engine, policyCheck, date, para, flags) \
     checkChainPolicyStatus((policy), (engine), &(policyCheck), \
-     #policyCheck, 0, (date), (para))
+     #policyCheck, 0, (date), (para), (flags))
+
+#define CHECK_CHAIN_POLICY_STATUS(policy, engine, policyCheck, date, para) \
+    CHECK_CHAIN_POLICY_STATUS_FLAGS(policy, engine, policyCheck, date, para, 0)
 
 static void check_base_policy(void)
 {
@@ -5205,6 +5208,61 @@ static void check_authenticode_policy(void)
     policyPara.dwFlags |= CERT_CHAIN_POLICY_IGNORE_NOT_TIME_VALID_FLAG;
     CHECK_CHAIN_POLICY_STATUS(CERT_CHAIN_POLICY_AUTHENTICODE, NULL,
      ignoredInvalidDateBasePolicyCheck, &oct2007, &policyPara);
+}
+
+/* The historical GlobalSign root need not be trusted by the host today.
+ * Test wildcard name matching with the same explicit trust anchor as the
+ * OpenSSL chain-construction test, without modifying any system store. */
+static void check_openssl_ssl_policy(void)
+{
+    CERT_CHAIN_ENGINE_CONFIG_NO_EXCLUSIVE_FLAGS config = { sizeof(config) };
+    CERT_CHAIN_POLICY_PARA policyPara = { sizeof(policyPara) };
+    SSL_EXTRA_CERT_CHAIN_POLICY_PARA sslPolicyPara = { { 0 } };
+    HCERTSTORE roots;
+    HCERTCHAINENGINE engine;
+    BOOL ret;
+
+    roots = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL);
+    ok(!!roots, "CertOpenStore failed: %08lx\n", GetLastError());
+    if (!roots) return;
+
+    ret = CertAddEncodedCertificateToStore(roots, X509_ASN_ENCODING, global_sign_root,
+                                           sizeof(global_sign_root), CERT_STORE_ADD_NEW, NULL);
+    ok(ret, "adding GlobalSign root failed: %08lx\n", GetLastError());
+    if (!ret) goto done;
+
+    config.hExclusiveRoot = roots;
+    ret = CertCreateCertificateChainEngine((CERT_CHAIN_ENGINE_CONFIG *)&config, &engine);
+    if (!ret && GetLastError() == E_INVALIDARG)
+    {
+        win_skip("Missing support for hExclusiveRoot\n");
+        goto done;
+    }
+    ok(ret, "CertCreateCertificateChainEngine failed: %08lx\n", GetLastError());
+    if (!ret) goto done;
+
+    sslPolicyPara.cbSize = sizeof(sslPolicyPara);
+    sslPolicyPara.dwAuthType = AUTHTYPE_SERVER;
+    policyPara.pvExtraPolicyPara = &sslPolicyPara;
+
+    /* Verify both successful and unsuccessful wildcard name matches at
+     * the certificate's historical validity date. No network retrieval. */
+    sslPolicyPara.pwszServerName = (WCHAR *)L"a.openssl.org";
+    CHECK_CHAIN_POLICY_STATUS_FLAGS(CERT_CHAIN_POLICY_SSL, engine,
+     opensslPolicyCheckWithMatchingName, &oct2009, &policyPara, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL);
+    sslPolicyPara.pwszServerName = (WCHAR *)L"openssl.org";
+    CHECK_CHAIN_POLICY_STATUS_FLAGS(CERT_CHAIN_POLICY_SSL, engine,
+     opensslPolicyCheckWithoutMatchingName, &oct2009, &policyPara, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL);
+    sslPolicyPara.pwszServerName = (WCHAR *)L"fopenssl.org";
+    CHECK_CHAIN_POLICY_STATUS_FLAGS(CERT_CHAIN_POLICY_SSL, engine,
+     opensslPolicyCheckWithoutMatchingName, &oct2009, &policyPara, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL);
+    sslPolicyPara.pwszServerName = (WCHAR *)L"a.b.openssl.org";
+    CHECK_CHAIN_POLICY_STATUS_FLAGS(CERT_CHAIN_POLICY_SSL, engine,
+     opensslPolicyCheckWithoutMatchingName, &oct2009, &policyPara, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL);
+
+    CertFreeCertificateChainEngine(engine);
+done:
+    CertCloseStore(roots, 0);
 }
 
 static void check_ssl_policy(void)
@@ -5290,25 +5348,7 @@ static void check_ssl_policy(void)
      googlePolicyCheckWithMatchingName, &nov2016, &policyPara);
     sslPolicyPara.fdwChecks = 0;
 
-    /* Check again with the openssl cert, which has a wildcard in its name,
-     * with various combinations of matching and non-matching names.
-     * With "a.openssl.org": match
-     */
-    sslPolicyPara.pwszServerName = (WCHAR *)L"a.openssl.org";
-    CHECK_CHAIN_POLICY_STATUS(CERT_CHAIN_POLICY_SSL, NULL,
-     opensslPolicyCheckWithMatchingName, &oct2009, &policyPara);
-    /* With "openssl.org": no match */
-    sslPolicyPara.pwszServerName = (WCHAR *)L"openssl.org";
-    CHECK_CHAIN_POLICY_STATUS(CERT_CHAIN_POLICY_SSL, NULL,
-     opensslPolicyCheckWithoutMatchingName, &oct2009, &policyPara);
-    /* With "fopenssl.org": no match */
-    sslPolicyPara.pwszServerName = (WCHAR *)L"fopenssl.org";
-    CHECK_CHAIN_POLICY_STATUS(CERT_CHAIN_POLICY_SSL, NULL,
-     opensslPolicyCheckWithoutMatchingName, &oct2009, &policyPara);
-    /* with "a.b.openssl.org": no match */
-    sslPolicyPara.pwszServerName = (WCHAR *)L"a.b.openssl.org";
-    CHECK_CHAIN_POLICY_STATUS(CERT_CHAIN_POLICY_SSL, NULL,
-     opensslPolicyCheckWithoutMatchingName, &oct2009, &policyPara);
+    check_openssl_ssl_policy();
     /* Check again with the cs.stanford.edu, which has both cs.stanford.edu
      * and www.cs.stanford.edu in its subject alternative name.
      * With "cs.stanford.edu": match
