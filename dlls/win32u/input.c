@@ -42,6 +42,9 @@ WINE_DECLARE_DEBUG_CHANNEL(keyboard);
 
 #define HIMETRIC_PER_INCH 2540
 
+static const WCHAR rdp_sessionW[] =
+    {'_','_','w','i','n','e','_','r','d','p','_','s','e','s','s','i','o','n',0};
+
 static const WCHAR keyboard_layouts_keyW[] =
 {
     '\\','R','e','g','i','s','t','r','y',
@@ -2310,7 +2313,7 @@ HWND WINAPI NtUserSetFocus( HWND hwnd )
             if (!set_foreground_window( hwndTop, FALSE, FALSE ))
             {
                 if (RtlGetLastWin32Error() != ERROR_ACCESS_DENIED ||
-                    !NtUserGetProp( get_desktop_window(), L"__wine_rdp_session" ) ||
+                    !NtUserGetProp( get_desktop_window(), rdp_sessionW ) ||
                     get_window_thread( hwndTop, NULL ) != GetCurrentThreadId() ||
                     get_window_thread( hwnd, NULL ) != GetCurrentThreadId()) return 0;
                 TRACE( "RDP foreground denied for %p, trying local activation for focus %p\n", hwndTop, hwnd );
