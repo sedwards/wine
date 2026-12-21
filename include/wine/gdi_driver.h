@@ -362,6 +362,8 @@ struct gdi_monitor
 
 /* Internal add_source flag: the backend owns the virtual display mode. */
 #define WINE_DISPLAY_DEVICE_FIXED_VIRTUAL 0x80000000u
+/* Reset logical modes only when the backend explicitly changes its output. */
+#define WINE_DISPLAY_DEVICE_RESET_VIRTUAL 0x40000000u
 
 struct gdi_device_manager
 {

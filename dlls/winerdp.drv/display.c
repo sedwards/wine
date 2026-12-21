@@ -25,7 +25,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(rdpdrv);
 
 static pthread_mutex_t display_mutex = PTHREAD_MUTEX_INITIALIZER;
 static UINT display_width = 1024, display_height = 768;
-static BOOL desktop_creator;
+static BOOL desktop_creator, reset_virtual;
 static const WCHAR size_prop[] = {'_','_','w','i','n','e','_','r','d','p','_','s','i','z','e',0};
 
 static UINT rdp_refresh_rate(void)
@@ -63,6 +63,7 @@ BOOL rdp_display_resize(HWND hwnd, UINT width, UINT height)
     DEVMODEW mode = {.dmSize = sizeof(mode)};
     UINT old_width, old_height;
     HANDLE old_size;
+    BOOL refreshed;
 
     if (!hwnd || !rdp_fb_size(width, height)) return FALSE;
     old_size = NtUserGetProp(hwnd, size_prop);
@@ -71,12 +72,17 @@ BOOL rdp_display_resize(HWND hwnd, UINT width, UINT height)
     old_height = display_height;
     display_width = width;
     display_height = height;
+    reset_virtual = TRUE;
     pthread_mutex_unlock(&display_mutex);
 
-    if (NtUserSetProp(hwnd, size_prop, ULongToHandle(MAKELONG(width, height))) &&
-        __wine_refresh_display_devices() &&
-        NtUserEnumDisplaySettings(NULL, ENUM_CURRENT_SETTINGS, &mode, 0) &&
-        mode.dmPelsWidth == width && mode.dmPelsHeight == height &&
+    refreshed = NtUserSetProp(hwnd, size_prop, ULongToHandle(MAKELONG(width, height))) &&
+                __wine_refresh_display_devices();
+    pthread_mutex_lock(&display_mutex);
+    reset_virtual = FALSE;
+    pthread_mutex_unlock(&display_mutex);
+
+    if (refreshed && NtUserEnumDisplaySettings(NULL, ENUM_CURRENT_SETTINGS, &mode, 0) &&
+        mode.dmPelsWidth == width && mode.dmPelsHeight == height && mode.dmBitsPerPel == 32 &&
         NtUserSetWindowPos(hwnd, 0, 0, 0, width, height, SWP_NOZORDER | SWP_NOACTIVATE))
     {
         TRACE("published RDP display %ux%u\n", width, height);
@@ -100,15 +106,16 @@ UINT rdp_update_display_devices(const struct gdi_device_manager *manager, void *
     struct pci_id pci_id = {0};
     struct gdi_monitor monitor = {0};
     DEVMODEW mode = {.dmSize = sizeof(mode)};
-    BOOL creator;
+    BOOL creator, reset;
 
     pthread_mutex_lock(&display_mutex);
     mode.dmPelsWidth = display_width;
     mode.dmPelsHeight = display_height;
     creator = desktop_creator;
+    reset = reset_virtual;
     pthread_mutex_unlock(&display_mutex);
 
-    /* Explorer publishes its fixed mode before starting child processes.
+    /* Explorer publishes its physical output before starting child processes.
      * The creating process already knows the dimensions from CreateDesktop. */
     if (!creator)
     {
@@ -141,7 +148,8 @@ UINT rdp_update_display_devices(const struct gdi_device_manager *manager, void *
 
     manager->add_gpu(NULL, &pci_id, NULL, param);
     manager->add_source("RDP", DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE |
-                        DISPLAY_DEVICE_REMOTE | WINE_DISPLAY_DEVICE_FIXED_VIRTUAL, 96, param);
+                        DISPLAY_DEVICE_REMOTE | WINE_DISPLAY_DEVICE_FIXED_VIRTUAL |
+                        (reset ? WINE_DISPLAY_DEVICE_RESET_VIRTUAL : 0), 96, param);
     manager->add_monitor(&monitor, param);
     manager->add_modes(&mode, 1, &mode, param);
     return STATUS_SUCCESS;

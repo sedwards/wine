@@ -1351,3 +1351,39 @@ inspect RDP foreground denied, local activation and RDP foreground
 activated messages. Do not interact with the client during automated
 focus tests. These are targeted, source-reviewed changes, not a verified
 fix for all 17 failures; no test expectations are weakened.
+
+### Legacy DirectDraw modes on a 32-bit RDP output
+
+The RDP source previously exposed just the negotiated 32-bpp mode.
+DirectDraw SetDisplayMode(640,480,8) was rejected before any palette
+operations. The fixed virtual source now uses win32u's existing virtual
+mode generator (8, 16 and 32 bpp, standard resolutions up to the negotiated
+output size, 60 Hz and the configured refresh rate). The physical mode
+remains the RDP output, including the 32-bit BGRA compositor and codec
+buffers. Existing Wine virtual/raw coordinate mapping and scaled window
+surfaces handle smaller logical modes. WineD3D already supports palettized
+DirectDraw surfaces, including applying the palette to the source DC
+before a GDI presentation. Do not change transport color depth.
+
+Keep logical Current and Registry settings separate. Normal display-device
+refreshes preserve a supported logical mode and do not overwrite the
+restore mode. Explicit RDP initialization/resize resets the logical mode
+to the newly published native 32-bpp output; the separate registry Depth
+value is synchronized with Current. Other drivers retain their existing
+mode enumeration and restore behavior. This is mode-setting support, not
+proof that every palette realization, primary-surface GDI operation or
+fullscreen rendering path works correctly.
+
+On a connected desktop of at least 640x480, build and run the mode probe:
+
+    x86_64-w64-mingw32-gcc -Wall -Wextra programs/termsrv/probe-display.c -o /tmp/rdp-display.exe -luser32 -lgdi32
+
+Run Z:\\tmp\\rdp-display.exe inside the RDP desktop. It exercises mode
+enumeration, CDS_TEST, a real 640x480x8 switch, 16-bpp switching,
+and restoration of the original mode. The standalone probe verifies mode
+state; the full ddraw1 palette tests verify DirectDraw behavior. Test both
+classic and AVC420 transport. Confirm that the RDP client's negotiated
+resolution and depth remain unchanged, fullscreen content is scaled,
+mouse coordinates remain correct, and restoring the original mode leaves
+the desktop usable. Run ddraw1, ddraw2, ddraw4, ddraw7 and user32:sysparams
+before repeating the full winetest run.

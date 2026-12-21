@@ -1057,6 +1057,7 @@ struct device_manager_ctx
     struct list opengl_gpus;
     BOOL has_primary;
     BOOL fixed_virtual_source;
+    BOOL reset_virtual_source;
     /* for the virtual desktop settings */
     BOOL is_primary;
     DEVMODEW primary;
@@ -1902,7 +1903,8 @@ static void add_source( const char *name, UINT state_flags, UINT dpi, void *para
     /* A remote backend may already supply its own complete virtual
      * display. Do not detach it or synthesize a second monitor. */
     ctx->fixed_virtual_source = !!(state_flags & WINE_DISPLAY_DEVICE_FIXED_VIRTUAL);
-    state_flags &= ~WINE_DISPLAY_DEVICE_FIXED_VIRTUAL;
+    ctx->reset_virtual_source = !!(state_flags & WINE_DISPLAY_DEVICE_RESET_VIRTUAL);
+    state_flags &= ~(WINE_DISPLAY_DEVICE_FIXED_VIRTUAL | WINE_DISPLAY_DEVICE_RESET_VIRTUAL);
     is_primary = !!(state_flags & DISPLAY_DEVICE_PRIMARY_DEVICE);
     if (is_virtual_desktop() && !ctx->fixed_virtual_source)
         state_flags &= ~(DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE);
@@ -2148,7 +2150,7 @@ static SIZE *get_screen_sizes( const DEVMODEW *maximum, const DEVMODEW *modes, U
 }
 
 static DEVMODEW *get_virtual_modes( const DEVMODEW *initial, const DEVMODEW *maximum,
-                                    const DEVMODEW *host_modes, UINT host_modes_count, UINT32 *modes_count )
+                                    const DEVMODEW *host_modes, UINT host_modes_count, UINT32 *modes_count, BOOL fixed_output )
 {
     UINT depths[] = {8, 16, initial->dmBitsPerPel}, freqs[] = {60, -1}, sizes_count, i, j, f, count = 0;
     DEVMODEW *modes = NULL;
@@ -2161,7 +2163,7 @@ static DEVMODEW *get_virtual_modes( const DEVMODEW *initial, const DEVMODEW *max
     vertical = initial->dmPelsHeight > initial->dmPelsWidth;
 
     freqs[1] = devmode_get( initial, DM_DISPLAYFREQUENCY );
-    if (freqs[1] <= 60) freqs[1] = 0;
+    if (freqs[1] == 60 || (!fixed_output && freqs[1] < 60)) freqs[1] = 0;
 
     if (!(screen_sizes = get_screen_sizes( maximum, host_modes, host_modes_count, &sizes_count ))) return NULL;
     modes = malloc( ARRAY_SIZE(freqs) * ARRAY_SIZE(depths) * (sizes_count + 2) * sizeof(*modes) );
@@ -2190,8 +2192,11 @@ static DEVMODEW *get_virtual_modes( const DEVMODEW *initial, const DEVMODEW *max
             count += add_virtual_mode( modes, count, &mode );
         }
 
-        mode.dmPelsWidth = vertical ? initial->dmPelsHeight : initial->dmPelsWidth;
-        mode.dmPelsHeight = vertical ? initial->dmPelsWidth : initial->dmPelsHeight;
+        /* A fixed output must always advertise its exact native dimensions,
+         * including portrait RDP sessions. Preserve the existing policy for
+         * other virtual-mode generators. */
+        mode.dmPelsWidth = vertical && !fixed_output ? initial->dmPelsHeight : initial->dmPelsWidth;
+        mode.dmPelsHeight = vertical && !fixed_output ? initial->dmPelsWidth : initial->dmPelsHeight;
         count += add_virtual_mode( modes, count, &mode );
 
         if (maximum->dmPelsWidth != initial->dmPelsWidth || maximum->dmPelsHeight != initial->dmPelsHeight)
@@ -2207,11 +2212,28 @@ static DEVMODEW *get_virtual_modes( const DEVMODEW *initial, const DEVMODEW *max
     return modes;
 }
 
+/* The backend's native output is fixed, but its Windows logical mode
+ * need not be. Only retain modes still advertised by that output. */
+static BOOL contains_virtual_mode( const DEVMODEW *modes, UINT count, const DEVMODEW *mode )
+{
+    UINT i;
+
+    for (i = 0; i < count; ++i)
+        if (modes[i].dmPelsWidth == mode->dmPelsWidth &&
+            modes[i].dmPelsHeight == mode->dmPelsHeight &&
+            modes[i].dmBitsPerPel == mode->dmBitsPerPel &&
+            modes[i].dmDisplayOrientation == mode->dmDisplayOrientation &&
+            modes[i].dmDisplayFrequency == mode->dmDisplayFrequency &&
+            modes[i].dmDisplayFlags == mode->dmDisplayFlags) return TRUE;
+    return FALSE;
+}
+
 static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEVMODEW *host_modes, void *param )
 {
     struct device_manager_ctx *ctx = param;
     DEVMODEW dummy, physical, detached = *current, virtual, *virtual_modes = NULL;
     UINT virtual_count, modes_count = host_modes_count;
+    BOOL reset_fixed = FALSE;
     const DEVMODEW *modes = host_modes;
     struct source *source;
 
@@ -2234,7 +2256,36 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
     detached.dmPelsHeight = 0;
     if (!(source->state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) current = &detached;
 
-    if (ctx->fixed_virtual_source || modes_count > 1 || current == &detached)
+    if (ctx->fixed_virtual_source && current != &detached)
+    {
+        /* Keep the negotiated output size in Physical. Wine's existing
+         * virtual-to-raw mapping scales legacy fullscreen modes into it.
+         * No indexed bitmap or smaller video frame is sent to RDP. */
+        DEVMODEW previous = {.dmSize = sizeof(previous)};
+
+        reset_fixed = ctx->reset_virtual_source ||
+                      !read_source_mode( source->key, WINE_ENUM_PHYSICAL_SETTINGS, &previous ) ||
+                      mode_compare( &previous, &physical );
+        if (!emulate_modeset &&
+            (virtual_modes = get_virtual_modes( current, &physical, host_modes, host_modes_count,
+                                                &virtual_count, TRUE )))
+        {
+            modes = virtual_modes;
+            modes_count = virtual_count;
+            virtual = physical;
+            if (reset_fixed || !read_source_mode( source->key, ENUM_CURRENT_SETTINGS, &virtual ) ||
+                !contains_virtual_mode( modes, modes_count, &virtual ))
+                virtual = physical;
+            current = &virtual;
+        }
+        else reset_fixed = TRUE;
+        write_source_mode( source->key, WINE_ENUM_PHYSICAL_SETTINGS, &physical );
+        /* Depth is cached separately and must agree with the selected
+         * logical mode after both a modeset and a physical resize. */
+        set_reg_value( source->key, depthW, REG_DWORD, &current->dmBitsPerPel, sizeof(current->dmBitsPerPel) );
+        source->depth = current->dmBitsPerPel;
+    }
+    else if (ctx->fixed_virtual_source || modes_count > 1 || current == &detached)
     {
         reg_delete_value( source->key, physicalW );
         virtual_modes = NULL;
@@ -2244,7 +2295,7 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
         if (!read_source_mode( source->key, ENUM_CURRENT_SETTINGS, &virtual ) || is_detached_mode( &virtual ))
             virtual = physical;
 
-        if ((virtual_modes = get_virtual_modes( current, &physical, host_modes, host_modes_count, &virtual_count )))
+        if ((virtual_modes = get_virtual_modes( current, &physical, host_modes, host_modes_count, &virtual_count, FALSE )))
         {
             modes_count = virtual_count;
             modes = virtual_modes;
@@ -2254,7 +2305,17 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
         }
     }
 
-    if (ctx->fixed_virtual_source || current == &detached || !read_source_mode( source->key, ENUM_REGISTRY_SETTINGS, &dummy ))
+    if (ctx->fixed_virtual_source && current != &detached)
+    {
+        /* CDS_FULLSCREEN changes Current, not Registry. A normal refresh
+         * must not replace the desktop's restore mode with the game mode. */
+        dummy = physical;
+        if (reset_fixed || !read_source_mode( source->key, ENUM_REGISTRY_SETTINGS, &dummy ) ||
+            !contains_virtual_mode( modes, modes_count, &dummy ))
+            write_source_mode( source->key, ENUM_REGISTRY_SETTINGS, &physical );
+    }
+    else if (ctx->fixed_virtual_source || current == &detached ||
+             !read_source_mode( source->key, ENUM_REGISTRY_SETTINGS, &dummy ))
         write_source_mode( source->key, ENUM_REGISTRY_SETTINGS, current );
     write_source_mode( source->key, ENUM_CURRENT_SETTINGS, current );
 
@@ -2852,7 +2913,7 @@ static BOOL add_virtual_source( struct device_manager_ctx *ctx )
     add_monitor( &monitor, ctx );
 
     /* Expose the virtual source display modes as physical modes, to avoid DPI scaling */
-    if (!(modes = get_virtual_modes( &initial, &maximum, NULL, 0, &modes_count ))) return STATUS_NO_MEMORY;
+    if (!(modes = get_virtual_modes( &initial, &maximum, NULL, 0, &modes_count, FALSE ))) return STATUS_NO_MEMORY;
     add_modes( &current, modes_count, modes, ctx );
     free( modes );
 
