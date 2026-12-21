@@ -999,8 +999,10 @@ static HRESULT DirectSoundCaptureDevice_Initialize(
             IsEqualGUID(lpcGUID, &DSDEVID_DefaultVoicePlayback))
         return DSERR_NODRIVER;
 
-    if (GetDeviceID(lpcGUID, &devGUID) != DS_OK) {
-        WARN("invalid parameter: lpcGUID\n");
+    hr = GetDeviceID(lpcGUID, &devGUID);
+    if (hr != DS_OK) {
+        WARN("capture device lookup failed: %08lx\n", hr);
+        if (hr == DSERR_NODRIVER) return hr;
         return DSERR_INVALIDPARAM;
     }
 

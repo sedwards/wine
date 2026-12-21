@@ -1613,6 +1613,11 @@ void manage_desktop( WCHAR *arg )
         ExitProcess( 1 );
     }
 
+    /* The named RDP shell is the interactive shell of this desktop.
+     * Publish it before child processes can query GetShellWindow(). */
+    if (rdp && enable_shell && !SetShellWindow( hwnd ))
+        WARN( "failed to register RDP shell window %p\n", hwnd );
+
     /* if we have a command line, execute it */
     if (cmdline)
     {
@@ -1634,7 +1639,7 @@ void manage_desktop( WCHAR *arg )
 
     /* Ideally we would set the window of an IShellView here, but we never
        actually create one, so the desktop window itself will have to do. */
-    set_shell_window( hwnd );
+    if (!rdp) set_shell_window( hwnd );
 
     /* run the desktop message loop */
     if (hwnd)

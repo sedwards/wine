@@ -49,7 +49,7 @@ struct rdp_stream
     UINT rate, channels, bits, align, capacity, head, held, reserved, remainder;
     UINT64 consumed;
     BYTE *ring, *buffer;
-    float volume[2];
+    float volume[8], mix[2][8];
     int fd;
     struct sockaddr_un addr;
 };
@@ -129,6 +129,13 @@ static NTSTATUS rdp_get_endpoint_ids(void *args)
     return STATUS_SUCCESS;
 }
 
+static unsigned int speaker_count(DWORD mask)
+{
+    unsigned int count = 0;
+    while (mask) { mask &= mask - 1; ++count; }
+    return count;
+}
+
 static BOOL valid_format(const WAVEFORMATEX *fmt, BOOL *floating)
 {
     unsigned int tag = fmt->wFormatTag;
@@ -142,7 +149,17 @@ static BOOL valid_format(const WAVEFORMATEX *fmt, BOOL *floating)
         else return FALSE;
     }
     *floating = tag == WAVE_FORMAT_IEEE_FLOAT;
-    return fmt->nChannels >= 1 && fmt->nChannels <= 2 &&
+    if (fmt->nChannels > 2)
+    {
+        const WAVEFORMATEXTENSIBLE *ext = (const void *)fmt;
+
+        /* The transport is stereo, but the endpoint can downmix valid
+         * multichannel PCM/float layouts. Require a defined speaker map. */
+        if (fmt->wFormatTag != WAVE_FORMAT_EXTENSIBLE || fmt->nChannels > 8 ||
+            (ext->dwChannelMask & ~0x3ffffu) || speaker_count(ext->dwChannelMask) != fmt->nChannels)
+            return FALSE;
+    }
+    return fmt->nChannels >= 1 && fmt->nChannels <= 8 &&
            fmt->nSamplesPerSec >= 8000 && fmt->nSamplesPerSec <= 192000 &&
            fmt->nBlockAlign == fmt->nChannels * (fmt->wBitsPerSample / 8) &&
            fmt->nAvgBytesPerSec == fmt->nBlockAlign * fmt->nSamplesPerSec &&
@@ -214,6 +231,46 @@ static float sample(const struct rdp_stream *s, const BYTE *p)
     }
 }
 
+/* WAVEFORMATEXTENSIBLE channels are ordered by increasing speaker bit.
+ * Keep mono/stereo bit-for-bit compatible. For surround, distribute
+ * centre/LFE/back-centre across both sides, and normalize each side to
+ * avoid clipping coherent full-scale inputs. */
+static void init_mix(struct rdp_stream *s, const WAVEFORMATEX *fmt)
+{
+    unsigned int i, bit, channel = 0;
+    DWORD mask;
+    float sum[2] = {0};
+
+    for (i = 0; i < s->channels; ++i) s->volume[i] = 1.f;
+    if (s->channels <= 2)
+    {
+        s->mix[0][0] = s->mix[1][s->channels - 1] = 1.f;
+        return;
+    }
+    mask = ((const WAVEFORMATEXTENSIBLE *)fmt)->dwChannelMask;
+    for (bit = 0; bit < 18 && channel < s->channels; ++bit)
+    {
+        float left = 0.70710678f, right = 0.70710678f;
+
+        if (!(mask & (1u << bit))) continue;
+        switch (bit)
+        {
+        case 0: left = 1.f; right = 0.f; break; /* front left */
+        case 1: left = 0.f; right = 1.f; break; /* front right */
+        case 4: case 6: case 9: case 12: case 15: right = 0.f; break;
+        case 5: case 7: case 10: case 14: case 17: left = 0.f; break;
+        case 3: left = right = 0.5f; break; /* LFE */
+        }
+        s->mix[0][channel] = left;
+        s->mix[1][channel++] = right;
+        sum[0] += left;
+        sum[1] += right;
+    }
+    for (bit = 0; bit < 2; ++bit)
+        if (sum[bit] > 1.f)
+            for (i = 0; i < s->channels; ++i) s->mix[bit][i] /= sum[bit];
+}
+
 static void render_period(struct rdp_stream *s, uint64_t slot)
 {
     struct rdp_audio_packet packet = {0};
@@ -237,8 +294,11 @@ static void render_period(struct rdp_stream *s, uint64_t slot)
             p = s->ring + ((s->head + source) % s->capacity) * s->align;
             for (ch = 0; ch < 2; ++ch)
             {
-                unsigned int c = s->channels == 1 ? 0 : ch;
-                value = sample(s, p + c * (s->bits / 8)) * s->volume[c];
+                unsigned int c;
+                value = 0.f;
+                for (c = 0; c < s->channels; ++c)
+                    if (s->mix[ch][c])
+                        value += sample(s, p + c * (s->bits / 8)) * s->volume[c] * s->mix[ch][c];
                 if (!(value >= -1.f)) value = -1.f;
                 if (value > 1.f) value = 1.f;
                 packet.samples[2 * i + ch] = (int16_t)(value * 32767.f);
@@ -307,7 +367,7 @@ static NTSTATUS rdp_create_stream(void *args)
     s->bits = p->fmt->wBitsPerSample;
     s->floating = floating;
     s->flags = p->flags;
-    s->volume[0] = s->volume[1] = 1.f;
+    init_mix(s, p->fmt);
     frames = ((uint64_t)p->duration * s->rate + 9999999) / 10000000;
     s->capacity = max(frames, (uint64_t)s->rate * 2 / 50);
     bytes = (SIZE_T)s->capacity * s->align;

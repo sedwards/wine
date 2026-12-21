@@ -785,7 +785,11 @@ struct token *token_create_admin( unsigned primary, int impersonation_level, int
         { &logon_sid, SE_GROUP_ENABLED|SE_GROUP_ENABLED_BY_DEFAULT|SE_GROUP_MANDATORY|SE_GROUP_LOGON_ID },
     };
 
-    token = create_token( primary, session_id, user_sid, user_sid, &domain_users_sid,
+    /* The existing Administrators group is enabled and owner-capable.
+     * Limited tokens retain the user as default owner. No change to
+     * group membership, privileges or the default DACL. */
+    token = create_token( primary, session_id, user_sid,
+                          elevation == TokenElevationTypeLimited ? user_sid : &alias_admins_sid, &domain_users_sid,
                           admin_groups, ARRAY_SIZE( admin_groups ), admin_privs, ARRAY_SIZE( admin_privs ),
                           default_dacl, NULL, impersonation_level, elevation );
 

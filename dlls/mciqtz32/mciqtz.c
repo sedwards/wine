@@ -248,6 +248,7 @@ static DWORD MCIQTZ_mciOpen(UINT wDevID, DWORD dwFlags,
                             LPMCI_DGV_OPEN_PARMSW lpOpenParms)
 {
     WINE_MCIQTZ* wma;
+    DWORD error = MCIERR_INTERNAL;
     HRESULT hr;
 
     TRACE("(%04x, %08lX, %p)\n", wDevID, dwFlags, lpOpenParms);
@@ -321,6 +322,9 @@ static DWORD MCIQTZ_mciOpen(UINT wDevID, DWORD dwFlags,
     hr = IGraphBuilder_RenderFile(wma->pgraph, lpOpenParms->lpstrElementName, NULL);
     if (FAILED(hr)) {
         TRACE("Cannot render file (hr = %lx)\n", hr);
+        if (hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ||
+            hr == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND))
+            error = MCIERR_FILE_NOT_FOUND;
         goto err;
     }
 
@@ -360,7 +364,7 @@ err:
         CoUninitialize();
     wma->uninit = FALSE;
 
-    return MCIERR_INTERNAL;
+    return error;
 }
 
 /***************************************************************************

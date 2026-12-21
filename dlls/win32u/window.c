@@ -34,6 +34,9 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(win);
 
+static const WCHAR rdp_sessionW[] =
+    {'_','_','w','i','n','e','_','r','d','p','_','s','e','s','s','i','o','n',0};
+
 #define USER_HANDLE_TO_INDEX(hwnd) ((LOWORD(hwnd) - FIRST_USER_HANDLE) >> 1)
 #define USER_HANDLE_FROM_INDEX(index, generation) UlongToHandle( (index << 1) + FIRST_USER_HANDLE + (generation << 16) )
 
@@ -4319,7 +4322,18 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
         if ((style & (WS_CHILD | WS_POPUP)) == WS_CHILD)
             send_message( winpos->hwnd, WM_CHILDACTIVATE, 0, 0 );
         else if (!(style & WS_MINIMIZE))
-            set_foreground_window( winpos->hwnd, FALSE, FALSE );
+        {
+            if (!set_foreground_window( winpos->hwnd, FALSE, FALSE ) &&
+                RtlGetLastWin32Error() == ERROR_ACCESS_DENIED &&
+                get_window_thread( winpos->hwnd, NULL ) == GetCurrentThreadId() &&
+                !is_desktop_window( winpos->hwnd ) && !(style & WS_DISABLED) &&
+                NtUserGetProp( get_desktop_window(), rdp_sessionW ))
+            {
+                /* ShowWindow/SetWindowPos request local activation even
+                 * when foreground policy denies switching processes. */
+                set_active_window( winpos->hwnd, NULL, FALSE, TRUE, 0 );
+            }
+        }
     }
 
     if(!(orig_flags & SWP_DEFERERASE))
@@ -4683,7 +4697,11 @@ static void activate_other_window( HWND hwnd )
     TRACE( "win = %p fg = %p\n", hwnd_to, fg );
     if (!fg || hwnd == fg)
     {
-        if (set_foreground_window( hwnd_to, FALSE, FALSE )) return;
+        if (!hwnd_to && hwnd == fg && NtUserGetProp( get_desktop_window(), rdp_sessionW ))
+        {
+            if (set_foreground_window( get_desktop_window(), FALSE, FALSE )) return;
+        }
+        else if (set_foreground_window( hwnd_to, FALSE, FALSE )) return;
     }
     if (NtUserSetActiveWindow( hwnd_to )) NtUserSetActiveWindow( 0 );
 }

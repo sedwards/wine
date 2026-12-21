@@ -1913,3 +1913,44 @@ hardware runtime still require build/validation on an Intel host.
 
 Reference APIs: libva va_drmcommon.h (DRM PRIME 2), Intel media-driver
 documentation, and FFmpeg libavutil hardware frames / h264_vaapi.
+
+## 19. RDP regression triage (2026-12-21)
+
+Target fewer than 50 genuine unexpected failures, without marking
+tests todo or changing test expectations. This batch addresses
+multichannel wave output, absence of a microphone endpoint, missing
+MCI input files, foreground/local activation and RDP shell registration,
+and the default owner of existing administrative tokens.
+
+The RDP render endpoint accepts valid WAVEFORMATEXTENSIBLE PCM/float
+speaker layouts up to eight channels and downmixes to the existing
+stereo transport. Mono/stereo behavior remains unchanged. It does not
+advertise a microphone; RDPEAI audio input remains unimplemented.
+DirectSound returns DSERR_NODRIVER rather than E_INVALIDARG when
+default capture lookup reports no driver. MCI MPEGVideo translates
+missing-file HRESULTs rather than returning a generic internal error.
+This does not create the missing recording or imply capture works.
+
+RDP-only window changes preserve server foreground authorization:
+local activation on same-thread ShowWindow/SetWindowPos is separate
+from switching foreground processes. Clearing foreground to the RDP
+desktop no longer activates the desktop owner. The named RDP shell
+registers before launching applications. Administrative token owner
+selection follows elevation type, without changing groups, privileges
+or default DACL.
+
+Known unresolved: secur32 NTLM STATUS_UNSUCCESSFUL may come from
+ntlm_auth spawn (check command -v ntlm_auth, ntlm_auth --version and
+WINEDEBUG=+msv1_0,+secur32,+winediag). Install the distribution winbind
+package if absent. Do not bypass authentication. TokenLinkedToken on
+a Default elevation token currently returns success with a null handle;
+the test then queries it and crashes. Correct linked-token semantics
+and Explorer token inheritance require separate review; do not invent
+a privileged linked token to make the test pass.
+
+Run the same tests before and after, in the dedicated RDP desktop:
+user32 win, quartz vmr7, winmm wave/mci, dsound capture/duplex,
+advapi32 security and secur32 ntlm. Compare actual unexpected failures,
+skips, crashes and test completion independently; do not count todos
+as regressions. Full compilation and runtime regression validation
+are required on the host.

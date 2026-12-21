@@ -2374,6 +2374,22 @@ BOOL set_foreground_window( HWND hwnd, BOOL mouse, BOOL internal )
 
     TRACE( "hwnd %p, mouse %u, internal %u -> ret %u, previous %p\n", hwnd, mouse, internal, ret, previous );
 
+    if (ret && !internal && hwnd && is_desktop_window( hwnd ) &&
+        NtUserGetProp( hwnd, rdp_sessionW ))
+    {
+        /* The server cleared foreground_input for the desktop target.
+         * Do not send WM_WINE_SETACTIVEWINDOW to the desktop owner:
+         * the remote desktop is not an application activation target. */
+        if (previous)
+        {
+            if (send_msg_old)
+                NtUserMessageCall( previous, WM_WINE_SETACTIVEWINDOW, 0, 0,
+                                   0, NtUserSendNotifyMessage, FALSE );
+            else ret = set_active_window( 0, NULL, mouse, TRUE, 0 );
+        }
+        return ret;
+    }
+
     if (ret && previous != hwnd)
     {
         if (send_msg_old)  /* old window belongs to other thread */

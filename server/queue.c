@@ -3848,6 +3848,7 @@ DECL_HANDLER(set_foreground_window)
     {
         /* allow a process to set foreground after changing desktop, or each window to be set foreground at least once */
         if (!is_current_process_foreground( desktop ) && queue->input && desktop->foreground_input &&
+            (!desktop->persistent || queue->input != desktop->foreground_input) &&
             queue->input->user_time < desktop->foreground_input->user_time &&
             /* A persistent remote desktop has no host window manager to
              * restore foreground ownership after its last active window
