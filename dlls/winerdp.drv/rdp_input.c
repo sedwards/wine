@@ -55,8 +55,8 @@ static BOOL inject(INPUT *input)
     if (input->type == INPUT_MOUSE) input->mi.dwFlags |= MOUSEEVENTF_MOVE_NOCOALESCE;
     status = NtUserSendHardwareInput(desktop, SEND_HWMSG_DESKTOP, input, 0);
     if (status == STATUS_SUCCESS) return TRUE;
-    WARN("Wine rejected RDP input event type %u, desktop %p, status %#lx\n",
-         input->type, desktop, status);
+    WARN("Wine rejected RDP input event type %u, desktop %p, status %#x\n",
+         input->type, desktop, (unsigned int)status);
     return FALSE;
 }
 
