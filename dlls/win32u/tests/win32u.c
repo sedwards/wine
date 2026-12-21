@@ -884,6 +884,7 @@ static void test_NtUserBuildHwndList(void)
 {
     ULONG i, size, count, desktop_windows_cnt;
     HWND buf[512], hwnd, msg, msg_window, child, child2, grandchild;
+    WCHAR desktop_name[MAX_PATH];
     NTSTATUS status;
     HDESK desktop;
     BOOL ret;
@@ -969,13 +970,24 @@ static void test_NtUserBuildHwndList(void)
     ok( size == 1, "size = %lu\n", size );
     ok( buf[size - 1] == HWND_BOTTOM, "buf[size - 1] = %p\n", buf[size - 1] );
 
-    desktop = OpenDesktopW( L"Default", 0, FALSE, 0 );
-    ok( desktop != 0, "OpenDesktopW failed %lu\n", GetLastError() );
-    size = 0xdeadbeef;
-    status = NtUserBuildHwndList( desktop, 0, FALSE, TRUE, 0, ARRAYSIZE(buf), buf, &size );
-    ok( !status, "NtUserBuildHwndList failed: %#lx\n", status );
-    ok( size == desktop_windows_cnt + 1, "size = %lu, expected %lu\n", size, desktop_windows_cnt + 1 );
-    CloseHandle( desktop );
+    /* The current thread may be running on a named desktop other than Default. */
+    ret = GetUserObjectInformationW( GetThreadDesktop(GetCurrentThreadId()), UOI_NAME,
+                                     desktop_name, sizeof(desktop_name), NULL );
+    ok( ret, "GetUserObjectInformationW failed %lu\n", GetLastError() );
+    if (ret)
+    {
+        desktop = OpenDesktopW( desktop_name, 0, FALSE, 0 );
+        ok( desktop != 0, "OpenDesktopW(%s) failed %lu\n", wine_dbgstr_w(desktop_name), GetLastError() );
+        if (desktop)
+        {
+            size = 0xdeadbeef;
+            status = NtUserBuildHwndList( desktop, 0, FALSE, TRUE, 0, ARRAYSIZE(buf), buf, &size );
+            ok( !status, "NtUserBuildHwndList failed: %#lx\n", status );
+            ok( size == desktop_windows_cnt + 1, "size = %lu, expected %lu\n", size, desktop_windows_cnt + 1 );
+            ret = CloseDesktop( desktop );
+            ok( ret, "CloseDesktop failed %lu\n", GetLastError() );
+        }
+    }
 
     size = 0xdeadbeef;
     status = NtUserBuildHwndList( 0, 0, TRUE, TRUE, 0, ARRAYSIZE(buf), buf, &size );
