@@ -79,6 +79,10 @@
 #include "bitmap.h"
 #include "audio_ipc.h"
 #include "stream_profile.h"
+#include "gpu_device.h"
+#ifdef HAVE_FREERDP_GFX
+#include "encoder_freerdp.h"
+#endif
 
 #define INPUT_LIMIT 512
 #define TILE_LIMIT 128
@@ -129,9 +133,7 @@ struct gfx_encode_job
     int full, reset, result;
     unsigned int bitrate;
     uint64_t elapsed;
-    RDPGFX_AVC420_BITMAP_STREAM avc;
-    RDPGFX_AVC444_BITMAP_STREAM avc444;
-    size_t payload;
+    struct rdp_encoder_output output;
 };
 enum gfx_job_state { GFX_JOB_IDLE, GFX_JOB_WORK, GFX_JOB_READY };
 #endif
@@ -152,7 +154,7 @@ struct peer_context
 #ifdef HAVE_FREERDP_GFX
     HANDLE vcm;
     RdpgfxServerContext *gfx;
-    H264_CONTEXT *encoder;
+    struct rdp_encoder *encoder;
     int gfx_open, gfx_ready, gfx_disabled, gfx_inflight, gfx_have_frame, gfx_have_snapshot;
     UINT32 gfx_frame;
     uint64_t gfx_serial, gfx_started, gfx_rtt_ns;
@@ -627,7 +629,6 @@ static BOOL suppress_output(rdpContext *context, BYTE allow, const RECTANGLE_16 
 }
 
 #ifdef HAVE_FREERDP_GFX
-#define GFX_MAX_FRAME_BYTES (16u * 1024 * 1024)
 
 static UINT gfx_ack(RdpgfxServerContext *gfx, const RDPGFX_FRAME_ACKNOWLEDGE_PDU *ack)
 {
@@ -669,114 +670,37 @@ static UINT gfx_ack(RdpgfxServerContext *gfx, const RDPGFX_FRAME_ACKNOWLEDGE_PDU
     return CHANNEL_RC_OK;
 }
 
-/* A new encoder is necessary on a full refresh. FreeRDP 3.33's reset
- * reallocates YUV buffers but does not clear all change-detection state. */
-static H264_CONTEXT *gfx_try_encoder(struct rdp_transport *t, unsigned int bitrate, int hardware)
+/* Full refresh requires a new codec: FreeRDP's reset does not clear
+ * all change-detection state. The worker owns the encoder during WORK. */
+static struct rdp_encoder *gfx_new_encoder(struct rdp_transport *t, unsigned int bitrate)
 {
-    H264_CONTEXT *encoder = h264_context_new(TRUE);
+    const struct rdp_encoder_config config = {t->width, t->height, t->fps, bitrate,
+                                               t->hw_requested, t->video_content};
 
-    if (encoder &&
-        (!h264_context_set_option(encoder, H264_CONTEXT_OPTION_HW_ACCEL, hardware) ||
-         !h264_context_set_option(encoder, H264_CONTEXT_OPTION_RATECONTROL, H264_RATECONTROL_VBR) ||
-         !h264_context_set_option(encoder, H264_CONTEXT_OPTION_BITRATE, bitrate) ||
-         !h264_context_set_option(encoder, H264_CONTEXT_OPTION_FRAMERATE, t->fps) ||
-         !h264_context_set_option(encoder, H264_CONTEXT_OPTION_USAGETYPE,
-                                  t->video_content ? H264_CAMERA_VIDEO_REAL_TIME : H264_SCREEN_CONTENT_REAL_TIME) ||
-         !h264_context_reset(encoder, t->width, t->height)))
-    {
-        h264_context_free(encoder);
-        encoder = NULL;
-    }
-    return encoder;
+    return rdp_encoder_create(&rdp_encoder_freerdp_ops, &config);
 }
 
-static H264_CONTEXT *gfx_new_encoder(struct rdp_transport *t, unsigned int bitrate)
-{
-    H264_CONTEXT *encoder = gfx_try_encoder(t, bitrate, t->hw_requested);
-
-    if (!encoder && t->hw_requested)
-    {
-        fprintf(stderr, "winerdp: hardware encoder request failed, trying software H.264\n");
-        encoder = gfx_try_encoder(t, bitrate, 0);
-    }
-    return encoder;
-}
-
-/* The codec is exclusively owned by the encoder thread during WORK.
- * The encoded buffer belongs to the codec until the next encode/reset.
- * Do not discard an encoded reference frame without forcing a reset. */
 static void gfx_encode(struct peer_context *ctx)
 {
     struct rdp_transport *t = ctx->context.peer->ContextExtra;
     struct gfx_encode_job *job = &ctx->gfx_job;
-    const struct rdp_framebuffer *snapshot = job->snapshot;
+    const struct rdp_encoder_frame frame =
+    {
+        .cpu = job->snapshot,
+        .rect = {job->rect.left, job->rect.top, job->rect.right, job->rect.bottom},
+        .bitrate = job->bitrate,
+        .full = job->full,
+        .avc444 = ctx->gfx_avc444
+    };
     uint64_t start = monotonic_ns();
-    INT32 encoded;
 
     job->result = -1;
     if (job->reset)
     {
-        h264_context_free(ctx->encoder);
+        rdp_encoder_destroy(ctx->encoder);
         if (!(ctx->encoder = gfx_new_encoder(t, job->bitrate))) goto done;
     }
-    if (h264_context_get_option(ctx->encoder, H264_CONTEXT_OPTION_BITRATE) != job->bitrate &&
-        !h264_context_set_option(ctx->encoder, H264_CONTEXT_OPTION_BITRATE, job->bitrate)) goto done;
-    if (ctx->gfx_avc444)
-    {
-        RDPGFX_AVC444_BITMAP_STREAM *avc = &job->avc444;
-        RDPGFX_AVC420_BITMAP_STREAM *first = &avc->bitstream[0], *second = &avc->bitstream[1];
-        uint64_t first_size, second_size;
-
-        /* AVC444 v1 is supported by RDPGFX 10.x. A chroma-only result
-         * comes back in the auxiliary slot but the wire format always
-         * uses bitstream[0] for the first (or only) stream. */
-        encoded = avc444_compress(ctx->encoder, snapshot->pixels, PIXEL_FORMAT_BGRX32,
-                                  snapshot->stride, snapshot->width, snapshot->height, 1, &job->rect,
-                                  &avc->LC, &first->data, &first->length, &second->data, &second->length,
-                                  &first->meta, &second->meta);
-        if (encoded < 0) goto done;
-        if (!encoded)
-        {
-            job->result = !job->full && !first->meta.numRegionRects && !second->meta.numRegionRects ? 0 : 2;
-            goto done;
-        }
-        if (avc->LC > 2) goto done;
-        if (avc->LC == 2)
-        {
-            free_h264_metablock(&first->meta);
-            *first = *second;
-            memset(second, 0, sizeof(*second));
-        }
-        if (!first->data || !first->length || !first->meta.numRegionRects ||
-            (!avc->LC && (!second->data || !second->length || !second->meta.numRegionRects)) ||
-            (job->full && avc->LC))
-        {
-            job->result = 2;
-            goto done;
-        }
-        first_size = 4 + 10ULL * first->meta.numRegionRects + first->length;
-        second_size = avc->LC ? 0 : 4 + 10ULL * second->meta.numRegionRects + second->length;
-        if (first_size >= (1ULL << 30) || first_size + second_size + 4 > GFX_MAX_FRAME_BYTES) goto done;
-        avc->cbAvc420EncodedBitstream1 = (UINT32)first_size;
-        job->payload = (size_t)(first_size + second_size + 4);
-        job->result = 1;
-    }
-    else
-    {
-        encoded = avc420_compress(ctx->encoder, snapshot->pixels, PIXEL_FORMAT_BGRX32,
-                                  snapshot->stride, snapshot->width, snapshot->height, &job->rect,
-                                  &job->avc.data, &job->avc.length, &job->avc.meta);
-        if (encoded < 0) goto done;
-        if (!encoded && !job->avc.meta.numRegionRects && !job->full) job->result = 0;
-        else if (!encoded || !job->avc.length || !job->avc.data || !job->avc.meta.numRegionRects) job->result = 2;
-        else
-        {
-            uint64_t bytes = 4 + 10ULL * job->avc.meta.numRegionRects + job->avc.length;
-            if (bytes > GFX_MAX_FRAME_BYTES) goto done;
-            job->payload = (size_t)bytes;
-            job->result = 1;
-        }
-    }
+    job->result = rdp_encoder_encode(ctx->encoder, &frame, &job->output);
 done:
     job->elapsed = monotonic_ns() - start;
 }
@@ -848,9 +772,7 @@ static enum gfx_job_state gfx_state(struct peer_context *ctx)
 static void gfx_release_job(struct peer_context *ctx)
 {
     /* Only after READY or after joining the thread. */
-    free_h264_metablock(&ctx->gfx_job.avc.meta);
-    free_h264_metablock(&ctx->gfx_job.avc444.bitstream[0].meta);
-    free_h264_metablock(&ctx->gfx_job.avc444.bitstream[1].meta);
+    rdp_encoder_freerdp_release(&ctx->gfx_job.output);
     memset(&ctx->gfx_job, 0, sizeof(ctx->gfx_job));
     if (ctx->gfx_thread_started) pthread_mutex_lock(&ctx->gfx_mutex);
     ctx->gfx_job_state = GFX_JOB_IDLE;
@@ -1199,7 +1121,7 @@ static void gfx_destroy(struct peer_context *ctx)
 {
     gfx_stop_encoder_thread(ctx);
     gfx_release_job(ctx);
-    if (ctx->encoder) h264_context_free(ctx->encoder);
+    rdp_encoder_destroy(ctx->encoder);
     if (ctx->gfx) rdpgfx_server_context_free(ctx->gfx);
     ctx->encoder = NULL;
     ctx->gfx = NULL;
@@ -1284,7 +1206,7 @@ static BOOL gfx_emit(freerdp_peer *peer, struct rdp_framebuffer *snapshot,
     }
     if (!ctx->gfx_have_frame)
         fprintf(stderr, "winerdp: first RDPGFX frame submitted (hardware encoder option %u)\n",
-                ctx->encoder ? h264_context_get_option(ctx->encoder, H264_CONTEXT_OPTION_HW_ACCEL) : 0);
+                rdp_encoder_hardware_option(ctx->encoder));
     ctx->gfx_have_frame = 1;
     ctx->gfx_serial = snapshot->serial;
     slot = (ctx->gfx_head + ctx->gfx_inflight) % 4;
@@ -1328,8 +1250,8 @@ static BOOL gfx_finish_encode(freerdp_peer *peer, struct rdp_framebuffer *snapsh
         cmd.width = cmd.right = snapshot->width;
         cmd.height = cmd.bottom = snapshot->height;
         cmd.codecId = ctx->gfx_avc444 ? RDPGFX_CODECID_AVC444 : RDPGFX_CODECID_AVC420;
-        cmd.extra = ctx->gfx_avc444 ? (void *)&job->avc444 : (void *)&job->avc;
-        ok = gfx_emit(peer, snapshot, &cmd, job->payload);
+        cmd.extra = ctx->gfx_avc444 ? (void *)&job->output.avc444 : (void *)&job->output.avc;
+        ok = gfx_emit(peer, snapshot, &cmd, job->output.payload);
         ctx->gfx_empty_retries = 0;
     }
     else if (job->result == 0) ++ctx->stats_nochange;
@@ -2088,7 +2010,7 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height, const
         if (options.gaming)
             fprintf(stderr, "winerdp: gaming profile: requested codec '%s', fps %u, bitrate %u, in-flight %u, async %d, adaptive %d\n",
                     gfx, t->fps, t->bitrate, t->gfx_max_inflight, t->async_requested, t->gfx_adaptive);
-        if (t->gfx_requested && rdp_fb_size(width, height) > GFX_MAX_FRAME_BYTES)
+        if (t->gfx_requested && rdp_fb_size(width, height) > RDP_GFX_MAX_FRAME_BYTES)
         {
             fprintf(stderr, "winerdp: RDPGFX unavailable at this resolution or WTS setup failed; using classic bitmaps\n");
             t->gfx_requested = 0;
@@ -2098,6 +2020,8 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height, const
     if (getenv("WINE_RDP_GFX") || rdp_stream_is_gaming(getenv("WINE_RDP_PROFILE")))
         fprintf(stderr, "winerdp: built without optional RDPGFX support; using classic bitmaps\n");
 #endif
+    if (getenv("WINE_RDP_GPU_DIAG") && !strcmp(getenv("WINE_RDP_GPU_DIAG"), "1"))
+        rdp_gpu_device_report(getenv("WINE_RDP_RENDER_NODE"));
     t->stats_enabled = getenv("WINE_RDP_STATS") && !strcmp(getenv("WINE_RDP_STATS"), "1");
     if ((error = pthread_mutex_init(&t->mutex, NULL)))
     {

@@ -1723,3 +1723,60 @@ and CPU fallback. Validate on Intel/AMD VA-API first where available,
 then NVIDIA NVENC; Apple VideoToolbox and Vulkan Video are later
 backend candidates. No mandatory new GPU or codec build dependencies
 are introduced by this initial milestone.
+
+### 18.5 GPU foundation and encoder backend separation
+
+The first foundation changes add gpu_device, gpu_surface, encoder and
+encoder_freerdp modules without introducing new library dependencies.
+The existing FreeRDP AVC420/AVC444 encoder is the only registered
+backend. Its hardware request/software fallback, rate control, full
+refresh recreation, reference-frame handling, region metadata and
+packet size limits remain intact. The existing peer/encoder thread
+handoff remains unchanged; the transport still owns all RDPGFX
+framing and acknowledgements. The backend interface accepts a tagged
+CPU framebuffer or future GPU surface and rejects unsupported input.
+Its current output adapter still contains RDPGFX-specific metadata;
+a native backend must supply compatible metadata before it can be
+selected. No VA-API or NVENC backend is wired in yet.
+
+Opt-in device diagnostics:
+
+    export WINE_RDP_GPU_DIAG=1
+    export WINE_RDP_RENDER_NODE=/dev/dri/renderD128
+    ./wine termsv.exe /host
+
+Use the actual render node. If the node is unset, diagnostics enumerate
+accessible verified DRM render nodes without selecting one. Linux uses
+the character device major/minor and canonical sysfs device path;
+non-Linux hosts report unavailable. This is advisory only, not a
+change to EGL/Vulkan selection or proof of encoder capabilities.
+The diagnostic does not run unless requested.
+
+The local GPU layout contract supports linear XRGB8888, ARGB8888 and
+even-sized NV12, bounded dimensions/object sizes, validated strides,
+offsets, plane/object indices and generation. It duplicates borrowed
+object and optional acquire-fence FDs with close-on-exec, rejects
+undersized objects, and checks acquire readiness without waiting.
+The caller must initialize a surface before acquire, close it on
+retirement, and retain borrowed descriptors during the operation.
+This is a local foundation, not a wire ABI: no new IPC messages are
+accepted, no untrusted DMA-BUF is imported, no GPU producer or
+compositor is wired in, and no release fence is implemented yet.
+FD sizes are verified where supported; objects with unknown size
+are rejected. The eventual importer must verify actual DMA-BUF and
+sync-file types, device compatibility, sender/window ownership,
+modifiers, and release synchronization before accessing an image.
+
+Standalone contract regression test (POSIX, no Wine or FreeRDP):
+
+    cc -std=c11 -D_GNU_SOURCE -DRDP_GPU_STANDALONE -Wall -Wextra -Werror -Idlls/winerdp.drv dlls/winerdp.drv/tests/gpu_contract.c dlls/winerdp.drv/gpu_device.c dlls/winerdp.drv/gpu_surface.c dlls/winerdp.drv/encoder.c -o /tmp/rdp-gpu-contract
+    /tmp/rdp-gpu-contract
+
+Test legacy classic/raw/AVC420/AVC444 and gaming profile with both
+synchronous and asynchronous encoding, wrong credentials, reconnect,
+full refresh, and a build without RDPGFX. Compare encoded colors,
+region metadata and frame counts against the previous implementation.
+Next add a separately negotiated Linux GPU import/export backend and
+a VA-API encoder prototype, with real descriptor/fence validation and
+a CPU fallback. Do not change the existing CPU surface protocol until
+the GPU transport and ownership tests pass.

@@ -15,7 +15,11 @@ SOURCES = \
 	desktop.c \
 	display.c \
 	dllmain.c \
+	encoder.c \
+	encoder_freerdp.c \
 	framebuffer.c \
+	gpu_device.c \
+	gpu_surface.c \
 	rdp_input.c \
 	ipc.c \
 	rdp_transport.c \
