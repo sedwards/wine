@@ -1251,9 +1251,13 @@ void manage_desktop( WCHAR *arg )
     if (name && width && height)
     {
         DEVMODEW devmode = {.dmPelsWidth = width, .dmPelsHeight = height};
+        /* Child processes inherit this desktop handle's granted access.
+         * DESKTOP_ALL_ACCESS alone omits standard rights (including READ_CONTROL). */
         /* magic: desktop "root" means use the root window */
-        if ((using_root = !wcsicmp( name, L"root" ))) desktop = CreateDesktopW( name, NULL, NULL, DF_WINE_ROOT_DESKTOP, DESKTOP_ALL_ACCESS, NULL );
-        else desktop = CreateDesktopW( name, NULL, &devmode, DF_WINE_VIRTUAL_DESKTOP, DESKTOP_ALL_ACCESS, NULL );
+        if ((using_root = !wcsicmp( name, L"root" ))) desktop = CreateDesktopW( name, NULL, NULL, DF_WINE_ROOT_DESKTOP,
+                                                                                 STANDARD_RIGHTS_REQUIRED | DESKTOP_ALL_ACCESS, NULL );
+        else desktop = CreateDesktopW( name, NULL, &devmode, DF_WINE_VIRTUAL_DESKTOP,
+                                       STANDARD_RIGHTS_REQUIRED | DESKTOP_ALL_ACCESS, NULL );
         if (!desktop)
         {
             ERR( "failed to create desktop %s error %ld\n", debugstr_w(name), GetLastError() );
