@@ -46,6 +46,7 @@
 #include <freerdp/listener.h>
 #include <freerdp/version.h>
 #include <freerdp/peer.h>
+#include <freerdp/pointer.h>
 #ifdef HAVE_FREERDP_GFX
 #include <freerdp/channels/channels.h>
 #include <freerdp/channels/wtsvc.h>
@@ -136,6 +137,7 @@ struct peer_context
     rdpContext context;
     struct rdp_framebuffer *snapshot, *sent;
     int active, suppress, refresh, refreshing, write_blocked, pending, have_snapshot;
+    int pointer_pending;
     unsigned int next_tile;
     unsigned int refresh_tiles;
     uint64_t stats_since, stats_tiles, stats_bytes, stats_blocked;
@@ -528,12 +530,30 @@ static BOOL activate(freerdp_peer *peer)
     struct peer_context *ctx = (struct peer_context *)peer->context;
 
     if (!post_connect(peer)) return FALSE;
-    ctx->active = ctx->refresh = 1;
+    ctx->active = ctx->refresh = ctx->pointer_pending = 1;
     fprintf(stderr, "winerdp: authenticated peer activated (%ux%u)\n", t->width, t->height);
     pthread_mutex_lock(&t->mutex);
     t->active = 1;
     pthread_mutex_unlock(&t->mutex);
     return TRUE;
+}
+
+/* Keep the client-side cursor independent of the video/bitmap stream.
+ * Called only by the peer worker after activation, not the Wine input or
+ * compositor thread. Custom Windows cursor shapes are not supported yet. */
+static void send_default_pointer(freerdp_peer *peer)
+{
+    struct peer_context *ctx = (struct peer_context *)peer->context;
+    rdpUpdate *update = peer->context->update;
+    POINTER_SYSTEM_UPDATE pointer = {0};
+
+    if (!ctx->pointer_pending || ctx->suppress) return;
+    ctx->pointer_pending = 0;
+    pointer.type = SYSPTR_DEFAULT;
+    if (!update || !update->pointer || !update->pointer->PointerSystem ||
+        !update->pointer->PointerSystem(peer->context, &pointer))
+        fprintf(stderr, "winerdp: default system pointer update unavailable or failed\n");
+    else fprintf(stderr, "winerdp: default system pointer sent\n");
 }
 
 static BOOL refresh_rect(rdpContext *context, BYTE count, const RECTANGLE_16 *areas)
@@ -548,7 +568,7 @@ static BOOL suppress_output(rdpContext *context, BYTE allow, const RECTANGLE_16 
     struct peer_context *ctx = (struct peer_context *)context;
     ctx->suppress = !allow;
     fprintf(stderr, "winerdp: client output %s\n", allow ? "resumed" : "suppressed");
-    if (allow) ctx->refresh = 1;
+    if (allow) ctx->refresh = ctx->pointer_pending = 1;
     return TRUE;
 }
 
@@ -1778,6 +1798,7 @@ static void serve_peer(struct rdp_transport *t, int fd)
 #else
         if (!send_tiles(peer, &snapshot, &sent)) break;
 #endif
+        send_default_pointer(peer);
 #ifdef HAVE_FREERDP_AUDIO
         audio_tick(peer);
 #endif

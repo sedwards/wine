@@ -1273,3 +1273,15 @@ regression matrix, restarting the desktop between graphics modes:
 These are manual integration tests, not a substitute for build/runtime
 validation on the target machine. The normal win32u caption tracking and
 wineserver wait implementation remain unchanged.
+
+### Client-side default cursor
+
+After peer activation or output resumption the FreeRDP network worker
+sends a SYSPTR_DEFAULT system pointer update, independent of the bitmap
+or AVC/RDPGFX stream. This avoids relying on the client's initial cursor
+visibility. The pointer is not baked into the compositor framebuffer.
+Check for "winerdp: default system pointer sent" and verify that the
+client arrow remains visible across connect, reconnect, output
+suppression/resumption and modal mouse tracking, with classic bitmaps,
+raw RDPGFX and AVC420. Windows-specific cursor shapes, hiding and pointer
+position updates remain future work. No input-thread changes are needed.
