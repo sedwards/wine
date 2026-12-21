@@ -1780,3 +1780,122 @@ Next add a separately negotiated Linux GPU import/export backend and
 a VA-API encoder prototype, with real descriptor/fence validation and
 a CPU fallback. Do not change the existing CPU surface protocol until
 the GPU transport and ownership tests pass.
+
+### 18.6 Intel Linux first hardware target
+
+Start with one Intel render node and the Linux Mesa EGL/OpenGL and ANV
+Vulkan drivers, plus the Intel VA-API media driver. Rendering and video
+encoding must be verified independently. The iHD driver is preferred
+on supported newer Intel graphics; older GPUs may require i965.
+Support depends on exact GPU generation, kernel driver (i915 or xe),
+firmware and distro media-driver build. A VAProfileH264 decode-only
+entry point (VLD) is insufficient; require EncSlice or EncSliceLP.
+Do not force a driver globally or select a second GPU silently.
+
+On Ubuntu/Debian, install the tools and optional native prototype
+development libraries (package availability varies with release):
+
+    sudo apt install mesa-utils mesa-vulkan-drivers vulkan-tools vainfo ffmpeg intel-gpu-tools pciutils
+    sudo apt install build-essential pkg-config libva-dev libdrm-dev libavcodec-dev libavutil-dev
+
+Install the appropriate Intel VA driver (intel-media-va-driver, or
+intel-media-va-driver-non-free where available and required for encode;
+i965-va-driver for compatible older GPUs). Check vainfo rather than
+assuming a package or GPU supports encode. Some packages are in
+multiverse/non-free repositories. Do not install competing iHD
+variants simultaneously. Use LIBVA_DRIVER_NAME=iHD or i965 only as a
+per-command diagnostic override. The Wine RDP-only configure flags
+remain unchanged. Do not add libva/FFmpeg as mandatory Wine dependencies.
+
+    ls -l /dev/dri/renderD*
+    id
+    vainfo --display drm --device /dev/dri/renderD128
+    vulkaninfo --summary
+    python3 programs/termsv/probe-gpu.py
+
+Select the actual node. The dedicated unprivileged Wine user must
+have read/write access to it (usually render group or a device ACL).
+If group membership is changed, restart the login or service session.
+Do not run Wine as root or chmod render nodes globally. GPU utilization
+can be observed with intel_gpu_top (may require additional permission).
+
+Independent end-to-end H.264 hardware smoke test:
+
+    sh programs/termsv/probe-intel-vaapi.sh /dev/dri/renderD128 /tmp/intel-vaapi-test
+
+The script creates a NEW private directory, saves VA and Vulkan
+diagnostics, explicitly invokes h264_vaapi (no software fallback),
+checks dimensions/decoded frame count and independently decodes the
+result. The input is synthetic CPU-generated video uploaded as NV12,
+not captured game output. The output is not an RDP stream.
+
+Native optional backend prototype:
+
+    sh programs/termsv/build-vaapi-probe.sh /tmp/rdp-vaapi-probe
+    /tmp/rdp-vaapi-probe /dev/dri/renderD128 /tmp/rdp-intel-720p.h264 1280 720 300 --dmabuf
+    ffprobe -v error -count_frames -show_streams /tmp/rdp-intel-720p.h264
+    ffmpeg -v error -xerror -i /tmp/rdp-intel-720p.h264 -f null -
+
+Use a new output filename on every run. Repeat at 1920x1080.
+The source modules encoder_vaapi and gpu_dmabuf are optional standalone
+prototypes compiled against the system libraries, not Wine's bundled
+FFmpeg or custom FreeRDP build. The encoder creates an explicit VAAPI
+device, NV12 hardware frames, and h264_vaapi with no B-frames and a
+one-second GOP; requests a small async depth when supported, drains
+delayed packets, and reports real packet/frame counts and timing.
+There is no software fallback inside this diagnostic: failure must
+remain visible. It is intentionally not registered with the RDP
+encoder interface until stream conformance and latency are tested.
+
+The DMA-BUF test uploads a known NV12 pattern, synchronizes the source,
+exports a native DRM PRIME 2 descriptor and imports it into a second
+VA surface on the same display. Logs include object sizes, pitches,
+offsets and actual DRM modifiers, including Intel tiled layouts.
+It performs a diagnostic readback and compares visible Y and UV bytes.
+Driver-created descriptors are trusted local objects, not external IPC
+input. The source stays alive until import destruction; exported FDs
+are closed even on failure. This does not add general tiled modifier
+support to the existing linear GPU layout validator. Exit status 3
+means encoding succeeded but the optional DMA-BUF test failed.
+By default the encode benchmark uses CPU-uploaded VA frames. To exercise
+the imported image as the actual encoder input, use a separate test:
+
+    /tmp/rdp-vaapi-probe /dev/dri/renderD128 /tmp/rdp-intel-import.h264 1280 720 60 --dmabuf-encode
+    ffmpeg -v error -xerror -i /tmp/rdp-intel-import.h264 -f null -
+
+This mode uploads a synthetic NV12 frame, synchronizes, exports it and
+re-imports the DMA-BUF, then submits the imported VA surface to the
+encoder without another CPU pixel transfer. An AVBufferRef owns the
+import and holds the source frame/device alive until the encoder
+releases its reference. Failures in this explicitly selected mode
+are fatal rather than silently substituting another input. Export and
+import occur per frame for validation, not as the final low-latency
+pool design. Actual game-producer-to-encoder GPU sharing and explicit
+cross-process release fences remain future work.
+
+For the existing Wine streaming path, after verifying the above:
+
+    export WINE_RDP_PROFILE=gaming WINE_RDP_GPU=1 WINE_RDP_GPU_DIAG=1
+    export WINE_RDP_RENDER_NODE=/dev/dri/renderD128 WINE_RDP_STATS=1
+    ./wine termsv.exe /host
+
+This still selects the existing FreeRDP encoder. The hardware option
+is not proof of GPU encoding; check the Intel video engine and compare
+against WINE_RDP_GFX=avc420. Run WGL, D3D9, D3D11 BGRA then optional
+RGBA Vulkan capture, and isolated DXVK. Use the same GPU, prefix,
+client resolution and bitrate for comparisons. Do not enable native
+VAAPI in live RDP until we can supply compliant AVC420 metadata,
+validate parameter sets and keyframes, preserve reference-frame
+ordering, and handle resize/reconnect and fallback.
+
+Next Intel milestone: validate this local imported-image encoding
+path on physical hardware, then expose a reusable cross-process GPU
+NV12 import path with verified device identity, descriptor validation
+and release synchronization. Feed game-produced GPU images into the VA
+encoder (no CPU upload) and adapt compressed output to RDPGFX. Add VAAPI VPP or Vulkan GPU color conversion and a
+GPU compositor after that. Do not broaden this first milestone to
+NVENC, VideoToolbox or Vulkan Video. The native prototype and physical
+hardware runtime still require build/validation on an Intel host.
+
+Reference APIs: libva va_drmcommon.h (DRM PRIME 2), Intel media-driver
+documentation, and FFmpeg libavutil hardware frames / h264_vaapi.
