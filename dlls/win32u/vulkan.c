@@ -155,7 +155,7 @@ struct swapchain
     struct vulkan_swapchain obj;
     struct surface *surface;
     VkExtent2D extents;
-    BOOL readback;
+    BOOL readback, readback_rgba;
     VkExtent2D readback_extent;
     pthread_mutex_t capture_mutex;
     VkBuffer capture_buffer;
@@ -1971,12 +1971,21 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
 
     if (!(swapchain = calloc( 1, sizeof(*swapchain) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-    /* Only enable capture for ordinary single-layer BGRA swapchains
-     * whose host WSI explicitly supports transfer-source usage. */
+    /* Preserve the existing BGRA path. Allow RGBA8 only when explicitly
+     * requested, and only on a client surface that opted into readback.
+     * Both paths require ordinary single-layer transfer-source WSI. */
+    if (surface->client && surface->client->readback)
+    {
+        const char *rgba = getenv( "WINE_RDP_VK_RGBA" );
+
+        swapchain->readback_rgba = rgba && !strcmp( rgba, "1" ) &&
+            (create_info_host.imageFormat == VK_FORMAT_R8G8B8A8_UNORM ||
+             create_info_host.imageFormat == VK_FORMAT_R8G8B8A8_SRGB);
+    }
     if (surface->client && surface->client->readback &&
         !create_info_host.flags && create_info_host.imageArrayLayers == 1 &&
         (create_info_host.imageFormat == VK_FORMAT_B8G8R8A8_UNORM ||
-         create_info_host.imageFormat == VK_FORMAT_B8G8R8A8_SRGB) &&
+         create_info_host.imageFormat == VK_FORMAT_B8G8R8A8_SRGB || swapchain->readback_rgba) &&
         (capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
     {
         create_info_host.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
@@ -1985,7 +1994,20 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
         swapchain->capture_async = getenv( "WINE_RDP_ASYNC_VK" ) && !strcmp( getenv( "WINE_RDP_ASYNC_VK" ), "1" );
     }
 
-    if ((res = device->p_vkCreateSwapchainKHR( device->host.device, &create_info_host, NULL, &host_swapchain )))
+    res = device->p_vkCreateSwapchainKHR( device->host.device, &create_info_host, NULL, &host_swapchain );
+    /* Retry optional RGBA capture only for a fresh swapchain: an old
+     * swapchain can be retired even when replacement creation fails. */
+    if (res && swapchain->readback_rgba && swapchain->readback && !create_info_host.oldSwapchain &&
+        !(create_info->imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
+        (res == VK_ERROR_FORMAT_NOT_SUPPORTED || res == VK_ERROR_INITIALIZATION_FAILED))
+    {
+        WARN( "RGBA capture swapchain creation failed %d; retrying original image usage\n", res );
+        pthread_mutex_destroy( &swapchain->capture_mutex );
+        swapchain->readback = FALSE;
+        create_info_host.imageUsage = create_info->imageUsage;
+        res = device->p_vkCreateSwapchainKHR( device->host.device, &create_info_host, NULL, &host_swapchain );
+    }
+    if (res)
     {
         if (swapchain->readback) pthread_mutex_destroy( &swapchain->capture_mutex );
         free( swapchain );
@@ -2188,8 +2210,8 @@ static VkResult capture_swapchain_frame( struct vulkan_queue *queue, struct swap
             pthread_mutex_unlock( &swapchain->capture_mutex );
             return res;
         }
-        client_surface_readback( swapchain->surface->client, swapchain->capture_bits,
-                                 extent.width, extent.height, FALSE );
+        client_surface_readback_format( swapchain->surface->client, swapchain->capture_bits,
+                                        extent.width, extent.height, FALSE, swapchain->readback_rgba );
         swapchain->capture_pending = FALSE;
     }
     if (swapchain->capture_pool)
@@ -2297,7 +2319,8 @@ record:
     res = device->p_vkWaitForFences( host, 1, &fence, VK_TRUE, UINT64_MAX );
     if (!res)
     {
-        client_surface_readback( swapchain->surface->client, bits, extent.width, extent.height, FALSE );
+        client_surface_readback_format( swapchain->surface->client, bits, extent.width, extent.height,
+                                        FALSE, swapchain->readback_rgba );
         swapchain->capture_buffer = buffer;
         swapchain->capture_memory = memory;
         swapchain->capture_pool = pool;

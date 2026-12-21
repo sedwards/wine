@@ -1525,3 +1525,201 @@ resolution and depth remain unchanged, fullscreen content is scaled,
 mouse coordinates remain correct, and restoring the original mode leaves
 the desktop usable. Run ddraw1, ddraw2, ddraw4, ddraw7 and user32:sysparams
 before repeating the full winetest run.
+
+## 18. GPU-accelerated remote gaming roadmap
+
+Goal: run Windows 3D games in a headless Wine session, render on the
+physical GPU, compose and encode on GPU where possible, and deliver
+standard RDPGFX frames without introducing X11, Wayland, Xvfb or a host
+desktop. Rendering, composition, video encoding and network transport
+are independent capabilities. Keep WineD3D, DXVK and VKD3D independent
+of the RDP protocol; the graphics presentation boundary should supply
+images, not Direct3D commands, to the session compositor.
+
+    D3D8/9/10/11 -> WineD3D (GL/Vulkan) or DXVK (Vulkan)
+    D3D12        -> VKD3D / vkd3d-proton (Vulkan)
+                        |
+                 GPU render target
+                        |
+                 headless presentation
+                        |
+           GPU surface export / acquire fence
+                        |
+         GPU desktop compositor <- CPU GDI uploads
+                        |
+                 RGB to NV12 conversion
+                        |
+            VA-API / NVENC / other encoder
+                        |
+                RDPGFX AVC420 bitstream
+                        |
+                       client
+
+The existing CPU BGRA compositor and bitmap path remain the baseline
+and fallback. Neither the gaming profile nor the current hardware
+encoder option eliminates GPU readback. GPU-native paths must be
+explicitly enabled and negotiated; do not silently disable rendering
+or discard the last valid CPU surface on failed import. Do not change
+the default graphics-driver selection, the non-RDP backends, Wine's
+public Direct3D API, existing surface IPC or authentication semantics.
+
+### 18.1 Initial implementation: opt-in stream policy and D3D11 probe
+
+Set WINE_RDP_PROFILE=gaming before starting termsv.exe /host (or the
+existing explicit RDP desktop). The profile supplies defaults only for
+unset variables:
+
+    WINE_RDP_GFX=hw
+    WINE_RDP_BITRATE=20000000
+    WINE_RDP_GFX_INFLIGHT=2
+    WINE_RDP_GFX_ASYNC=1
+    WINE_RDP_GFX_CONTENT=video
+    WINE_RDP_GFX_ADAPTIVE=1
+
+The existing 60 FPS default, WINE_RDP_FPS and WINE_RDP_GFX_FPS
+overrides, dimension limits and codec negotiation remain unchanged.
+All explicitly set variables, including empty values and "0", override
+the profile and retain existing parser behavior. WINE_RDP_PROFILE
+unset, desktop or any other value preserves the previous configuration.
+The profile does not set WINE_RDP_GPU, WINE_RDP_RENDER_NODE,
+WINE_RDP_ASYNC_GL or WINE_RDP_ASYNC_VK; choose these explicitly when
+testing. It does not cause a network listener to start without the
+existing credentials. Builds without RDPGFX retain classic bitmaps;
+existing codec negotiation and software/raw fallback remain in place.
+The startup log describes requested settings, not verified hardware use.
+
+    export WINE_RDP_PROFILE=gaming WINE_RDP_GPU=1
+    export WINE_RDP_STATS=1
+    ./wine termsv.exe /host
+
+For testing a specific renderer, build probe-d3d11.c using the
+matching 64-bit Windows cross compiler:
+
+    x86_64-w64-mingw32-gcc -Wall -O2 programs/termsv/probe-d3d11.c -o /tmp/rdp-d3d11.exe -ld3d11 -ld3dcompiler -ldxgi -luser32
+
+Launch /tmp/rdp-d3d11.exe within the existing RDP desktop (e.g. using
+its Run dialog and Z:\\tmp\\rdp-d3d11.exe). The probe requests a
+hardware D3D11 device (no explicit WARP fallback), compiles and draws a
+colored triangle over a changing background, presents a 1280x720
+windowed swapchain at a target of 60 calls/s for ten seconds, and reports
+feature level, DXGI adapter identity, software flag and CPU Present
+call durations. Device type/adapter flags alone do not prove physical
+GPU usage; correlate with the actual host renderer and GPU metrics.
+A visible triangle and changing background must be confirmed on the
+client. CPU Present timings are not GPU timings or end-to-end latency.
+Run the existing WGL and D3D9 probes first, then D3D11 on native
+WineD3D and separately in an isolated DXVK test prefix; do not replace
+default Wine DLLs or settings globally. These probes are diagnostic
+applications, not bundled games or runtime dependencies.
+
+Standalone profile regression test (no Wine/FreeRDP headers):
+
+    cc -std=c11 -Wall -Wextra -Werror -pedantic -Idlls/winerdp.drv dlls/winerdp.drv/tests/stream_profile.c -o /tmp/rdp-profile-test
+    /tmp/rdp-profile-test
+
+### 18.2 Experimental RGBA8 Vulkan presentation
+
+The existing Vulkan capture supports BGRA8 UNORM/SRGB. For applications
+that use R8G8B8A8 (including possible DXVK swapchain choices), the opt-in
+WINE_RDP_VK_RGBA=1 allows ordinary single-layer RGBA8 UNORM/SRGB images
+on readback-enabled client surfaces, with the same transfer-source,
+queue-family, dimension and synchronization restrictions. Synchronous
+and asynchronous capture both pass the format to GDI. Explicit
+BI_BITFIELDS masks describe R,G,B,A byte order without a separate
+CPU swizzle buffer. This is still a CPU-readback compatibility path,
+not GPU-native composition or HDR/color-space conversion. The old BGRA
+and OpenGL readback callers retain BI_RGB, and normal presentation is
+unchanged. If the host rejects added transfer-source usage with
+FORMAT_NOT_SUPPORTED or INITIALIZATION_FAILED on initial creation,
+retry with the original usage and disable capture for that swapchain.
+Do not retry with an oldSwapchain: Vulkan may retire it even when
+replacement creation fails.
+
+The D3D11 probe now defaults to BGRA and accepts "rgba" to request
+the alternate backbuffer. Start the desktop with WINE_RDP_VK_RGBA=1
+for RGBA testing. DXGI backbuffer format does not guarantee the
+actual host Vulkan swapchain format; inspect the Vulkan trace.
+Test red and blue channel order, synchronous and asynchronous
+capture, and the unchanged default BGRA path. A GPU and matching
+Wine/FreeRDP build are required for runtime validation.
+
+### 18.3 Milestones and compatibility gates
+
+1. Validate EGL device selection, WineD3D GL and D3D9/OpenGL
+   presentation on a physical GPU; test ordinary USER32/GDI and
+   non-RDP drivers unchanged. Record GPU/driver identity and fallback.
+2. Validate D3D11 shader and DXGI swapchain presentation, with the
+   existing CPU readback first. Test native WineD3D and isolated DXVK.
+   Record host Vulkan WSI/extensions and run Vulkan validation.
+3. Complete headless Vulkan presentation for supported host WSI and
+   investigate a Wine-managed swapchain where host headless surface
+   support is missing. Cover acquire/present, semaphores and fences,
+   out-of-date/suboptimal results, resize, fullscreen, multiple
+   swapchains and device loss. Preserve normal host WSI behavior.
+4. Introduce an encoder abstraction using existing FreeRDP H.264 as
+   the baseline; prove a separately selected VA-API or NVENC path
+   accepts GPU-resident frames and generates protocol-compatible
+   AVC420 access units, parameter sets and RDPGFX region metadata.
+   Keep raw/classic and software codecs. Test client negotiation,
+   keyframes, rate changes, reconnect and resize before making this
+   available in the gaming profile.
+5. Define a versioned GPU surface IPC separate from the CPU protocol.
+   Include desktop/session and surface identity, generation, dimensions,
+   DRM format, per-plane offsets/strides/modifiers, descriptor indices
+   and explicit acquire/release synchronization. Pass FDs via SCM_RIGHTS,
+   never numeric FD values in a cross-process payload. Validate sender
+   and window ownership, dimensions, plane count, modifiers, descriptor
+   count, resource limits and supported imports. Bound all queues;
+   close rejected descriptors and handle crashes/device loss.
+6. Implement an optional GPU compositor and GPU conversion to NV12.
+   Preserve Wine z-order, clipping, alpha, child windows, cursor and
+   mixed GDI/accelerated content; upload only necessary CPU surfaces.
+   Use GPU-to-GPU sharing and synchronization where supported. Match
+   EGL/Vulkan/encoder devices by DRM render node, PCI identity or UUID.
+   Start on one Linux GPU; retain CPU fallback on unsupported import.
+7. Connect GPU compositor output to the hardware encoder without
+   full-frame CPU readback. Only compressed bitstream crosses to CPU.
+   Account for any hidden copy/conversion and cross-device transfer.
+   Optimize opaque fullscreen direct presentation only when no overlay,
+   other window, cursor composition or transform invalidates it.
+8. Improve gaming scheduling and input: bounded latest-frame queue,
+   drop stale intermediate frames, separately instrument rendering,
+   capture, composition, encode, socket, client decode/display and
+   input latency. Add raw/relative mouse, confinement and focus
+   recovery, then XInput/DirectInput controller forwarding via an
+   explicitly negotiated channel and compatible client.
+9. Validate D3D12/vkd3d-proton after the Vulkan path works. Add
+   GPU-enabled OCI deployment with only needed render devices and
+   runtime libraries, no privileged container, persistent prefix and
+   private credentials. Defer multi-user GPU scheduling until
+   per-session isolation and service-owned transport are established.
+
+Do not forward arbitrary H.264 packets: standard RDPGFX requires
+negotiated codec, surface/frame operations and corresponding metadata.
+Prefer AVC420 for high motion and AVC444 for desktop text when supported.
+Potential future transport adapters (e.g. a Moonlight-compatible server
+or WebRTC) are distinct protocols, not features of standard RDP clients.
+Keep the renderer/compositor interface transport-neutral where practical.
+
+### 18.4 Performance and validation targets
+
+First target 1080p60 on one supported physical GPU, 10-25 Mbit/s
+adaptive encoding, capture/composition under 5 ms, hardware encoding
+under 8 ms and host input dispatch under 5 ms. These are goals, not
+measured results. Later target 1440p/4K and up to 120 FPS, subject to
+client capability, bandwidth and GPU resources. A single 1080p BGRA
+readback at 60 FPS is approximately 498 MB/s (decimal); avoiding repeated
+copies and synchronization is important. Retain software encoding and
+CPU readback as explicit comparison baselines.
+
+Use the same isolated prefix, client, scene, resolution and codec for
+comparisons; record host GPU/CPU utilization and codec actually used,
+presented/captured/encoded/sent frames, dropped or coalesced frames,
+frame-ack timing and independent client display/input-to-photon timing.
+Do not equate frame acknowledgements with display presentation. Test
+classic bitmap, raw RDPGFX, AVC420 software and requested hardware,
+AVC444, resize/reconnect, bad credentials, shell shutdown, device loss
+and CPU fallback. Validate on Intel/AMD VA-API first where available,
+then NVIDIA NVENC; Apple VideoToolbox and Vulkan Video are later
+backend candidates. No mandatory new GPU or codec build dependencies
+are introduced by this initial milestone.

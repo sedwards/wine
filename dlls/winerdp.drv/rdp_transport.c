@@ -78,6 +78,7 @@
 #include "ipc.h"
 #include "bitmap.h"
 #include "audio_ipc.h"
+#include "stream_profile.h"
 
 #define INPUT_LIMIT 512
 #define TILE_LIMIT 128
@@ -2050,16 +2051,20 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height, const
     t->port = value;
 #ifdef HAVE_FREERDP_GFX
     {
-        const char *gfx = getenv("WINE_RDP_GFX");
+        struct rdp_stream_options options;
+        const char *gfx, *bitrate, *inflight, *async, *content, *adaptive;
         const char *fps = getenv("WINE_RDP_FPS");
-        const char *bitrate = getenv("WINE_RDP_BITRATE");
-        const char *inflight = getenv("WINE_RDP_GFX_INFLIGHT");
         const char *gfx_fps = getenv("WINE_RDP_GFX_FPS");
         const char *rate = getenv("WINE_RDP_GFX_MAX_MBPS");
-        const char *async = getenv("WINE_RDP_GFX_ASYNC");
-        const char *content = getenv("WINE_RDP_GFX_CONTENT");
-        const char *adaptive = getenv("WINE_RDP_GFX_ADAPTIVE");
         unsigned long parsed;
+
+        rdp_stream_options_init(&options);
+        gfx = options.gfx;
+        bitrate = options.bitrate;
+        inflight = options.inflight;
+        async = options.async;
+        content = options.content;
+        adaptive = options.adaptive;
 
         t->gfx_requested = gfx && (!strcmp(gfx, "raw") || !strcmp(gfx, "avc420") || !strcmp(gfx, "hw") ||
                                    !strcmp(gfx, "avc444"));
@@ -2080,6 +2085,9 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height, const
             t->gfx_rate_limit = (uint64_t)parsed * 1000000;
         if (bitrate && (parsed = strtoul(bitrate, &end, 10)) >= 1000000 && parsed <= 100000000 && !*end)
             t->bitrate = parsed;
+        if (options.gaming)
+            fprintf(stderr, "winerdp: gaming profile: requested codec '%s', fps %u, bitrate %u, in-flight %u, async %d, adaptive %d\n",
+                    gfx, t->fps, t->bitrate, t->gfx_max_inflight, t->async_requested, t->gfx_adaptive);
         if (t->gfx_requested && rdp_fb_size(width, height) > GFX_MAX_FRAME_BYTES)
         {
             fprintf(stderr, "winerdp: RDPGFX unavailable at this resolution or WTS setup failed; using classic bitmaps\n");
@@ -2087,7 +2095,8 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height, const
         }
     }
 #else
-    if (getenv("WINE_RDP_GFX")) fprintf(stderr, "winerdp: built without optional RDPGFX support\n");
+    if (getenv("WINE_RDP_GFX") || rdp_stream_is_gaming(getenv("WINE_RDP_PROFILE")))
+        fprintf(stderr, "winerdp: built without optional RDPGFX support; using classic bitmaps\n");
 #endif
     t->stats_enabled = getenv("WINE_RDP_STATS") && !strcmp(getenv("WINE_RDP_STATS"), "1");
     if ((error = pthread_mutex_init(&t->mutex, NULL)))

@@ -443,10 +443,14 @@ void client_surface_release( struct client_surface *surface )
 /* Experimental headless presentation fallback. Use the ordinary GDI
  * client DC so clipping and non-client chrome remain owned by Wine.
  * No user-driver or surface lock is held during drawing. */
-BOOL client_surface_readback( struct client_surface *surface, const void *bits,
-                              UINT width, UINT height, BOOL bottom_up )
+BOOL client_surface_readback_format( struct client_surface *surface, const void *bits,
+                                     UINT width, UINT height, BOOL bottom_up, BOOL rgba )
 {
-    BITMAPINFO info = {0};
+    struct
+    {
+        BITMAPINFOHEADER header;
+        DWORD masks[3];
+    } info = {0};
     HWND hwnd = get_client_surface_window( surface );
     RECT rect;
     HDC hdc;
@@ -456,16 +460,26 @@ BOOL client_surface_readback( struct client_surface *surface, const void *bits,
         height > 64u * 1024 * 1024 / 4 / width) return FALSE;
     if (!get_client_rect( hwnd, &rect, get_thread_dpi() ) || IsRectEmpty( &rect )) return FALSE;
     if (!(hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE ))) return FALSE;
-    info.bmiHeader.biSize = sizeof(info.bmiHeader);
-    info.bmiHeader.biWidth = width;
-    info.bmiHeader.biHeight = bottom_up ? (LONG)height : -(LONG)height;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    info.bmiHeader.biSizeImage = width * height * 4;
+    info.header.biSize = sizeof(info.header);
+    info.header.biWidth = width;
+    info.header.biHeight = bottom_up ? (LONG)height : -(LONG)height;
+    info.header.biPlanes = 1;
+    info.header.biBitCount = 32;
+    info.header.biCompression = BI_RGB;
+    if (rgba)
+    {
+        /* R8G8B8A8 bytes are R,G,B,A rather than the BI_RGB B,G,R,X.
+         * Let GDI convert the explicit bitfields during the existing
+         * blit instead of allocating another full-frame swizzle buffer. */
+        info.header.biCompression = BI_BITFIELDS;
+        info.masks[0] = 0x000000ff;
+        info.masks[1] = 0x0000ff00;
+        info.masks[2] = 0x00ff0000;
+    }
+    info.header.biSizeImage = width * height * 4;
     ret = NtGdiStretchDIBitsInternal( hdc, 0, 0, rect.right - rect.left, rect.bottom - rect.top,
-                                    0, 0, width, height, bits, &info, DIB_RGB_COLORS, SRCCOPY,
-                                    sizeof(info.bmiHeader), info.bmiHeader.biSizeImage, NULL );
+                                    0, 0, width, height, bits, (const BITMAPINFO *)&info, DIB_RGB_COLORS, SRCCOPY,
+                                    rgba ? sizeof(info) : sizeof(info.header), info.header.biSizeImage, NULL );
     NtUserReleaseDC( hwnd, hdc );
     if (ret && ret != GDI_ERROR)
     {
@@ -488,6 +502,12 @@ BOOL client_surface_readback( struct client_surface *surface, const void *bits,
         else flush_window_surfaces( TRUE );
     }
     return ret && ret != GDI_ERROR;
+}
+
+BOOL client_surface_readback( struct client_surface *surface, const void *bits,
+                              UINT width, UINT height, BOOL bottom_up )
+{
+    return client_surface_readback_format( surface, bits, width, height, bottom_up, FALSE );
 }
 
 void client_surface_present( struct client_surface *surface )
