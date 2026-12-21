@@ -3,6 +3,7 @@ MODULE = winerdp.drv
 UNIXLIB = winerdp.so
 UNIX_CFLAGS = $(FREERDP_CFLAGS)
 UNIX_LIBS = -lwin32u $(FREERDP_LIBS) $(PTHREAD_LIBS)
+IMPORTS = user32
 
 VER_FILEDESCRIPTION_STR = "Wine experimental RDP driver"
 

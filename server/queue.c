@@ -3234,8 +3234,9 @@ DECL_HANDLER(send_hardware_message)
     if (req->flags & SEND_HWMSG_DESKTOP)
     {
         struct thread *owner;
-        /* Only the desktop window's owning thread may select this route.
-         * Do not let an arbitrary application redirect native input. */
+        /* Only the desktop window's owning process, on this same desktop,
+         * may select this route. A dedicated native input thread need not
+         * own the window; the exact top-window check below still applies. */
         if (origin != IMO_HARDWARE || !win ||
             (req->input.type != INPUT_MOUSE && req->input.type != INPUT_KEYBOARD) ||
             !(owner = get_window_thread( win )))
@@ -3243,7 +3244,7 @@ DECL_HANDLER(send_hardware_message)
             set_error( STATUS_ACCESS_DENIED );
             return;
         }
-        if (owner != current)
+        if (owner->process != current->process)
         {
             release_object( owner );
             set_error( STATUS_ACCESS_DENIED );

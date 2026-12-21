@@ -34,12 +34,14 @@ void rdp_compose_process_frame(struct rdp_framebuffer *target);
 NTSTATUS rdp_desktop_start(void *args);
 NTSTATUS rdp_desktop_prepare(void *args);
 NTSTATUS rdp_desktop_tick(void *args);
+NTSTATUS rdp_desktop_compose(void *args);
+NTSTATUS rdp_desktop_input(void *args);
+NTSTATUS rdp_desktop_input_release(void *args);
 NTSTATUS rdp_desktop_stop(void *args);
 NTSTATUS rdp_desktop_background(void *args);
 NTSTATUS rdp_desktop_control(void *args);
 void rdp_dispatch_input(const struct rdp_input_event *event, UINT width, UINT height);
 void rdp_release_input(void);
 BOOL rdp_get_session_path(char path[RDP_IPC_PATH_MAX]);
-const struct rdp_framebuffer *rdp_desktop_get_frame(void);
 
 #endif

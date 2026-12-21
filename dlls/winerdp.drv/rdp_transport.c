@@ -85,6 +85,7 @@
 struct rdp_transport
 {
     pthread_mutex_t mutex;
+    pthread_cond_t input_ready;
     pthread_t worker;
     HANDLE frame_event;
     int have_latest;
@@ -322,6 +323,7 @@ static BOOL queue_input(rdpInput *input, uint16_t kind, uint16_t flags, uint16_t
         t->events[(t->head + t->count) % INPUT_LIMIT] = event;
         ++t->count;
     }
+    pthread_cond_signal(&t->input_ready);
     pthread_mutex_unlock(&t->mutex);
     return ret;
 }
@@ -1793,6 +1795,7 @@ done:
     t->handshake_start = 0;
     t->head = t->count = 0;
     t->reset = 1;
+    pthread_cond_signal(&t->input_ready);
     pthread_mutex_unlock(&t->mutex);
     shutdown(interrupt_fd, SHUT_RDWR);
     if (peer)
@@ -1865,6 +1868,7 @@ static void free_transport(struct rdp_transport *t)
     free(t->key);
     free(t->sam);
     free(t->user);
+    pthread_cond_destroy(&t->input_ready);
     pthread_mutex_destroy(&t->mutex);
     free(t);
 }
@@ -2015,6 +2019,13 @@ struct rdp_transport *rdp_transport_start(uint32_t width, uint32_t height)
         free(t);
         return NULL;
     }
+    if ((error = pthread_cond_init(&t->input_ready, NULL)))
+    {
+        fprintf(stderr, "winerdp: input condition initialization failed: %s\n", strerror(error));
+        pthread_mutex_destroy(&t->mutex);
+        free(t);
+        return NULL;
+    }
     if (!(t->cert = strdup(cert)) || !(t->key = strdup(key)) ||
         !(t->sam = strdup(sam)) || !(t->user = strdup(user)))
     {
@@ -2105,6 +2116,7 @@ void rdp_transport_stop(struct rdp_transport *t)
     if (!t) return;
     pthread_mutex_lock(&t->mutex);
     t->stopping = 1;
+    pthread_cond_signal(&t->input_ready);
     SetEvent(t->frame_event);
     if (t->interrupt_fd != -1) shutdown(t->interrupt_fd, SHUT_RDWR);
     pthread_mutex_unlock(&t->mutex);
@@ -2188,17 +2200,35 @@ void rdp_transport_finish_resize(struct rdp_transport *t, struct rdp_framebuffer
         t->have_latest = 1;
         t->head = t->count = 0;
         t->reset = 1;
+        pthread_cond_signal(&t->input_ready);
         SetEvent(t->frame_event);
     }
     t->resize_state = latest ? RESIZE_OK : RESIZE_FAILED;
     pthread_mutex_unlock(&t->mutex);
 }
 
-int rdp_transport_next_input(struct rdp_transport *t, struct rdp_input_event *event)
+int rdp_transport_next_input(struct rdp_transport *t, struct rdp_input_event *event,
+                             uint32_t *width, uint32_t *height)
 {
+    struct timespec deadline;
     int ret = 0;
+
     if (!t) return 0;
     pthread_mutex_lock(&t->mutex);
+    /* Bounded wait also lets the PE input worker observe its stop event.
+     * Producers signal under the same mutex, including disconnect/reset. */
+    if (!t->reset && !t->count && !t->stopping && !clock_gettime(CLOCK_REALTIME, &deadline))
+    {
+        deadline.tv_nsec += 20000000;
+        if (deadline.tv_nsec >= 1000000000)
+        {
+            ++deadline.tv_sec;
+            deadline.tv_nsec -= 1000000000;
+        }
+        pthread_cond_timedwait(&t->input_ready, &t->mutex, &deadline);
+    }
+    *width = t->width;
+    *height = t->height;
     if (t->reset)
     {
         memset(event, 0, sizeof(*event));

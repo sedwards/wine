@@ -1264,8 +1264,8 @@ static void update_rdp_background(void)
     DeleteDC( dc );
 }
 
-/* WM_TIMER is a compatibility scheduler, not a guaranteed refresh rate.
- * Windows timers clamp below USER_TIMER_MINIMUM (10 ms). */
+/* Schedule owner-only background and display-mode maintenance. Ordinary
+ * composition and input run on separate Wine threads in winerdp.drv. */
 static UINT rdp_timer_period(void)
 {
     WCHAR value[16];
@@ -1325,8 +1325,8 @@ static void CALLBACK rdp_desktop_timer( HWND hwnd, UINT msg, UINT_PTR id, DWORD 
     rdp_in_tick = FALSE;
 }
 
-/* The normal message loop is not limited by USER_TIMER_MINIMUM. Keep
- * WM_TIMER as a recovery mechanism inside modal/nested message loops. */
+/* Service owner maintenance while the shell is idle. Filtered nested
+ * message loops need not run this timer for input or composition to progress. */
 static void rdp_message_loop( HWND hwnd )
 {
     LARGE_INTEGER now;
@@ -1412,7 +1412,7 @@ static BOOL start_rdp_desktop( HMODULE module, HWND hwnd, UINT width, UINT heigh
     }
     if (!(rdp_timer = SetTimer( hwnd, 0x524450, rdp_timer_period(), rdp_desktop_timer )))
     {
-        ERR( "creating RDP compositor timer failed, error %lu\n", GetLastError() );
+        ERR( "creating RDP owner maintenance timer failed, error %lu\n", GetLastError() );
         goto failed;
     }
     rdp_width = width;

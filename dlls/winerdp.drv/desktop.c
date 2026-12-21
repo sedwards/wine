@@ -18,6 +18,7 @@
 
 #include "config.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,13 +31,17 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(rdpdrv);
 
-/* Only the Explorer desktop thread calls the owner entry points. */
+/* Explorer owns lifecycle and display changes. The PE-created compositor
+ * thread owns ordinary ticks; the input thread is the only input consumer.
+ * Workers are joined before transport or compositor destruction. */
+static pthread_mutex_t compositor_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct rdp_compositor compositor;
 static BOOL running;
 static struct rdp_transport *transport;
 
 static BOOL stats_enabled;
-static uint64_t stats_since, stats_ticks, stats_frames, stats_input, stats_comp_ns, stats_input_ns, stats_input_max;
+static uint64_t stats_since, stats_ticks, stats_frames, stats_comp_ns, owner_tick_ns;
+static uint64_t input_since, stats_input, stats_input_ns, stats_input_max;
 
 static uint64_t monotonic_ns(void)
 {
@@ -52,13 +57,23 @@ static void report_stats(uint64_t now)
     if (!stats_since || now < stats_since) { stats_since = now; return; }
     if (now - stats_since < 1000000000) return;
     seconds = (now - stats_since) / 1e9;
-    fprintf(stderr, "winerdp: stats ticks/s %.1f changed/s %.1f composition_ms %.3f input_events %llu input_queue_ms %.3f max_ms %.3f\n",
+    fprintf(stderr, "winerdp: stats ticks/s %.1f changed/s %.1f composition_ms %.3f owner_tick_age_ms %.3f\n",
             stats_ticks / seconds, stats_frames / seconds,
             stats_ticks ? stats_comp_ns / (1e6 * stats_ticks) : 0.0,
+            now >= owner_tick_ns ? (now - owner_tick_ns) / 1e6 : 0.0);
+    stats_since = now;
+    stats_ticks = stats_frames = stats_comp_ns = 0;
+}
+
+static void report_input_stats(uint64_t now)
+{
+    if (!input_since || now < input_since) { input_since = now; return; }
+    if (now - input_since < 1000000000) return;
+    fprintf(stderr, "winerdp: input stats events %llu queue_ms %.3f max_ms %.3f\n",
             (unsigned long long)stats_input,
             stats_input ? stats_input_ns / (1e6 * stats_input) : 0.0, stats_input_max / 1e6);
-    stats_since = now;
-    stats_ticks = stats_frames = stats_input = stats_comp_ns = stats_input_ns = stats_input_max = 0;
+    input_since = now;
+    stats_input = stats_input_ns = stats_input_max = 0;
 }
 
 NTSTATUS rdp_desktop_prepare(void *args)
@@ -95,7 +110,8 @@ NTSTATUS rdp_desktop_start(void *args)
     strcpy(params->path, compositor.ipc.path);
     running = TRUE;
     stats_enabled = getenv("WINE_RDP_STATS") && !strcmp(getenv("WINE_RDP_STATS"), "1");
-    stats_since = stats_enabled ? monotonic_ns() : 0;
+    owner_tick_ns = monotonic_ns();
+    stats_since = input_since = stats_enabled ? owner_tick_ns : 0;
     stats_ticks = stats_frames = stats_input = stats_comp_ns = stats_input_ns = stats_input_max = 0;
     TRACE("desktop compositor ready %ux%u\n", params->width, params->height);
     return STATUS_SUCCESS;
@@ -103,13 +119,13 @@ NTSTATUS rdp_desktop_start(void *args)
 
 NTSTATUS rdp_desktop_tick(void *args)
 {
-    struct rdp_input_event event;
-    unsigned int i;
     uint32_t width, height;
-    uint64_t start = 0, now, age;
-    int changed;
 
     if (!running) return STATUS_UNSUCCESSFUL;
+    /* Do not block Explorer on a compositor query that might require the
+     * owner to process a sent message. Retry resize on the next owner tick. */
+    if (pthread_mutex_trylock(&compositor_mutex)) return STATUS_SUCCESS;
+    owner_tick_ns = monotonic_ns();
     if (rdp_transport_take_resize(transport, &width, &height))
     {
         struct rdp_framebuffer latest = {0};
@@ -118,7 +134,6 @@ NTSTATUS rdp_desktop_tick(void *args)
         /* Reserve the transport buffer before altering the visible desktop. */
         if (rdp_fb_init(&latest, width, height))
         {
-            rdp_release_input();
             ok = rdp_compositor_resize(&compositor, width, height);
         }
         if (ok)
@@ -132,7 +147,21 @@ NTSTATUS rdp_desktop_tick(void *args)
         rdp_transport_finish_resize(transport, ok ? &latest : NULL);
         rdp_fb_destroy(&latest);
     }
-    for (i = 0; i < 512 && rdp_transport_next_input(transport, &event); ++i)
+    pthread_mutex_unlock(&compositor_mutex);
+    return STATUS_SUCCESS;
+}
+
+/* This function is called by a Wine-created thread on the owner desktop.
+ * Never wait on Explorer's message loop to process input. In particular,
+ * caption tracking waits only for mouse messages, not WM_TIMER. */
+NTSTATUS rdp_desktop_input(void *args)
+{
+    struct rdp_input_event event;
+    uint32_t width, height;
+    uint64_t now, age;
+
+    if (!transport) return STATUS_TIMEOUT;
+    if (rdp_transport_next_input(transport, &event, &width, &height))
     {
         if (stats_enabled && event.queued_ns && (now = monotonic_ns()) >= event.queued_ns)
         {
@@ -141,8 +170,27 @@ NTSTATUS rdp_desktop_tick(void *args)
             if (age > stats_input_max) stats_input_max = age;
             ++stats_input;
         }
-        rdp_dispatch_input(&event, compositor.frame.width, compositor.frame.height);
+        rdp_dispatch_input(&event, width, height);
     }
+    if (stats_enabled) report_input_stats(monotonic_ns());
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS rdp_desktop_input_release(void *args)
+{
+    rdp_release_input();
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS rdp_desktop_compose(void *args)
+{
+    uint64_t start = 0, now;
+    int changed;
+
+    if (!running) return STATUS_UNSUCCESSFUL;
+    /* Owner display transactions can dispatch window messages. Do not
+     * hold up the compositor worker or its shutdown during a resize. */
+    if (pthread_mutex_trylock(&compositor_mutex)) return STATUS_SUCCESS;
     if (stats_enabled) start = monotonic_ns();
     changed = rdp_compositor_tick(&compositor);
     if (stats_enabled)
@@ -155,6 +203,7 @@ NTSTATUS rdp_desktop_tick(void *args)
     }
     /* Retry publication even on unchanged ticks if the worker held the lock. */
     rdp_transport_publish(transport, &compositor.frame);
+    pthread_mutex_unlock(&compositor_mutex);
     return STATUS_SUCCESS;
 }
 
@@ -162,12 +211,17 @@ NTSTATUS rdp_desktop_background(void *args)
 {
     const struct rdp_background_params *params = args;
     struct rdp_framebuffer *fb = &compositor.background;
-    struct rdp_rect full = {0, 0, fb->width, fb->height};
+    struct rdp_rect full;
+    NTSTATUS status = STATUS_INVALID_PARAMETER;
 
-    if (!running || !params->bits || params->width != fb->width || params->height != fb->height)
-        return STATUS_INVALID_PARAMETER;
-    return rdp_fb_update(fb, full, (const void *)(UINT_PTR)params->bits, fb->size, fb->stride,
-                         0, NULL, 0, 0, 0, 0, 255) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+    if (!running || !params->bits) return status;
+    if (pthread_mutex_trylock(&compositor_mutex)) return STATUS_DEVICE_BUSY;
+    full = (struct rdp_rect){0, 0, fb->width, fb->height};
+    if (params->width == fb->width && params->height == fb->height &&
+        rdp_fb_update(fb, full, (const void *)(UINT_PTR)params->bits, fb->size, fb->stride,
+                      0, NULL, 0, 0, 0, 0, 255)) status = STATUS_SUCCESS;
+    pthread_mutex_unlock(&compositor_mutex);
+    return status;
 }
 
 NTSTATUS rdp_desktop_stop(void *args)
@@ -176,7 +230,6 @@ NTSTATUS rdp_desktop_stop(void *args)
     transport = NULL;
     if (running)
     {
-        rdp_release_input();
         rdp_compositor_stop(&compositor);
     }
     running = FALSE;
@@ -199,7 +252,6 @@ NTSTATUS rdp_desktop_control(void *args)
         {
             rdp_transport_stop(transport);
             transport = NULL;
-            rdp_release_input();
             transport = rdp_transport_start(compositor.frame.width, compositor.frame.height);
             if (!transport) return STATUS_UNSUCCESSFUL;
         }
@@ -209,7 +261,6 @@ NTSTATUS rdp_desktop_control(void *args)
     case WINE_RDP_CTL_STOP:
         rdp_transport_stop(transport);
         transport = NULL;
-        rdp_release_input();
         params->result = 1;
         break;
     case WINE_RDP_CTL_DISCONNECT:
@@ -249,8 +300,3 @@ BOOL rdp_get_session_path(char path[RDP_IPC_PATH_MAX])
     return FALSE;
 }
 
-/* Owner-thread-only view. The FreeRDP worker uses its own copied snapshot. */
-const struct rdp_framebuffer *rdp_desktop_get_frame(void)
-{
-    return running ? &compositor.frame : NULL;
-}

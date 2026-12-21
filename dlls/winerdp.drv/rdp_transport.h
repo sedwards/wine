@@ -38,6 +38,9 @@ void rdp_transport_publish(struct rdp_transport *transport, const struct rdp_fra
  * into the transport) or NULL on failure. */
 int rdp_transport_take_resize(struct rdp_transport *transport, uint32_t *width, uint32_t *height);
 void rdp_transport_finish_resize(struct rdp_transport *transport, struct rdp_framebuffer *latest);
-int rdp_transport_next_input(struct rdp_transport *transport, struct rdp_input_event *event);
+/* Single Wine input consumer. Wait briefly for input and return dimensions
+ * from the same transport lock as the queued event. */
+int rdp_transport_next_input(struct rdp_transport *transport, struct rdp_input_event *event,
+                             uint32_t *width, uint32_t *height);
 
 #endif

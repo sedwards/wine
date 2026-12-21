@@ -154,7 +154,7 @@ int rdp_compositor_start(struct rdp_compositor *comp, HWND desktop, UINT width, 
 }
 
 /* Allocate first and retain the IPC endpoint and application surfaces.
- * Only the owner thread can change the desktop or swap these buffers. */
+ * The desktop owner changes the mode with ordinary composition excluded. */
 int rdp_compositor_resize(struct rdp_compositor *comp, UINT width, UINT height)
 {
     struct rdp_framebuffer frame = {0}, scratch = {0}, background = {0};

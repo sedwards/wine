@@ -352,10 +352,12 @@ virtual desktop and before starting its shell or child command. The PE
 exports use fixed-width Unix-call parameters (native and WoW64), with
 a 64-bit integer encoding the synchronous background DIB pointer.
 Explorer publishes a global atom containing the private socket pathname
-on its desktop window, and invokes a compositor tick on its own thread
-on a performance-counter deadline (60 Hz target by default, configurable
-15–240 Hz). WM_TIMER remains a recovery path for nested message loops.
-It removes the property and stops the owner on normal exit.
+on its desktop window. A Wine-created compositor worker ticks on its own
+performance-counter deadline (60 Hz target by default, configurable
+15–240 Hz). Explorer's timer services only owner maintenance: background
+painting and resize transactions. Input and ordinary composition do not
+depend on the timer, including during filtered nested message loops.
+Explorer removes the property and stops/joins the workers on normal exit.
 An explicit rdp selection that cannot load or start fails before launching
 the requested application. No listener is created in DllMain.
 
@@ -393,14 +395,15 @@ only after successful composition and tracks a bounding rectangle of
 changed pixels. The full redraw guarantees old positions are cleared.
 The background comes from Explorer's offscreen DIB. Per-window position
 comes from win32u callbacks; mixed DPI, clipping/child surfaces and races
-during window-tree changes need integration testing. The owner frame is
-valid on its thread only; the transport copies it into worker-owned
-snapshots before transmission.
+during window-tree changes need integration testing. A compositor mutex
+excludes owner background/resize transactions from ordinary composition;
+the transport copies the frame into its own snapshots before transmission.
 
-rdp_input.c drains a bounded 512-event native queue on the desktop
-thread. It uses NtUserSendHardwareInput with SEND_HWMSG_DESKTOP and
-raw pixel coordinates. wineserver validates that the calling thread
-owns the desktop window, selects that desktop, and uses normal focus,
+rdp_input.c consumes a bounded 512-event native queue on a dedicated
+Wine thread attached to the same desktop. It uses NtUserSendHardwareInput
+with SEND_HWMSG_DESKTOP and raw pixel coordinates. wineserver validates
+that the caller belongs to the desktop window's owning process and that
+the window is the caller's own desktop top window, then uses normal focus,
 capture and hit-testing instead of targeting the desktop window itself.
 This fixes SendInput rejection on a non-current input desktop. It
 handles scancodes, extended keys, Unicode, absolute mouse motion,
@@ -608,12 +611,12 @@ Restart Wine processes in that prefix after rebuilding.
     env -u DISPLAY -u WAYLAND_DISPLAY ./wine explorer /desktop=rdptest,1024x768,rdp notepad.exe
 
 First repeat the interactive Notepad test. Test 60, 120 and 144 Hz and
-measure owner ticks, changed frames, composition and input queue latency,
+measure compositor ticks, changed frames, composition and input queue latency,
 tile throughput, payload bandwidth and write blocking. Check display
 geometry, overlap, movement, minimize, resize and reconnect. The FPS
 setting accepts 15–240, defaults to 60, and is a target rather than a
-guarantee or a client-negotiated limit. Input is still drained on owner
-ticks; input/surface-triggered owner wakes remain future work.
+guarantee or a client-negotiated limit. Input wakes the independent Wine
+input worker; surface changes are sampled by the compositor worker.
 
 Next restart the desktop with one of:
 
@@ -1219,3 +1222,54 @@ bootstrap driver). Restart processes between configurations. Check the
 GetBoundsRect and DescribePixelFormat assertions, and test normal window
 painting, BitBlt, ResetDC and resizing. This is not a software OpenGL
 implementation; Direct3D still requires an operational EGL backend.
+
+## Modal input and compositor regression checks
+
+The desktop owner previously drained the remote input queue only during
+RdpDesktopTick. A caption close button enters win32u track_close_button,
+which waits indefinitely for WM_MOUSEFIRST..WM_MOUSELAST. The observed
+GDB stack reached wait_select_reply through NtUserGetMessage, with the
+transport worker still running. The next mouse release could remain in
+the RDP queue because this filtered message loop does not dispatch the
+Explorer timer.
+
+The PE driver now creates two Wine threads outside DllMain, explicitly
+attaches them to the owning desktop, and joins them before destroying or
+replacing the transport. The SEND_HWMSG_DESKTOP server check now allows
+the owning process's worker on the same desktop, while rejecting other
+processes, non-top-window handles and injected input as before. The input consumer receives FIFO events and
+current transport dimensions under the same lock, with a condition wake
+on queued input and disconnect/resize resets. A bounded idle wait allows
+shutdown. The input thread alone owns pressed key/button state and releases
+it before exiting. The compositor independently samples and publishes the
+scene at WINE_RDP_FPS; only background rendering and display-mode changes
+remain on Explorer's thread. A try-lock protects owner/background buffer
+changes without making a busy compositor block the shell. The owner pumps
+sent messages while joining workers, not arbitrary posted messages.
+
+Use WINE_RDP_STATS=1 and WINEDEBUG=+rdpdrv for the following manual
+regression matrix, restarting the desktop between graphics modes:
+
+- Test classic bitmaps (unset WINE_RDP_GFX), raw RDPGFX and AVC420.
+- Open the shell Run dialog, press and hold its caption X, then release.
+  Repeat with a move outside the button before release; the dialog must
+  remain open when canceled. Repeat at least 20 times.
+- Open Run again, enter notepad, close/minimize/maximize/restore its
+  window, drag the caption, resize borders, drag a scrollbar, and open
+  and dismiss menus and modal dialogs.
+- While a button or modifier is held, disconnect and reconnect. Verify
+  the next interaction is not stuck in a captured/pressed state.
+- Repeat with a different client resolution; verify the first input after
+  reconnect uses the new desktop dimensions.
+- Exercise termsrv status, disconnect, stop and start, then close the
+  desktop. Verify that no worker continues accessing a freed session.
+- During a held caption button, compositor ticks and input statistics
+  should continue even if owner_tick_age_ms rises. Mouse button down/up
+  traces should be paired; no keys are logged individually. Check frame
+  acknowledgement statistics and distinguish channel warnings from UI
+  stalls. Background changes and display-mode changes still require the
+  owner to return to its maintenance loop.
+
+These are manual integration tests, not a substitute for build/runtime
+validation on the target machine. The normal win32u caption tracking and
+wineserver wait implementation remain unchanged.

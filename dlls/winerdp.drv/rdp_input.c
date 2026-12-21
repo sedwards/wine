@@ -40,7 +40,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(rdpdrv);
 #define RDP_PTR_XBUTTON1 0x0001
 #define RDP_PTR_XBUTTON2 0x0002
 
-/* Used only by Explorer's owning desktop thread. */
+/* Used only by the dedicated Wine input thread, including reset on exit. */
 static BYTE scan_keys[512], unicode_keys[65536 / 8];
 static BOOL pause_down;
 static unsigned int buttons;
@@ -104,6 +104,7 @@ static BOOL mouse_button(unsigned int button, BOOL down)
     if (!inject(&input)) return FALSE;
     if (down) buttons |= 1u << button;
     else buttons &= ~(1u << button);
+    TRACE("RDP mouse button %u %s, held mask %#x\n", button, down ? "down" : "up", buttons);
     return TRUE;
 }
 
@@ -111,6 +112,7 @@ void rdp_release_input(void)
 {
     unsigned int i, bit;
 
+    TRACE("RDP input reset, held buttons %#x\n", buttons);
     for (i = 0; i < ARRAY_SIZE(scan_keys); ++i)
         if (scan_keys[i]) scan_event(i & 255, i >= 256, TRUE);
     for (i = 0; i < ARRAY_SIZE(unicode_keys); ++i)
